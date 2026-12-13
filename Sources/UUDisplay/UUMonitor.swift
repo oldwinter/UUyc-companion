@@ -57,8 +57,9 @@ final class UUMonitor {
 
     func start() {
         stop()
-        let t = Timer.scheduledTimer(withTimeInterval: tickInterval, repeats: true) { [weak self] _ in self?.tick() }
+        let t = Timer(timeInterval: tickInterval, repeats: true) { [weak self] _ in self?.tick() }
         t.tolerance = min(0.15, tickInterval * 0.15)
+        RunLoop.main.add(t, forMode: .common)
         timer = t
         tick()
     }

@@ -1,4 +1,4 @@
-// 菜单栏：状态 / 权限入口 / 横竖屏互换 / 切换虚拟屏规格 / 自动准备虚拟屏 / 远程时只保留虚拟屏 / 恢复 / 诊断 / 设置 / 完全退出
+// 菜单栏：状态与内建屏告警 / 折叠屏形态与槽位直达 / 横竖屏互换 (⌃⌥⌘0) / 窗口实时校准 / 切屏与记忆管理 / 隐私暗屏与物理屏开关 / 恢复 / 诊断 / 设置 / 退出
 import AppKit
 
 final class StatusBarController: NSObject, NSMenuDelegate {
@@ -7,17 +7,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let openSettings: (SettingsPane?) -> Void
     private let openDiagnostics: () -> Void
     private let openPermissions: () -> Void
+    private let openCalibrator: () -> Void
     private let store = ConfigStore.shared
-    private var manualPresetTargets: [DeviceConfig] = []
+    private var manualPresetTargets: [(config: DeviceConfig, slotName: String?)] = []
 
     init(coordinator: Coordinator,
          openSettings: @escaping (SettingsPane?) -> Void,
          openDiagnostics: @escaping () -> Void = {},
-         openPermissions: @escaping () -> Void = {}) {
+         openPermissions: @escaping () -> Void = {},
+         openCalibrator: @escaping () -> Void = {}) {
         self.coordinator = coordinator
         self.openSettings = openSettings
         self.openDiagnostics = openDiagnostics
         self.openPermissions = openPermissions
+        self.openCalibrator = openCalibrator
         super.init()
         let menu = NSMenu()
         menu.delegate = self
@@ -75,7 +78,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     func refresh() {
-        let needsAttention = !UUReader.isTrusted || coordinator.display.wedged
+        let needsAttention = !UUReader.isTrusted || coordinator.display.wedged || coordinator.display.builtInRecoveryRequired
         let icon: NSImage
         if needsAttention {
             icon = StatusBarController.warningMenuBarIcon
@@ -86,7 +89,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         icon.accessibilityDescription = "UU远程伴侣"
         item.button?.image = icon
-        item.button?.appearsDisabled = store.config.paused && !needsAttention  // 暂停自动切换时图标变灰
+        item.button?.appearsDisabled = store.config.paused && !needsAttention
         item.button?.toolTip = "UU远程伴侣：\(coordinator.statusText)"
     }
 
@@ -94,11 +97,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.removeAllItems()
         manualPresetTargets = []
 
+        // 1. 状态摘要
         let status = NSMenuItem(title: coordinator.statusText, action: nil, keyEquivalent: "")
         let (primary, secondary) = coordinator.statusSummary
         let attr = NSMutableAttributedString(string: primary, attributes: [
             .font: NSFont.menuFont(ofSize: 13),
-            .foregroundColor: NSColor.labelColor,
+            .foregroundColor: coordinator.display.builtInRecoveryRequired ? NSColor.systemOrange : NSColor.labelColor,
         ])
         if let secondary, !secondary.isEmpty {
             attr.append(NSAttributedString(string: "\n\(secondary)", attributes: [
@@ -110,23 +114,91 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         status.isEnabled = false
         menu.addItem(status)
 
+        if coordinator.display.builtInRecoveryRequired {
+            menu.addItem(action("✅ 内建屏已恢复，清理告警", #selector(clearBuiltInAlert)))
+        }
         if !UUReader.isTrusted {
             menu.addItem(action("🔑 授予辅助功能权限…", #selector(openPermissionsPanel)))
         }
         menu.addItem(.separator())
 
-        if coordinator.canSwapOrientation {
-            let swapTitle = coordinator.swappedSizeText.map { "横竖屏互换 (→ \($0))" } ?? "横竖屏互换"
-            menu.addItem(action(swapTitle, #selector(swapOrientation)))
+        // 2. 当前控制端直达形态（折叠屏多形态）与已保存窗口槽位（一级直达，减少展开二级菜单停留）
+        if let activeName = coordinator.controllerName {
+            let variants = Presets.variants(for: activeName)
+            let slots = store.config.savedSlots(for: activeName)
+            var addedDirectSection = false
+
+            if !variants.isEmpty {
+                menu.addItem(headerItem("\(activeName) · 形态直达"))
+                for preset in variants {
+                    let cfg = DeviceConfig(name: activeName, kind: .phone, width: preset.width, height: preset.height, hiDPI: preset.hiDPI, customEnabled: true)
+                    let shortTitle = preset.title.replacingOccurrences(of: "\(activeName) ", with: "")
+                    addManualOption(to: menu, title: "\(shortTitle) · \(preset.sizeText)", config: cfg, slotName: nil, checked: matchesActiveDisplay(cfg))
+                }
+                addedDirectSection = true
+            }
+
+            if !slots.isEmpty {
+                menu.addItem(headerItem("\(activeName) · 已保存槽位"))
+                for slot in slots {
+                    let cfg = slot.toDeviceConfig(deviceName: activeName)
+                    addManualOption(to: menu, title: "\(slot.name) · \(slot.sizeLabel)", config: cfg, slotName: slot.name, checked: matchesActiveDisplay(cfg))
+                }
+                addedDirectSection = true
+            }
+
+            if addedDirectSection {
+                menu.addItem(.separator())
+            }
         }
 
+        // 3. 实时快捷操作：横竖屏互换 (⌃⌥⌘0)、窗口校准、未知设备保存
+        if coordinator.canSwapOrientation {
+            let swapTitle = coordinator.swappedSizeText.map { "横竖屏互换 (→ \($0))  ⌃⌥⌘0" } ?? "横竖屏互换  ⌃⌥⌘0"
+            menu.addItem(action(swapTitle, #selector(swapOrientation)))
+        }
+        menu.addItem(action("适配当前窗口大小…", #selector(openWindowCalibrator)))
+
+        if let name = coordinator.controllerName, coordinator.isCurrentDeviceUnknown, coordinator.display.isActive {
+            menu.addItem(action("为「\(name)」保存当前规格", #selector(saveCurrentSpecForDevice)))
+        }
+
+        // 4. 切换虚拟屏规格二级菜单
         menu.addItem(buildSwitchSpecSubmenu())
 
+        // 5. 当前设备记忆操作
+        if coordinator.controllerName != nil {
+            if coordinator.hasRememberedForCurrentDevice {
+                menu.addItem(action("忘记当前设备记忆", #selector(forgetCurrentDeviceMemory)))
+            }
+            let noAdjTitle = coordinator.controllerName.map { "本次 / 「\($0)」恢复为不调整" } ?? "本次恢复为不调整"
+            let noAdjItem = action(noAdjTitle, #selector(selectNoAdjust))
+            noAdjItem.state = coordinator.sessionNoAdjust ? .on : .off
+            menu.addItem(noAdjItem)
+        }
+
+        let rememberItem = action("自动记住各设备上次分辨率", #selector(toggleRememberLastResolution))
+        rememberItem.state = store.config.shouldRememberLastResolution ? .on : .off
+        menu.addItem(rememberItem)
+
+        menu.addItem(.separator())
+
+        // 6. 核心开关（按主机形态适配内建屏隐私暗屏）
         let autoVirtual = action("自动准备虚拟屏", #selector(toggleAutoVirtual))
         autoVirtual.state = store.config.paused ? .off : .on
         menu.addItem(autoVirtual)
 
-        let physical = action("远程时只保留虚拟屏", #selector(toggleDisablePhysical))
+        let hostProfile = PhysicalDisplays.currentHostProfile()
+        if hostProfile.supportsBuiltInControls {
+            let dimItem = action("远程时内建屏隐私暗屏（背光归零）", #selector(toggleDimBuiltIn))
+            dimItem.state = store.config.shouldDimBuiltInDisplay ? .on : .off
+            menu.addItem(dimItem)
+        }
+
+        let physicalTitle = hostProfile.supportsBuiltInControls && !store.config.shouldAllowDisableBuiltIn
+            ? "远程时关闭外接物理屏（保护内建屏）"
+            : "远程时只保留虚拟屏"
+        let physical = action(physicalTitle, #selector(toggleDisablePhysical))
         physical.state = store.config.shouldDisablePhysical ? .on : .off
         menu.addItem(physical)
 
@@ -150,13 +222,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         return a.width == b.width && a.height == b.height && current.hiDPI == cfg.hiDPI
     }
 
-    private func addManualOption(to submenu: NSMenu, title: String, config: DeviceConfig, checked: Bool) {
+    private func addManualOption(to targetMenu: NSMenu, title: String, config: DeviceConfig, slotName: String?, checked: Bool) {
         let idx = manualPresetTargets.count
-        manualPresetTargets.append(config)
+        manualPresetTargets.append((config, slotName))
         let it = action(title, #selector(selectManualPreset(_:)))
         it.tag = idx
         it.state = checked ? .on : .off
-        submenu.addItem(it)
+        targetMenu.addItem(it)
     }
 
     private func headerItem(_ title: String) -> NSMenuItem {
@@ -177,8 +249,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             if !variants.isEmpty {
                 sub.addItem(headerItem("\(vName) 形态"))
                 for preset in variants {
-                    let cfg = DeviceConfig(name: vName, kind: .phone, width: preset.width, height: preset.height, hiDPI: preset.hiDPI)
-                    addManualOption(to: sub, title: "\(preset.title) · \(preset.sizeText)", config: cfg, checked: matchesActiveDisplay(cfg))
+                    let cfg = DeviceConfig(name: vName, kind: .phone, width: preset.width, height: preset.height, hiDPI: preset.hiDPI, customEnabled: true)
+                    addManualOption(to: sub, title: "\(preset.title) · \(preset.sizeText)", config: cfg, slotName: nil, checked: matchesActiveDisplay(cfg))
                 }
                 sub.addItem(.separator())
             }
@@ -190,28 +262,26 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             for dev in configured {
                 let isCurrentAuto = coordinator.manualOverride == nil && coordinator.controllerName == dev.name && matchesActiveDisplay(dev)
                 let isCurrentManual = coordinator.manualOverride?.name == dev.name && matchesActiveDisplay(dev)
-                addManualOption(to: sub, title: "\(dev.name) · \(dev.sizeLabel)", config: dev, checked: isCurrentAuto || isCurrentManual)
+                addManualOption(to: sub, title: "\(dev.name) · \(dev.sizeLabel)", config: dev, slotName: nil, checked: isCurrentAuto || isCurrentManual)
             }
             sub.addItem(.separator())
         }
 
-        sub.addItem(headerItem("临时常用分辨率"))
-        let quickSpecs: [(String, Int, Int, Bool)] = [
-            ("1080p 桌面", 1920, 1080, false),
-            ("2K 桌面", 2560, 1440, false),
-            ("iPad Air 11\"", 2360, 1640, true),
-            ("4K 桌面", 3840, 2160, true),
-        ]
-        for (title, w, h, hiDPI) in quickSpecs {
-            let cfg = DeviceConfig(name: title, kind: .tablet, width: w, height: h, hiDPI: hiDPI)
+        sub.addItem(headerItem("常用快捷规格"))
+        for spec in store.config.effectiveQuickSpecs {
+            let cfg = spec.toDeviceConfig()
             let checked = coordinator.manualOverride != nil && matchesActiveDisplay(cfg)
-            addManualOption(to: sub, title: "\(title) · \(cfg.sizeLabel)", config: cfg, checked: checked)
+            addManualOption(to: sub, title: "\(spec.title) · \(spec.sizeLabel)", config: cfg, slotName: nil, checked: checked)
         }
 
         sub.addItem(.separator())
+        let noAdj = action("本机屏幕 / 不调整", #selector(selectNoAdjust))
+        noAdj.state = (!coordinator.display.isActive && coordinator.connected) || coordinator.sessionNoAdjust ? .on : .off
+        sub.addItem(noAdj)
+
         let autoItem = action("恢复自动按设备匹配", #selector(restoreAutoMatch))
-        autoItem.state = coordinator.manualOverride == nil ? .on : .off
-        autoItem.isEnabled = coordinator.manualOverride != nil
+        autoItem.state = (coordinator.manualOverride == nil && !coordinator.sessionNoAdjust) ? .on : .off
+        autoItem.isEnabled = (coordinator.manualOverride != nil || coordinator.sessionNoAdjust)
         sub.addItem(autoItem)
 
         root.submenu = sub
@@ -227,20 +297,43 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func selectManualPreset(_ sender: NSMenuItem) {
         let idx = sender.tag
         guard manualPresetTargets.indices.contains(idx) else { return }
-        coordinator.applyManualOverride(manualPresetTargets[idx])
+        let target = manualPresetTargets[idx]
+        coordinator.applyManualOverride(target.config, slotName: target.slotName, remember: true)
     }
 
     @objc private func restoreAutoMatch() {
         coordinator.applyManualOverride(nil)
     }
 
+    @objc private func selectNoAdjust() {
+        coordinator.selectNoAdjustForCurrentSession(remember: true)
+    }
+
+    @objc private func forgetCurrentDeviceMemory() {
+        coordinator.forgetRememberedForCurrentDevice()
+    }
+
+    @objc private func saveCurrentSpecForDevice() {
+        coordinator.saveCurrentSpecForCurrentDevice()
+    }
+
+    @objc private func toggleRememberLastResolution() {
+        coordinator.setRememberLastResolution(!store.config.shouldRememberLastResolution)
+    }
+
     @objc private func swapOrientation() { coordinator.swapOrientation() }
 
+    @objc private func openWindowCalibrator() { openCalibrator() }
+
     @objc private func toggleAutoVirtual() { coordinator.setPaused(!store.config.paused) }
+
+    @objc private func toggleDimBuiltIn() { coordinator.setDimBuiltInDisplay(!store.config.shouldDimBuiltInDisplay) }
 
     @objc private func toggleDisablePhysical() { coordinator.setDisablePhysical(!store.config.shouldDisablePhysical) }
 
     @objc private func restorePhysicalNow() { coordinator.restorePhysical() }
+
+    @objc private func clearBuiltInAlert() { coordinator.clearBuiltInRecoveryAlert() }
 
     @objc private func openUURemote() {
         DispatchQueue.global(qos: .userInitiated).async {

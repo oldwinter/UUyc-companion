@@ -22,7 +22,7 @@ private struct AboutView: View {
     ]
 
     private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.0"
     }
 
     private var appIcon: NSImage {
@@ -126,7 +126,11 @@ enum AboutPage {
     /// 调试：渲染为 PNG（--render-about <文件>）
     static func render(to url: URL) {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let view = NSHostingView(rootView: AboutView())
+        let root = AboutView()
+            .background(Color(nsColor: .windowBackgroundColor))
+            .environment(\.colorScheme, .light)
+        let view = NSHostingView(rootView: root)
+        view.appearance = NSAppearance(named: .aqua)
         view.frame = NSRect(origin: .zero, size: view.fittingSize)
         view.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))

@@ -1,15 +1,19 @@
-// 远程期间禁用物理屏（CGSConfigureDisplayEnabled 私有 API）及其兜底恢复
+// 远程期间禁用物理屏（CGSConfigureDisplayEnabled 私有 API）、主机显示形态识别与兜底恢复
 // 实测（macOS 27）：
 //   - 禁用不受 .forAppOnly 约束，进程退出后不会自动恢复，必须由别的进程重新启用
-//   - 被禁用的屏会从 CGGetOnlineDisplayList 中消失，所以禁用前必须先把 ID 写盘
+//   - 被禁用的屏会从 CGGetOnlineDisplayList 中消失，所以禁用前必须先把结构化记录写盘
 //   - 无头 Mac（无真实物理显示器）系统生成的 1920x1080 占位屏为 vendor='unkn' (0x756E6B6E) / model='virt' (0x76697274)，
 //     决不能当成物理屏禁用（否则虚拟屏上线后占位屏会被销毁，恢复时持续报 CGError=1001 死锁）
+//   - Apple Silicon（尤其基础款 M3 MacBook）软关闭内建屏后可能出现 CGError=1001 无法软恢复，
+//     因此默认仅软关闭外接物理屏并跳过内建屏；若历史上内建屏遇到 1001，绝不静默清理，而进入明确的用户恢复告警态。
 import CoreGraphics
 import Foundation
+import IOKit
 
 /// 同步执行一次显示器配置事务。GUI 进程中不可在主线程调用（会与自身重配置通知死锁）
 @discardableResult
 func applyDisplayConfig(_ body: (CGDisplayConfigRef?) -> Void) -> CGError {
+    PhysicalDisplays.onApplyDisplayConfig?(Thread.isMainThread)
     var cfg: CGDisplayConfigRef?
     guard CGBeginDisplayConfiguration(&cfg) == .success else { return .failure }
     body(cfg)
@@ -18,7 +22,98 @@ func applyDisplayConfig(_ body: (CGDisplayConfigRef?) -> Void) -> CGError {
     return err
 }
 
+/// 同步执行显示器配置事务并校验内部每一步的 CGError（任一步返回错误即取消事务并返回该错误码，绝不静默丢弃 1001）
+@discardableResult
+func applyCheckedDisplayConfig(_ body: (CGDisplayConfigRef?) -> CGError) -> CGError {
+    PhysicalDisplays.onApplyDisplayConfig?(Thread.isMainThread)
+    var cfg: CGDisplayConfigRef?
+    guard CGBeginDisplayConfiguration(&cfg) == .success else { return .failure }
+    let bodyErr = body(cfg)
+    if bodyErr != .success {
+        CGCancelDisplayConfiguration(cfg)
+        return bodyErr
+    }
+    let err = CGCompleteDisplayConfiguration(cfg, .forSession)
+    if err != .success { CGCancelDisplayConfiguration(cfg) }
+    return err
+}
+
+struct DisplayDescriptor: Equatable, Hashable {
+    let id: CGDirectDisplayID
+    let isVirtual: Bool
+    let isHeadlessPlaceholder: Bool
+    let isBuiltIn: Bool
+    let vendor: UInt32
+    let model: UInt32
+}
+
+enum HostDisplayFormFactor: String, Codable, Equatable {
+    case laptopWithBuiltIn
+    case externalPhysicalHost
+    case headless
+
+    var label: String {
+        switch self {
+        case .laptopWithBuiltIn: return "带内建屏笔记本"
+        case .externalPhysicalHost: return "外接物理屏主机"
+        case .headless: return "无头 Mac（仅占位屏）"
+        }
+    }
+}
+
+struct HostDisplayProfile: Equatable {
+    let formFactor: HostDisplayFormFactor
+    let builtInIDs: [CGDirectDisplayID]
+    let externalPhysicalIDs: [CGDirectDisplayID]
+    let headlessPlaceholderIDs: [CGDirectDisplayID]
+    let virtualIDs: [CGDirectDisplayID]
+    let hasLaptopHardware: Bool
+
+    var hasAnyRealPhysical: Bool { !builtInIDs.isEmpty || !externalPhysicalIDs.isEmpty }
+    var hasBuiltInOnline: Bool { !builtInIDs.isEmpty }
+    /// 笔记本（无论当前是否合盖）均支持内建屏相关选项；台式机 / 无头 Mac mini 自动隐藏
+    var supportsBuiltInControls: Bool { !builtInIDs.isEmpty || hasLaptopHardware }
+
+    var summaryLabel: String {
+        switch formFactor {
+        case .laptopWithBuiltIn:
+            if externalPhysicalIDs.isEmpty {
+                return "带内建屏笔记本（MacBook）"
+            }
+            return "带内建屏笔记本 + \(externalPhysicalIDs.count) 台外接物理屏"
+        case .externalPhysicalHost:
+            if hasLaptopHardware {
+                return "外接物理屏主机（笔记本合盖 / 内建屏未在线，\(externalPhysicalIDs.count) 台外接屏）"
+            }
+            return "外接物理屏主机（\(externalPhysicalIDs.count) 台物理屏）"
+        case .headless:
+            if hasLaptopHardware {
+                return "仅占位屏无头模式（笔记本合盖或内建屏未在线）"
+            }
+            return "无头 Mac（仅 unkn/virt 占位屏）"
+        }
+    }
+}
+
+/// 持久化到 disabled-displays.json 的结构化记录（完全向后兼容旧版 [UInt32] 解码）
+struct DisabledDisplayRecord: Codable, Equatable, Hashable {
+    var id: CGDirectDisplayID
+    var isBuiltIn: Bool
+    var vendor: UInt32
+    var model: UInt32
+    /// true 表示内建屏或身份不明的离线旧标记在恢复时遇到 CGError=1001 无法软恢复，已停止重试并等待用户合盖重开或重启
+    var recoveryRequired: Bool?
+    /// 旧版 [UInt32] 标记迁移时目标屏已离线，无法可靠通过 CGDisplayIsBuiltin 判定身份，保守按疑似内建屏防护
+    var identityUnknown: Bool?
+
+    var isRecoveryRequired: Bool { recoveryRequired ?? false }
+    var isIdentityUnknown: Bool { identityUnknown ?? false }
+    var requiresBuiltInGuard: Bool { isBuiltIn || isIdentityUnknown }
+}
+
 enum PhysicalDisplays {
+    /// 测试钩子：监控 applyDisplayConfig / applyCheckedDisplayConfig 调用所在线程，防主线程回归
+    static var onApplyDisplayConfig: ((Bool) -> Void)?
     static let virtualVendorID: UInt32 = 0x5555
     static let headlessVendorID: UInt32 = 0x756E_6B6E  // 'unkn'
     static let headlessModelID: UInt32 = 0x7669_7274   // 'virt'
@@ -37,8 +132,86 @@ enum PhysicalDisplays {
         CGDisplayVendorNumber(id) == headlessVendorID || CGDisplayModelNumber(id) == headlessModelID
     }
 
-    static func realPhysicalDisplays(in online: [CGDirectDisplayID]) -> [CGDirectDisplayID] {
-        online.filter { !isVirtual($0) && !isHeadlessPlaceholder($0) }
+    static func isBuiltIn(_ id: CGDirectDisplayID) -> Bool {
+        CGDisplayIsBuiltin(id) != 0
+    }
+
+    static func onlineDisplays() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &count)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetOnlineDisplayList(count, &ids, &count)
+        return Array(ids.prefix(Int(count)))
+    }
+
+    static func describeOnlineDisplays(_ online: [CGDirectDisplayID] = onlineDisplays()) -> [DisplayDescriptor] {
+        online.map { id in
+            DisplayDescriptor(
+                id: id,
+                isVirtual: isVirtual(id),
+                isHeadlessPlaceholder: isHeadlessPlaceholder(id),
+                isBuiltIn: isBuiltIn(id),
+                vendor: CGDisplayVendorNumber(id),
+                model: CGDisplayModelNumber(id)
+            )
+        }
+    }
+
+    /// 通过 IOKit IOPMrootDomain 的 AppleClamshellState 判断硬件是否为自带合盖传感器的 MacBook
+    static func detectLaptopHardware() -> Bool {
+        let rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard rootDomain != 0 else { return false }
+        defer { IOObjectRelease(rootDomain) }
+        guard let prop = IORegistryEntryCreateCFProperty(rootDomain, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0) else {
+            return false
+        }
+        _ = prop.takeRetainedValue()
+        return true
+    }
+
+    /// 可测试的纯主机形态分类函数
+    static func classifyHost(displays: [DisplayDescriptor], hasLaptopHardware: Bool) -> HostDisplayProfile {
+        let builtIn = displays.filter { !$0.isVirtual && !$0.isHeadlessPlaceholder && $0.isBuiltIn }.map(\.id)
+        let external = displays.filter { !$0.isVirtual && !$0.isHeadlessPlaceholder && !$0.isBuiltIn }.map(\.id)
+        let headless = displays.filter { !$0.isVirtual && $0.isHeadlessPlaceholder }.map(\.id)
+        let virtual = displays.filter { $0.isVirtual }.map(\.id)
+
+        let formFactor: HostDisplayFormFactor
+        if !builtIn.isEmpty {
+            formFactor = .laptopWithBuiltIn
+        } else if !external.isEmpty {
+            formFactor = .externalPhysicalHost
+        } else {
+            formFactor = .headless
+        }
+        return HostDisplayProfile(
+            formFactor: formFactor,
+            builtInIDs: builtIn,
+            externalPhysicalIDs: external,
+            headlessPlaceholderIDs: headless,
+            virtualIDs: virtual,
+            hasLaptopHardware: hasLaptopHardware
+        )
+    }
+
+    static func currentHostProfile() -> HostDisplayProfile {
+        classifyHost(displays: describeOnlineDisplays(), hasLaptopHardware: detectLaptopHardware())
+    }
+
+    /// 可测试的软关闭目标过滤：自动过滤虚拟屏与无头占位屏；allowBuiltIn=false（默认）时跳过内建屏保护 Apple Silicon 面板
+    static func disableTargets(from displays: [DisplayDescriptor], allowBuiltIn: Bool) -> [DisplayDescriptor] {
+        displays.filter { d in
+            guard !d.isVirtual && !d.isHeadlessPlaceholder else { return false }
+            if d.isBuiltIn && !allowBuiltIn { return false }
+            return true
+        }
+    }
+
+    static func realPhysicalDisplays(in online: [CGDirectDisplayID], includeBuiltIn: Bool = true) -> [CGDirectDisplayID] {
+        online.filter { id in
+            guard !isVirtual(id) && !isHeadlessPlaceholder(id) else { return false }
+            return includeBuiltIn || !isBuiltIn(id)
+        }
     }
 
     static func activeDisplays() -> [CGDirectDisplayID] {
@@ -52,30 +225,118 @@ enum PhysicalDisplays {
     /// 已被禁用、待恢复的物理屏记录
     static let markerURL = ConfigStore.dir.appendingPathComponent("disabled-displays.json")
 
+    static var pendingRecords: [DisabledDisplayRecord]? { pendingRecords(from: markerURL) }
+
+    /// 兼容旧接口：返回当前记录中的所有 ID（包含告警态）
     static var pending: [CGDirectDisplayID]? { pending(from: markerURL) }
 
+    /// 是否存在尚待自动重试恢复的物理屏（不含已进入不可软恢复告警态的内建屏，避免死循环）
+    static var hasRetryablePending: Bool { hasRetryablePending(from: markerURL) }
+
+    /// 是否存在因 CGError=1001 无法软恢复的内建屏告警记录
+    static var builtInRecoveryAlerts: [DisabledDisplayRecord] { builtInRecoveryAlerts(from: markerURL) }
+    static var hasBuiltInRecoveryAlert: Bool { !builtInRecoveryAlerts.isEmpty }
+
+    static func pendingRecords(
+        from url: URL,
+        isOnlineLookup: (CGDirectDisplayID) -> Bool = { CGDisplayIsOnline($0) != 0 },
+        isBuiltInLookup: (CGDirectDisplayID) -> Bool = { isBuiltIn($0) },
+        vendorLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayVendorNumber($0) },
+        modelLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayModelNumber($0) }
+    ) -> [DisabledDisplayRecord]? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        if let records = try? JSONDecoder().decode([DisabledDisplayRecord].self, from: data) {
+            return records.isEmpty ? nil : records
+        }
+        // 向后兼容旧版 [UInt32] 数组格式：
+        // 若目标 ID 已离线，CGDisplayIsBuiltin(离线ID) 会返回 false，绝不能误信任其为非内建屏，保守标记 identityUnknown=true
+        if let legacyIDs = try? JSONDecoder().decode([CGDirectDisplayID].self, from: data), !legacyIDs.isEmpty {
+            return legacyIDs.map { id in
+                let online = isOnlineLookup(id)
+                let builtIn = isBuiltInLookup(id)
+                let unknown = !online && !builtIn
+                return DisabledDisplayRecord(
+                    id: id,
+                    isBuiltIn: builtIn,
+                    vendor: vendorLookup(id),
+                    model: modelLookup(id),
+                    recoveryRequired: nil,
+                    identityUnknown: unknown ? true : nil
+                )
+            }
+        }
+        return nil
+    }
+
     static func pending(from url: URL) -> [CGDirectDisplayID]? {
-        guard let data = try? Data(contentsOf: url),
-              let ids = try? JSONDecoder().decode([CGDirectDisplayID].self, from: data), !ids.isEmpty else { return nil }
-        return ids
+        pendingRecords(from: url)?.map(\.id)
+    }
+
+    static func hasRetryablePending(from url: URL) -> Bool {
+        guard let records = pendingRecords(from: url) else { return false }
+        return records.contains { !$0.isRecoveryRequired }
+    }
+
+    static func builtInRecoveryAlerts(from url: URL) -> [DisabledDisplayRecord] {
+        (pendingRecords(from: url) ?? []).filter { $0.requiresBuiltInGuard && $0.isRecoveryRequired }
     }
 
     static func clearMarker(at url: URL = markerURL) {
         try? FileManager.default.removeItem(at: url)
     }
 
-    /// 先记账再禁用。自动过滤虚拟屏和无头占位屏。须在后台队列调用
-    static func disable(_ ids: [CGDirectDisplayID]) -> CGError {
-        let targets = ids.filter { !isVirtual($0) && !isHeadlessPlaceholder($0) }
+    /// 仅清理已确认恢复的内建屏/未知离线屏告警（保留仍待恢复的普通物理屏记录）
+    static func clearBuiltInRecoveryAlerts(at url: URL = markerURL) {
+        guard let records = pendingRecords(from: url) else { return }
+        let kept = records.filter { !($0.requiresBuiltInGuard && $0.isRecoveryRequired) }
+        saveRecords(kept, to: url)
+    }
+
+    @discardableResult
+    private static func saveRecords(_ records: [DisabledDisplayRecord], to url: URL) -> Bool {
+        if records.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return true
+        }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? enc.encode(records) else { return false }
+        return (try? data.write(to: url, options: .atomic)) != nil
+    }
+
+    /// 先记账再禁用。自动过滤虚拟屏与无头占位屏；allowBuiltIn=false 时默认跳过内建屏。须在后台队列调用
+    static func disable(_ ids: [CGDirectDisplayID], allowBuiltIn: Bool = false, markerURL: URL = PhysicalDisplays.markerURL) -> CGError {
+        let descriptors = describeOnlineDisplays(ids)
+        let targets = disableTargets(from: descriptors, allowBuiltIn: allowBuiltIn)
         guard !targets.isEmpty else { return .success }
         guard let setEnabled else { return .failure }
-        let hadPrior = (pending?.isEmpty == false)
-        let merged = Array(Set((pending ?? []) + targets)).sorted()
-        guard (try? JSONEncoder().encode(merged).write(to: markerURL, options: .atomic)) != nil else {
+
+        let priorRecords = pendingRecords(from: markerURL) ?? []
+        let hadPrior = !priorRecords.isEmpty
+        var mergedByID = Dictionary(uniqueKeysWithValues: priorRecords.map { ($0.id, $0) })
+        for t in targets {
+            mergedByID[t.id] = DisabledDisplayRecord(
+                id: t.id,
+                isBuiltIn: t.isBuiltIn,
+                vendor: t.vendor,
+                model: t.model,
+                recoveryRequired: nil
+            )
+        }
+        let merged = mergedByID.values.sorted { $0.id < $1.id }
+        guard saveRecords(merged, to: markerURL) else {
             Log.info("❌ 无法写入物理屏记录，放弃禁用")
             return .failure
         }
-        let err = applyDisplayConfig { cfg in targets.forEach { _ = setEnabled(cfg, $0, false) } }
+        let targetIDs = targets.map(\.id)
+        let err = applyCheckedDisplayConfig { cfg in
+            for id in targetIDs {
+                let e = setEnabled(cfg, id, false)
+                if e != .success { return e }
+            }
+            return .success
+        }
         if err != .success && !hadPrior {
             try? FileManager.default.removeItem(at: markerURL)
         }
@@ -90,84 +351,210 @@ enum PhysicalDisplays {
         var lastError: CGError
     }
 
-    /// 可测试的纯恢复状态机：
-    /// 1. 跳过已处于 active 的 ID；
-    /// 2. 剩余 ID 先尝试批量启用；
-    /// 3. 批量失败则逐个启用，`.illegalArgument` (1001) 视作已失效残留 ID 自动剔除，其它错误保留重试。
+    struct RecordRestoreResult: Equatable {
+        /// 遇到暂态错误、仍可继续自动重试的记录
+        var remaining: [DisabledDisplayRecord]
+        /// 曾记录为内建屏且遇到 CGError=1001 无法软恢复的告警记录（停止死循环重试、绝不静默清除）
+        var builtInRecoveryRequired: [DisabledDisplayRecord]
+        var alreadyActive: [DisabledDisplayRecord]
+        var restored: [DisabledDisplayRecord]
+        var invalidated: [DisabledDisplayRecord]
+        var lastError: CGError
+    }
+
+    /// 兼容旧版 ID 列表恢复状态机（非内建屏语义）
     static func restoreIds(
         _ ids: [CGDirectDisplayID],
         activeIds: Set<CGDirectDisplayID>,
         enableBatch: ([CGDirectDisplayID]) -> CGError,
         enableSingle: (CGDirectDisplayID) -> CGError
     ) -> RestoreResult {
-        var alreadyActive: [CGDirectDisplayID] = []
-        var needEnable: [CGDirectDisplayID] = []
-        for id in ids {
-            if activeIds.contains(id) {
-                alreadyActive.append(id)
+        let records = ids.map {
+            DisabledDisplayRecord(id: $0, isBuiltIn: false, vendor: 0, model: 0, recoveryRequired: nil)
+        }
+        let r = restoreRecords(records, activeIds: activeIds, enableBatch: enableBatch, enableSingle: enableSingle)
+        return RestoreResult(
+            remaining: r.remaining.map(\.id),
+            alreadyActive: r.alreadyActive.map(\.id),
+            restored: r.restored.map(\.id),
+            invalidated: r.invalidated.map(\.id),
+            lastError: r.lastError
+        )
+    }
+
+    /// 可测试的结构化恢复状态机：
+    /// 1. 已处于 active 的记录视为已恢复（含之前处于 builtInRecoveryRequired 但在合盖/重启后重新亮起的内建屏）；
+    /// 2. 已标记 recoveryRequired 的内建屏/未知离线旧标记停止重复尝试，除非主动传入 retryAlertedBuiltIn=true；
+    /// 3. 其余待恢复记录先批量启用；若批量失败，或批量成功但二次在线核验发现部分 ID 仍未上线/活跃，则对未确认的 ID 逐个启用：
+    ///    - `.illegalArgument` (1001)：确认非内建屏（占位屏/已拔出外接屏）归入 invalidated 清理；
+    ///      内建屏或身份未知旧标记 (`isBuiltIn || identityUnknown`) 绝不静默清理，置 `recoveryRequired = true` 归入 `builtInRecoveryRequired`！
+    ///    - 其他错误保留在 `remaining` 继续重试。
+    static func restoreRecords(
+        _ records: [DisabledDisplayRecord],
+        activeIds: Set<CGDirectDisplayID>,
+        retryAlertedBuiltIn: Bool = false,
+        enableBatch: ([CGDirectDisplayID]) -> CGError,
+        enableSingle: (CGDirectDisplayID) -> CGError,
+        verifyOnlineAfterBatch: (() -> Set<CGDirectDisplayID>)? = nil
+    ) -> RecordRestoreResult {
+        var alreadyActive: [DisabledDisplayRecord] = []
+        var alertedKept: [DisabledDisplayRecord] = []
+        var needEnable: [DisabledDisplayRecord] = []
+
+        for record in records {
+            if activeIds.contains(record.id) {
+                alreadyActive.append(record)
+            } else if record.requiresBuiltInGuard && record.isRecoveryRequired && !retryAlertedBuiltIn {
+                alertedKept.append(record)
             } else {
-                needEnable.append(id)
+                needEnable.append(record)
             }
         }
+
         if needEnable.isEmpty {
-            return RestoreResult(remaining: [], alreadyActive: alreadyActive, restored: [], invalidated: [], lastError: .success)
+            return RecordRestoreResult(
+                remaining: [],
+                builtInRecoveryRequired: alertedKept,
+                alreadyActive: alreadyActive,
+                restored: [],
+                invalidated: [],
+                lastError: alertedKept.isEmpty ? .success : .illegalArgument
+            )
         }
 
-        let batchErr = enableBatch(needEnable)
+        var restored: [DisabledDisplayRecord] = []
+        var toVerifyIndividually = needEnable
+        var lastErr: CGError = .success
+
+        let batchErr = enableBatch(needEnable.map(\.id))
         if batchErr == .success {
-            return RestoreResult(remaining: [], alreadyActive: alreadyActive, restored: needEnable, invalidated: [], lastError: .success)
+            if let verifyOnlineAfterBatch {
+                let postOnline = verifyOnlineAfterBatch()
+                var stillMissing: [DisabledDisplayRecord] = []
+                for var rec in needEnable {
+                    if postOnline.contains(rec.id) {
+                        rec.recoveryRequired = nil
+                        restored.append(rec)
+                    } else {
+                        stillMissing.append(rec)
+                    }
+                }
+                toVerifyIndividually = stillMissing
+                if toVerifyIndividually.isEmpty {
+                    return RecordRestoreResult(
+                        remaining: [],
+                        builtInRecoveryRequired: alertedKept,
+                        alreadyActive: alreadyActive,
+                        restored: restored,
+                        invalidated: [],
+                        lastError: .success
+                    )
+                }
+            } else {
+                return RecordRestoreResult(
+                    remaining: [],
+                    builtInRecoveryRequired: alertedKept,
+                    alreadyActive: alreadyActive,
+                    restored: needEnable,
+                    invalidated: [],
+                    lastError: .success
+                )
+            }
+        } else {
+            lastErr = batchErr
         }
 
-        var restored: [CGDirectDisplayID] = []
-        var invalidated: [CGDirectDisplayID] = []
-        var remaining: [CGDirectDisplayID] = []
-        var lastErr = batchErr
-        for id in needEnable {
-            let err = enableSingle(id)
+        var invalidated: [DisabledDisplayRecord] = []
+        var remaining: [DisabledDisplayRecord] = []
+        var builtInAlert = alertedKept
+
+        for var record in toVerifyIndividually {
+            let err = enableSingle(record.id)
             if err == .success {
-                restored.append(id)
+                record.recoveryRequired = nil
+                restored.append(record)
             } else if err == .illegalArgument {
-                invalidated.append(id)
+                if record.requiresBuiltInGuard {
+                    record.recoveryRequired = true
+                    builtInAlert.append(record)
+                    lastErr = .illegalArgument
+                } else {
+                    invalidated.append(record)
+                }
             } else {
-                remaining.append(id)
+                remaining.append(record)
                 lastErr = err
             }
         }
-        return RestoreResult(remaining: remaining, alreadyActive: alreadyActive, restored: restored, invalidated: invalidated, lastError: lastErr)
+
+        return RecordRestoreResult(
+            remaining: remaining,
+            builtInRecoveryRequired: builtInAlert,
+            alreadyActive: alreadyActive,
+            restored: restored,
+            invalidated: invalidated,
+            lastError: lastErr
+        )
     }
 
-    /// 按记录重新启用物理屏；全部解决（恢复/已在线/失效清理）后删除记录。可在任意进程调用，重复调用无害
+    /// 按记录重新启用物理屏；全部解决后删除记录。若内建屏或旧版未知离线标记遇到 1001，保留告警记录并停止死循环重试。须在后台队列或 CLI 进程调用
     @discardableResult
-    static func restore(reason: String, markerURL: URL = PhysicalDisplays.markerURL) -> Bool {
-        guard let ids = pending(from: markerURL) else { return true }
+    static func restore(
+        reason: String,
+        retryAlertedBuiltIn: Bool = false,
+        markerURL: URL = PhysicalDisplays.markerURL
+    ) -> Bool {
+        guard let records = pendingRecords(from: markerURL), !records.isEmpty else { return true }
         guard let setEnabled else { return false }
 
-        let result = restoreIds(
-            ids,
+        let result = restoreRecords(
+            records,
             activeIds: Set(activeDisplays()),
+            retryAlertedBuiltIn: retryAlertedBuiltIn,
             enableBatch: { batch in
-                applyDisplayConfig { cfg in batch.forEach { _ = setEnabled(cfg, $0, true) } }
+                applyCheckedDisplayConfig { cfg in
+                    for id in batch {
+                        let e = setEnabled(cfg, id, true)
+                        if e != .success { return e }
+                    }
+                    return .success
+                }
             },
             enableSingle: { id in
-                applyDisplayConfig { cfg in _ = setEnabled(cfg, id, true) }
+                applyCheckedDisplayConfig { cfg in
+                    setEnabled(cfg, id, true)
+                }
+            },
+            verifyOnlineAfterBatch: {
+                Set(onlineDisplays()).union(activeDisplays())
             }
         )
 
-        if result.remaining.isEmpty {
+        let toPersist = (result.remaining + result.builtInRecoveryRequired).sorted { $0.id < $1.id }
+        if toPersist.isEmpty {
             try? FileManager.default.removeItem(at: markerURL)
             var parts: [String] = []
-            if !result.restored.isEmpty { parts.append("已恢复 \(result.restored)") }
-            if !result.alreadyActive.isEmpty { parts.append("已在线 \(result.alreadyActive)") }
-            if !result.invalidated.isEmpty { parts.append("已清理失效 ID \(result.invalidated)") }
+            if !result.restored.isEmpty { parts.append("已恢复 \(result.restored.map(\.id))") }
+            if !result.alreadyActive.isEmpty { parts.append("已在线 \(result.alreadyActive.map(\.id))") }
+            if !result.invalidated.isEmpty { parts.append("已清理失效 ID \(result.invalidated.map(\.id))") }
             let summary = parts.isEmpty ? "已清理记录" : parts.joined(separator: "，")
             Log.info("✅ 物理屏处理完成（\(reason)）：\(summary)")
             return true
         }
 
-        if result.remaining != ids {
-            try? JSONEncoder().encode(result.remaining).write(to: markerURL, options: .atomic)
+        if toPersist != records {
+            _ = saveRecords(toPersist, to: markerURL)
         }
-        Log.info("⚠️ 恢复物理屏失败 CGError=\(result.lastError.rawValue)（\(reason)），待重试 \(result.remaining)（已清理失效 \(result.invalidated)）")
-        return false
+
+        if !result.builtInRecoveryRequired.isEmpty {
+            let ids = result.builtInRecoveryRequired.map(\.id)
+            Log.info("⛔️ 内建屏 \(ids) 软恢复返回 CGError=1001（\(reason)），已停止重试并保留告警：请合盖等待 2–3 秒再开盖，或重启 Mac；恢复后可点击清理告警")
+        }
+        if !result.remaining.isEmpty {
+            Log.info("⚠️ 恢复物理屏失败 CGError=\(result.lastError.rawValue)（\(reason)），待重试 \(result.remaining.map(\.id))（已清理失效 \(result.invalidated.map(\.id))）")
+            return false
+        }
+        // 只剩下 builtInRecoveryRequired 时返回 true，通知调度器不要再死循环重试（告警仍保留在 UI/诊断中）
+        return true
     }
 }

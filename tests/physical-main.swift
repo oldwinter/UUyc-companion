@@ -3,6 +3,8 @@ import Foundation
 
 @main struct PhysicalDisplayTests {
     static func main() {
+        Log.writeToFile = false
+        // === 原有回归测试 ===
         // 1. 全部已在活跃列表中：跳过批处理与单屏启用
         let r1 = PhysicalDisplays.restoreIds(
             [7, 13],
@@ -46,15 +48,231 @@ import Foundation
         precondition(r4.invalidated.isEmpty)
         precondition(r4.lastError == .failure)
 
-        // 5. Marker 文件写入与清除测试
-        let tempMarker = FileManager.default.temporaryDirectory
-            .appendingPathComponent("uu-physical-test-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: tempMarker) }
-        try! JSONEncoder().encode([UInt32(7)]).write(to: tempMarker)
-        precondition(PhysicalDisplays.pending(from: tempMarker) == [7])
-        PhysicalDisplays.clearMarker(at: tempMarker)
-        precondition(PhysicalDisplays.pending(from: tempMarker) == nil)
+        // 5. Marker 文件写入与清除测试（旧版 [UInt32] 格式完全向后兼容）
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("uu-physical-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try! FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
-        print("PASS: PhysicalDisplays.restoreIds active/headless-1001/mixed/transient-shrink & marker cleanup")
+        let legacyMarker = tempDir.appendingPathComponent("legacy-disabled.json")
+        try! JSONEncoder().encode([UInt32(7)]).write(to: legacyMarker)
+        precondition(PhysicalDisplays.pending(from: legacyMarker) == [7])
+        precondition(PhysicalDisplays.pendingRecords(from: legacyMarker)?.first?.id == 7)
+        PhysicalDisplays.clearMarker(at: legacyMarker)
+        precondition(PhysicalDisplays.pending(from: legacyMarker) == nil)
+
+        // === v1.5.0 新增测试 ===
+        // 6. 主机显示形态识别（带内建屏笔记本 / 外接物理屏主机 / 无头 Mac）
+        let builtInDesc = DisplayDescriptor(id: 1, isVirtual: false, isHeadlessPlaceholder: false, isBuiltIn: true, vendor: 0x0610, model: 0xA050)
+        let extDesc = DisplayDescriptor(id: 2, isVirtual: false, isHeadlessPlaceholder: false, isBuiltIn: false, vendor: 0x10AC, model: 0xD123)
+        let headlessDesc = DisplayDescriptor(id: 7, isVirtual: false, isHeadlessPlaceholder: true, isBuiltIn: false, vendor: PhysicalDisplays.headlessVendorID, model: PhysicalDisplays.headlessModelID)
+        let virtDesc = DisplayDescriptor(id: 9, isVirtual: true, isHeadlessPlaceholder: false, isBuiltIn: false, vendor: PhysicalDisplays.virtualVendorID, model: 0x0001)
+
+        let laptopProfile = PhysicalDisplays.classifyHost(displays: [builtInDesc, extDesc, virtDesc], hasLaptopHardware: true)
+        precondition(laptopProfile.formFactor == .laptopWithBuiltIn)
+        precondition(laptopProfile.builtInIDs == [1] && laptopProfile.externalPhysicalIDs == [2])
+        precondition(laptopProfile.supportsBuiltInControls && laptopProfile.hasAnyRealPhysical)
+
+        let desktopProfile = PhysicalDisplays.classifyHost(displays: [extDesc], hasLaptopHardware: false)
+        precondition(desktopProfile.formFactor == .externalPhysicalHost)
+        precondition(!desktopProfile.supportsBuiltInControls && desktopProfile.hasAnyRealPhysical)
+
+        let headlessProfile = PhysicalDisplays.classifyHost(displays: [headlessDesc, virtDesc], hasLaptopHardware: false)
+        precondition(headlessProfile.formFactor == .headless)
+        precondition(!headlessProfile.supportsBuiltInControls && !headlessProfile.hasAnyRealPhysical)
+
+        let clamshellProfile = PhysicalDisplays.classifyHost(displays: [headlessDesc], hasLaptopHardware: true)
+        precondition(clamshellProfile.formFactor == .headless && clamshellProfile.supportsBuiltInControls)
+
+        // 7. 默认保护内建屏：allowBuiltIn=false 时仅返回外接物理屏，跳过内建屏、虚拟屏与占位屏
+        let safeTargets = PhysicalDisplays.disableTargets(from: [builtInDesc, extDesc, headlessDesc, virtDesc], allowBuiltIn: false)
+        precondition(safeTargets.map(\.id) == [2], "默认必须跳过内建屏，只禁用外接物理屏 #2")
+
+        let riskyTargets = PhysicalDisplays.disableTargets(from: [builtInDesc, extDesc, headlessDesc, virtDesc], allowBuiltIn: true)
+        precondition(riskyTargets.map(\.id) == [1, 2], "显式允许时才包含内建屏，但仍排除占位屏与虚拟屏")
+
+        // 8. 致命 Bug 回归：曾记录为内建屏遇到 CGError=1001 (.illegalArgument) 时绝不静默清除，必须进入 builtInRecoveryRequired 告警态且停止死循环重试
+        let builtInRec = DisabledDisplayRecord(id: 1, isBuiltIn: true, vendor: 0x0610, model: 0xA050, recoveryRequired: nil)
+        let unpluggedExtRec = DisabledDisplayRecord(id: 3, isBuiltIn: false, vendor: 0x10AC, model: 0x9999, recoveryRequired: nil)
+
+        let rBuiltIn1001 = PhysicalDisplays.restoreRecords(
+            [builtInRec, unpluggedExtRec],
+            activeIds: [],
+            enableBatch: { _ in .illegalArgument },
+            enableSingle: { _ in .illegalArgument }
+        )
+        precondition(rBuiltIn1001.remaining.isEmpty, "内建屏 1001 不应进入普通无限重试 remaining")
+        precondition(rBuiltIn1001.invalidated.map(\.id) == [3], "已拔出非内建屏 1001 可正常清理")
+        precondition(rBuiltIn1001.builtInRecoveryRequired.count == 1 && rBuiltIn1001.builtInRecoveryRequired[0].id == 1 && rBuiltIn1001.builtInRecoveryRequired[0].isRecoveryRequired,
+                     "内建屏 1001 必须转入 builtInRecoveryRequired 告警态，绝不能静默删除！")
+
+        // 再次运行恢复：已处于 builtInRecoveryRequired 的记录不再重复调用 enableSingle（停止死循环）
+        let rNoLoop = PhysicalDisplays.restoreRecords(
+            rBuiltIn1001.builtInRecoveryRequired,
+            activeIds: [],
+            enableBatch: { _ in preconditionFailure("告警态内建屏不应死循环调用 enableBatch") },
+            enableSingle: { _ in preconditionFailure("告警态内建屏不应死循环调用 enableSingle") }
+        )
+        precondition(rNoLoop.builtInRecoveryRequired.map(\.id) == [1])
+
+        // 用户合盖重开或重启后，内建屏 #1 回到 activeIds -> 自动解除告警！
+        let rRecovered = PhysicalDisplays.restoreRecords(
+            rBuiltIn1001.builtInRecoveryRequired,
+            activeIds: [1],
+            enableBatch: { _ in preconditionFailure("已在线不应调用 enableBatch") },
+            enableSingle: { _ in preconditionFailure("已在线不应调用 enableSingle") }
+        )
+        precondition(rRecovered.builtInRecoveryRequired.isEmpty && rRecovered.alreadyActive.map(\.id) == [1])
+
+        // 结构化 marker 落盘与清理告警
+        let structMarker = tempDir.appendingPathComponent("structured-disabled.json")
+        let alertedData = try! JSONEncoder().encode(rBuiltIn1001.builtInRecoveryRequired)
+        try! alertedData.write(to: structMarker)
+        precondition(PhysicalDisplays.builtInRecoveryAlerts(from: structMarker).map(\.id) == [1])
+        precondition(!PhysicalDisplays.hasRetryablePending(from: structMarker), "仅剩告警态内建屏时 hasRetryablePending 应为 false")
+        PhysicalDisplays.clearBuiltInRecoveryAlerts(at: structMarker)
+        precondition(PhysicalDisplays.pendingRecords(from: structMarker) == nil)
+
+        // 9. 内建屏隐私暗屏落盘与恢复状态机（含幂等防覆盖原亮度 + 离线保留 + 在线无损还原）
+        let dimMarker = tempDir.appendingPathComponent("dimmed-builtin.json")
+        var simulatedBrightness: Float = 0.72
+        let mockBackend = BuiltInBrightnessController.Backend(
+            canControl: { $0 == 1 },
+            getBrightness: { _ in simulatedBrightness },
+            setBrightness: { id, val in
+                guard id == 1 else { return false }
+                simulatedBrightness = val
+                return true
+            }
+        )
+
+        precondition(BuiltInBrightnessController.dim(displayIDs: [1], markerURL: dimMarker, backend: mockBackend))
+        precondition(abs(simulatedBrightness - 0.0) < 0.001, "暗屏后背光应为 0")
+        let savedDim = BuiltInBrightnessController.pendingRecords(from: dimMarker)
+        precondition(savedDim?.count == 1 && abs((savedDim?.first?.originalBrightness ?? 0) - 0.72) < 0.001)
+
+        // 重复调用 dim()（幂等保护）：绝不能用当前 0.0 覆盖已落盘的原亮度 0.72！
+        precondition(BuiltInBrightnessController.dim(displayIDs: [1], markerURL: dimMarker, backend: mockBackend))
+        let savedDimAgain = BuiltInBrightnessController.pendingRecords(from: dimMarker)
+        precondition(abs((savedDimAgain?.first?.originalBrightness ?? 0) - 0.72) < 0.001, "重复暗屏绝不能覆盖已落盘原亮度")
+
+        // 若内建屏暂时离线（合盖中），restore 应保留 marker 以便开盖后还原
+        let offlineRestore = BuiltInBrightnessController.restore(reason: "合盖中测试", onlineDisplayIDs: [], markerURL: dimMarker, backend: mockBackend)
+        precondition(!offlineRestore && BuiltInBrightnessController.pendingRecords(from: dimMarker) != nil)
+
+        // 内建屏重新在线，restore 无损还原原亮度 0.72 并删除 marker
+        let onlineRestore = BuiltInBrightnessController.restore(reason: "远程结束", onlineDisplayIDs: [1], markerURL: dimMarker, backend: mockBackend)
+        precondition(onlineRestore)
+        precondition(abs(simulatedBrightness - 0.72) < 0.001, "应无损还原至 0.72，实际 \(simulatedBrightness)")
+        precondition(BuiltInBrightnessController.pendingRecords(from: dimMarker) == nil)
+
+        // 10. 笔记本 keepWarmDevice 不抢主屏逻辑测试（纯策略断言）
+        precondition(DisplayManager.shouldPromoteVirtualToMain(isRemoteSessionActive: true, hasRealPhysicalDisplay: true) == true)
+        precondition(DisplayManager.shouldPromoteVirtualToMain(isRemoteSessionActive: false, hasRealPhysicalDisplay: true) == false,
+                     "带真实物理屏的 Mac 在待机 keepWarm 或宽限期绝不能抢占主屏")
+        precondition(DisplayManager.shouldPromoteVirtualToMain(isRemoteSessionActive: false, hasRealPhysicalDisplay: false) == true,
+                     "无头 Mac 待机 keepWarm 应维持主屏")
+
+        // 11. P0-2 回归测试：旧版 [UInt32] JSON（如 [1]）在离线状态解码时，CGDisplayIsBuiltin 返回 false，
+        // 必须保守标记 identityUnknown=true，遇 1001 时进入 builtInRecoveryRequired 并保留 marker，绝不静默 invalidated！
+        let legacyOfflineMarker = tempDir.appendingPathComponent("legacy-offline-builtin.json")
+        try! JSONEncoder().encode([UInt32(1)]).write(to: legacyOfflineMarker)
+        let migratedRecords = PhysicalDisplays.pendingRecords(
+            from: legacyOfflineMarker,
+            isOnlineLookup: { _ in false },
+            isBuiltInLookup: { _ in false },
+            vendorLookup: { _ in 0 },
+            modelLookup: { _ in 0 }
+        )
+        precondition(migratedRecords?.count == 1)
+        precondition(migratedRecords?[0].isIdentityUnknown == true && migratedRecords?[0].requiresBuiltInGuard == true,
+                     "离线旧版 [UInt32] 标记必须保守置 identityUnknown=true")
+
+        let legacy1001 = PhysicalDisplays.restoreRecords(
+            migratedRecords!,
+            activeIds: [],
+            enableBatch: { _ in .illegalArgument },
+            enableSingle: { _ in .illegalArgument }
+        )
+        precondition(legacy1001.invalidated.isEmpty, "离线旧版 [UInt32] 遇 1001 绝不能被静默 invalidated")
+        precondition(legacy1001.builtInRecoveryRequired.map(\.id) == [1] && legacy1001.builtInRecoveryRequired[0].isRecoveryRequired,
+                     "离线旧版 [UInt32] 遇 1001 必须进入 builtInRecoveryRequired 告警态")
+        // 持久化告警后检查 builtInRecoveryAlerts 仍能识别并保留 marker
+        try! JSONEncoder().encode(legacy1001.builtInRecoveryRequired).write(to: legacyOfflineMarker)
+        precondition(PhysicalDisplays.builtInRecoveryAlerts(from: legacyOfflineMarker).map(\.id) == [1])
+        precondition(!PhysicalDisplays.hasRetryablePending(from: legacyOfflineMarker))
+
+        // 12. P1-7 回归测试：批量恢复 enableBatch 返回 .success 但二次核验发现部分 ID 仍未上线 -> 必须回退逐个启用并捕获 1001
+        let partialBatch = PhysicalDisplays.restoreRecords(
+            [
+                DisabledDisplayRecord(id: 1, isBuiltIn: true, vendor: 0x0610, model: 0xA050, recoveryRequired: nil),
+                DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil),
+            ],
+            activeIds: [],
+            enableBatch: { _ in .success },
+            enableSingle: { id in id == 1 ? .illegalArgument : .success },
+            verifyOnlineAfterBatch: { [2] }
+        )
+        precondition(partialBatch.restored.map(\.id) == [2], "#2 已核验上线应计入 restored")
+        precondition(partialBatch.builtInRecoveryRequired.map(\.id) == [1], "#1 批量后未上线且单屏返回 1001 必须转入告警")
+        precondition(partialBatch.invalidated.isEmpty)
+
+        // 13. P0-3 回归测试：DisplayManager.recoverIfNeeded 绝不在主线程同步调用 applyDisplayConfig
+        let p03Marker = tempDir.appendingPathComponent("p03-alert.json")
+        let activeNow = PhysicalDisplays.activeDisplays()
+        let testAlertID = activeNow.first ?? 999_999
+        let p03Record = DisabledDisplayRecord(id: testAlertID, isBuiltIn: true, vendor: 0x0610, model: 0xA050, recoveryRequired: true)
+        try! JSONEncoder().encode([p03Record]).write(to: p03Marker)
+
+        var applyOnMainThreadCalls = 0
+        PhysicalDisplays.onApplyDisplayConfig = { isMain in
+            if isMain { applyOnMainThreadCalls += 1 }
+        }
+        defer { PhysicalDisplays.onApplyDisplayConfig = nil }
+
+        let dm = DisplayManager()
+        dm.recoverIfNeeded(physicalMarkerURL: p03Marker, observeExternalChanges: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        precondition(applyOnMainThreadCalls == 0, "recoverIfNeeded 绝不能在主线程同步调用 applyDisplayConfig，实际主线程调用次数=\(applyOnMainThreadCalls)")
+
+        // 14. P1-3 & P1-6 回归测试：休眠态或读数 <= 0.02 拒绝落盘原亮度；合盖离线 restore 不反复重写文件
+        let rejectDimMarker = tempDir.appendingPathComponent("reject-dim.json")
+        let asleepBackend = BuiltInBrightnessController.Backend(
+            canControl: { _ in true },
+            isAsleep: { _ in true },
+            getBrightness: { _ in 0.6 },
+            setBrightness: { _, _ in true }
+        )
+        precondition(!BuiltInBrightnessController.dim(displayIDs: [1], markerURL: rejectDimMarker, backend: asleepBackend))
+        precondition(BuiltInBrightnessController.pendingRecords(from: rejectDimMarker) == nil, "休眠态内建屏绝不能落盘暗屏记录")
+
+        let lowBrightBackend = BuiltInBrightnessController.Backend(
+            canControl: { _ in true },
+            isAsleep: { _ in false },
+            getBrightness: { _ in 0.01 },
+            setBrightness: { _, _ in true }
+        )
+        precondition(!BuiltInBrightnessController.dim(displayIDs: [1], markerURL: rejectDimMarker, backend: lowBrightBackend))
+        precondition(BuiltInBrightnessController.pendingRecords(from: rejectDimMarker) == nil, "读数 <= 0.02 绝不能存作原亮度")
+
+        // 合盖离线期间重复 restore 不重写 dimmed-builtin.json（验证 inode 与 mtime 均未变动）
+        let noRewriteMarker = tempDir.appendingPathComponent("no-rewrite-dim.json")
+        precondition(BuiltInBrightnessController.dim(displayIDs: [1], markerURL: noRewriteMarker, backend: mockBackend))
+        let attrsBefore = try! FileManager.default.attributesOfItem(atPath: noRewriteMarker.path)
+        let inodeBefore = attrsBefore[.systemFileNumber] as? NSNumber
+        let mtimeBefore = attrsBefore[.modificationDate] as? Date
+        Thread.sleep(forTimeInterval: 0.05)
+        precondition(!BuiltInBrightnessController.restore(reason: "合盖离线", onlineDisplayIDs: [], markerURL: noRewriteMarker, backend: mockBackend))
+        let attrsAfter = try! FileManager.default.attributesOfItem(atPath: noRewriteMarker.path)
+        precondition((attrsAfter[.systemFileNumber] as? NSNumber) == inodeBefore && (attrsAfter[.modificationDate] as? Date) == mtimeBefore,
+                     "离线无变化时绝不重复重写 dimmed-builtin.json")
+
+        // 15. P1-4 回归测试：clearResidualMarkers 保护活跃远控会话与正常熄屏/暗屏状态
+        precondition(!DisplayManager.canClearResidualMarkers(isRemoteSessionActive: true, physicalOff: false, builtInDimmed: false, wedged: false, builtInRecoveryRequired: false).allowed)
+        precondition(!DisplayManager.canClearResidualMarkers(isRemoteSessionActive: false, physicalOff: true, builtInDimmed: false, wedged: false, builtInRecoveryRequired: false).allowed)
+        precondition(!DisplayManager.canClearResidualMarkers(isRemoteSessionActive: false, physicalOff: false, builtInDimmed: true, wedged: false, builtInRecoveryRequired: false).allowed)
+        precondition(DisplayManager.canClearResidualMarkers(isRemoteSessionActive: false, physicalOff: false, builtInDimmed: false, wedged: true, builtInRecoveryRequired: false).allowed)
+        precondition(DisplayManager.canClearResidualMarkers(isRemoteSessionActive: false, physicalOff: false, builtInDimmed: false, wedged: false, builtInRecoveryRequired: true).allowed)
+
+        print("PASS: PhysicalDisplays host-mode, built-in protection, legacy offline 1001 guard, batch verify, async recoverIfNeeded, BuiltInBrightness guards & clearResidualMarkers protection")
     }
 }

@@ -1,5 +1,4 @@
-// 连入/断开 → 选设备配置 → 建屏/还原
-// 只处理 UU 设备列表里、且填了分辨率的设备；读不到名字或认不出就不调整，交给 UU远程 自己处理
+// 连入/断开 → 按优先级解析分辨率（会话操作 → 按设备记忆 → 静态配置 → 容错回退）→ 建屏/原地变焦/宽限复用/还原
 import AppKit
 
 final class Coordinator {
@@ -11,11 +10,19 @@ final class Coordinator {
     var onChange: (() -> Void)?
 
     private(set) var controllerName: String?
-    /// 当前远控会话（或手动预览）内用户通过菜单栏手动指定的虚拟屏规格，优先于自动识别
+    /// 当前远控会话（或手动预览）内用户通过菜单栏/校准器/HTTP 指定的虚拟屏规格，优先于自动识别
     private(set) var manualOverride: DeviceConfig?
+    /// 当前远控会话内用户显式选择了「本机屏幕 / 不调整」
+    private(set) var sessionNoAdjust = false
+    /// 断线虚拟屏复用宽限期状态
+    private(set) var graceState = DisconnectGraceState()
     var lastOpenedSettingsPane: SettingsPane?
-    private var openedUUWindow = false
+
+    private var uuWindowRetries = 0
     private var openingUUWindow = false
+    private var uuRetryWorkItem: DispatchWorkItem?
+    private var unknownFallbackWorkItem: DispatchWorkItem?
+    private var graceWorkItem: DispatchWorkItem?
     private var swappedOrientation = false
     private var shuttingDown = false
     private var wakeObserver: NSObjectProtocol?
@@ -26,6 +33,7 @@ final class Coordinator {
     var connected: Bool { monitor.connected || simulatedName != nil }
 
     deinit {
+        cancelTimers()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
@@ -33,7 +41,15 @@ final class Coordinator {
 
     func start() {
         display.shouldDisablePhysical = { [weak self] in self?.physicalDisableAllowed ?? false }
+        display.shouldAllowDisableBuiltIn = { [weak self] in self?.store.config.shouldAllowDisableBuiltIn ?? false }
+        display.shouldDimBuiltInDisplay = { [weak self] in self?.builtInDimAllowed ?? false }
         display.isRemoteSessionActive = { [weak self] in self?.connected ?? false }
+        display.onExternalModeChange = { [weak self] pw, ph, hiDPI in
+            self?.handleExternalModeChange(pixelWidth: pw, pixelHeight: ph, hiDPI: hiDPI)
+        }
+        display.onStateRefreshNeeded = { [weak self] in
+            self?.onChange?()
+        }
         display.recoverIfNeeded()
         monitor.onConnect = { [weak self] in self?.handleConnect() }
         monitor.onDisconnect = { [weak self] in self?.handleDisconnect() }
@@ -49,14 +65,29 @@ final class Coordinator {
                 Log.info("检测到屏幕唤醒，立即检查显示恢复与远控状态")
                 self?.monitor.poke()
                 self?.display.pokeAfterWake()
+                self?.onChange?()
             }
         }
         applyKeepWarmIfIdle()
     }
 
+    private func cancelTimers() {
+        uuRetryWorkItem?.cancel()
+        uuRetryWorkItem = nil
+        unknownFallbackWorkItem?.cancel()
+        unknownFallbackWorkItem = nil
+        graceWorkItem?.cancel()
+        graceWorkItem = nil
+    }
+
     /// 开关打开、处于远控会话且私有 API 可用时才关闭物理屏；待机保活（keepWarm）期间绝不熄灭物理屏
     var physicalDisableAllowed: Bool {
         connected && store.config.shouldDisablePhysical && PhysicalDisplays.available
+    }
+
+    /// 处于远控会话且用户启用内建屏隐私暗屏，同时存在在线内建屏时生效
+    var builtInDimAllowed: Bool {
+        connected && store.config.shouldDimBuiltInDisplay && PhysicalDisplays.currentHostProfile().hasBuiltInOnline
     }
 
     var canSwapOrientation: Bool {
@@ -73,8 +104,23 @@ final class Coordinator {
         return "\(ep.width)×\(ep.height)"
     }
 
+    var hasRememberedForCurrentDevice: Bool {
+        guard let name = controllerName else { return false }
+        return store.config.rememberedChoice(for: name) != nil
+    }
+
+    var isCurrentDeviceUnknown: Bool {
+        guard let name = controllerName else { return false }
+        return store.device(named: name) == nil
+    }
+
     var needsRecovery: Bool {
-        display.physicalOff || PhysicalDisplays.pending != nil || display.hasSavedStates || display.wedged
+        display.physicalOff
+            || display.builtInDimmed
+            || display.builtInRecoveryRequired
+            || PhysicalDisplays.hasRetryablePending
+            || display.hasSavedStates
+            || display.wedged
     }
 
     var preferredSettingsPane: SettingsPane? {
@@ -87,6 +133,9 @@ final class Coordinator {
     }
 
     var statusSummary: (primary: String, secondary: String?) {
+        if display.builtInRecoveryRequired {
+            return ("⚠️ 内建屏无法软恢复（CGError=1001）", "请合盖等待 2–3 秒再开盖，或重启 Mac；恢复后可点击下方清理告警")
+        }
         if display.wedged {
             return ("⛔️ 屏幕设置无响应，请重启 Mac", "可在设置或诊断中尝试恢复，或直接重启")
         }
@@ -106,6 +155,10 @@ final class Coordinator {
             return ("⚠️ 缺少辅助功能权限", "暂无法自动识别控制端设备")
         }
         if !connected {
+            if graceState.active, let c = display.current, display.isActive {
+                let who = graceState.deviceName ?? "上次设备"
+                return ("断线宽限保留中 · \(c.sizeLabel)", "若「\(who)」在宽限期内重连将直接复用虚拟屏")
+            }
             if let c = display.current, display.isActive {
                 if manualOverride != nil {
                     return ("手动虚拟屏 \(c.sizeLabel)", c.detailSummary)
@@ -117,130 +170,251 @@ final class Coordinator {
         let who = controllerName ?? "未知设备"
         if let c = display.current, display.isActive {
             let mode = manualOverride != nil ? "手动指定" : "虚拟屏已匹配"
-            let detail = display.physicalOff ? "\(c.detailSummary) · 物理屏已软关闭" : c.detailSummary
-            return ("\(who) 已连接 · \(mode) \(c.sizeLabel)", detail)
+            var tags: [String] = [c.detailSummary]
+            if display.physicalOff { tags.append("外接物理屏已软关闭") }
+            if display.builtInDimmed { tags.append("内建屏已隐私暗屏") }
+            return ("\(who) 已连接 · \(mode) \(c.sizeLabel)", tags.joined(separator: " · "))
         }
-        let reason = controllerName == nil ? "正在或未能读取控制端设备名" : "该设备已设为「不指定分辨率」"
+        let plan = DisplayResolutionResolver.resolve(
+            controllerName: controllerName,
+            config: store.config,
+            sessionOverride: manualOverride,
+            sessionNoAdjust: sessionNoAdjust
+        )
+        let reason: String
+        if case .noAdjust(let r) = plan {
+            reason = r
+        } else {
+            reason = controllerName == nil ? "正在或未能读取控制端设备名" : "该设备当前不调整分辨率"
+        }
         return ("\(who) 已连接 · 虚拟屏没有调整", reason)
     }
 
     var statusText: String {
-        if display.wedged { return "⛔️ 屏幕设置无响应，请重启 Mac" }
-        if store.config.paused { return "虚拟屏已暂停：连接时不做调整" }
-        if !UUReader.isTrusted && simulatedName == nil {
-            if connected {
-                if let c = display.current, display.isActive, manualOverride != nil {
-                    return "远控已连接 · 手动指定 \(c.sizeLabel)（未授辅助功能权限）"
-                }
-                return "⚠️ 远控已连接 · 缺少辅助功能权限，无法自动识别设备"
-            }
-            return "⚠️ 缺少辅助功能权限：暂无法识别控制端设备"
+        let s = statusSummary
+        if let sub = s.secondary, !sub.isEmpty {
+            return "\(s.primary)（\(sub)）"
         }
-        if !connected {
-            if let c = display.current, display.isActive {
-                return "待机就绪 · 虚拟屏已预备 \(c.sizeLabel)"
-            }
-            return "等待其它设备连接中"
-        }
-        let who = controllerName ?? "未知设备"
-        if let c = display.current, display.isActive {
-            let mode = manualOverride != nil ? "手动指定" : "虚拟屏已匹配"
-            return "\(who) 已连接 · \(mode) \(c.sizeLabel)\(display.physicalOff ? " · 物理屏幕已软关闭" : "")"
-        }
-        return "\(who) 已连接 · 虚拟屏没有调整"
+        return s.primary
     }
 
-    // MARK: - 事件
+    // MARK: - 连接事件
 
     func handleConnect() {
         guard !shuttingDown else { return }
+        graceWorkItem?.cancel()
+        graceWorkItem = nil
+
         if let name = simulatedName ?? monitor.currentController {
             resolve(name)
             return
         }
         if manualOverride != nil {
+            graceState.cancel()
             display.syncSessionState()
+        } else if graceState.active {
+            // 宽限期内收到连入但尚未读到控制端名：绝不让定时器已取消而 graceState.active 永久悬空。
+            // 设置短兜底窗口（4.5s）等待控制端名识别；若始终未识别且未开启未知设备回退，则自动清理宽限态。
+            display.syncSessionState()
+            let settleGrace = DispatchWorkItem { [weak self] in
+                guard let self, self.graceState.active, self.controllerName == nil, self.manualOverride == nil else { return }
+                self.graceState.cancel()
+                if !self.store.config.shouldFallbackToLastOnUnknown {
+                    Log.info("重连后未识别到控制端名称，结束宽限期保留并清理虚拟屏")
+                    self.display.remove()
+                }
+                self.onChange?()
+            }
+            graceWorkItem = settleGrace
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: settleGrace)
         }
         onChange?()
         guard !store.config.paused else { return }
         openUUWindowOnceIfNeeded()
+        scheduleUnknownFallbackIfNeeded()
     }
 
     func handleDisconnect() {
+        uuRetryWorkItem?.cancel()
+        uuRetryWorkItem = nil
+        unknownFallbackWorkItem?.cancel()
+        unknownFallbackWorkItem = nil
+        graceWorkItem?.cancel()
+        graceWorkItem = nil
+
+        let previousController = controllerName
         controllerName = nil
         manualOverride = nil
-        openedUUWindow = false
+        sessionNoAdjust = false
+        uuWindowRetries = 0
         openingUUWindow = false
         swappedOrientation = false
 
+        // 无论是否进入宽限期，断线瞬间立刻还原内建屏背光亮度，避免本地用户黑屏
+        if display.builtInDimmed {
+            display.restoreBuiltInBrightnessNow(reason: "远程断开")
+        }
+
         if !shuttingDown, !store.config.paused, let warm = keepWarmConfig() {
-            if display.physicalOff || PhysicalDisplays.pending != nil || display.hasSavedStates {
-                display.restorePhysicalNow()
+            graceState.cancel()
+            if display.physicalOff || PhysicalDisplays.hasRetryablePending || display.hasSavedStates {
+                display.restorePhysicalNow(override: false)
             }
             if !display.matches(warm) {
                 display.create(warm)
             } else {
                 display.syncSessionState()
             }
-        } else {
-            display.remove()
+            onChange?()
+            return
         }
+
+        let graceSec = store.config.effectiveDisconnectGraceSeconds
+        if !shuttingDown, !store.config.paused, graceSec > 0, display.isActive,
+           graceState.begin(deviceName: previousController, config: display.current, graceSeconds: graceSec, now: Date()) {
+            Log.info("进入断线复用宽限期（\(graceSec) 秒）：暂保留虚拟屏 \(display.current?.sizeLabel ?? "") 等待重连复用")
+            // 若软关了外接物理屏，宽限期先恢复物理屏并将主屏交还物理屏
+            if display.physicalOff || PhysicalDisplays.hasRetryablePending {
+                display.restorePhysicalNow(override: false)
+            } else {
+                display.syncSessionState()
+            }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                guard !self.connected, self.graceState.active else { return }
+                self.graceState.cancel()
+                Log.info("断线宽限期满未重连，正常移除虚拟屏")
+                self.display.remove()
+                self.onChange?()
+            }
+            graceWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + TimeInterval(graceSec), execute: work)
+            onChange?()
+            return
+        }
+
+        graceState.cancel()
+        display.remove()
         onChange?()
     }
 
     private func handleControllersUpdate(_ controllers: [String]?) {
         guard !shuttingDown, connected, !store.config.paused, simulatedName == nil else { return }
         if let name = controllers?.first ?? monitor.currentController {
+            uuRetryWorkItem?.cancel()
+            uuRetryWorkItem = nil
+            unknownFallbackWorkItem?.cancel()
+            unknownFallbackWorkItem = nil
             resolve(name)
         } else if controllers == nil, controllerName == nil {
             openUUWindowOnceIfNeeded()
         }
     }
 
+    /// 唤醒/未读到控制端名容错：首次打开 UU 主窗口；若 2 秒仍未读到设备名，自动补试 1 次
     private func openUUWindowOnceIfNeeded() {
-        guard !openedUUWindow, !openingUUWindow, UUReader.isTrusted, simulatedName == nil else { return }
+        guard uuWindowRetries < 2, !openingUUWindow, UUReader.isTrusted, simulatedName == nil else { return }
         openingUUWindow = true
+        let attempt = uuWindowRetries + 1
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let hasWindow = UUReader.hasMainWindow
             var didTry = false
-            if !hasWindow {
-                Log.info("UU 主窗口未打开，异步尝试打开以读取控制端名称")
+            if !hasWindow || attempt > 1 {
+                Log.info("UU 主窗口未读到控制端名，异步尝试唤起（第 \(attempt)/2 次）")
                 UUReader.showMainWindow()
                 didTry = true
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.openingUUWindow = false
-                if didTry { self.openedUUWindow = true }
+                if didTry { self.uuWindowRetries = attempt }
+                guard self.connected, self.controllerName == nil, !self.shuttingDown, !self.store.config.paused else { return }
+                self.monitor.poke()
+                if self.uuWindowRetries < 2 {
+                    self.uuRetryWorkItem?.cancel()
+                    let retry = DispatchWorkItem { [weak self] in
+                        guard let self, self.connected, self.controllerName == nil, !self.shuttingDown else { return }
+                        self.openUUWindowOnceIfNeeded()
+                    }
+                    self.uuRetryWorkItem = retry
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: retry)
+                }
             }
         }
+    }
+
+    private func scheduleUnknownFallbackIfNeeded() {
+        guard store.config.shouldFallbackToLastOnUnknown else { return }
+        unknownFallbackWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.connected, self.controllerName == nil,
+                  self.manualOverride == nil, !self.sessionNoAdjust,
+                  !self.shuttingDown, !self.store.config.paused else { return }
+            let plan = DisplayResolutionResolver.resolve(
+                controllerName: nil,
+                config: self.store.config,
+                sessionOverride: nil,
+                sessionNoAdjust: false,
+                allowUnknownFallback: true
+            )
+            if case .useConfig(let cfg, .fallbackMostRecent) = plan {
+                self.graceWorkItem?.cancel()
+                self.graceWorkItem = nil
+                self.graceState.cancel()
+                Log.info("持续未读到控制端名，按容错开关回退最近一次虚拟屏规格：\(cfg.name) (\(cfg.sizeLabel))")
+                self.applyResolved(cfg)
+            }
+        }
+        unknownFallbackWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: work)
     }
 
     private func resolve(_ name: String) {
         guard !store.config.paused else { return }
         if controllerName != name {
             if manualOverride == nil { swappedOrientation = false }
+            sessionNoAdjust = false
             controllerName = name
             Log.info("控制端：\(name)")
         }
-        if manualOverride != nil {
-            display.syncSessionState()
-            onChange?()
-            return
-        }
-        let cfg: DeviceConfig?
-        if let known = store.device(named: name) {
-            cfg = known
-        } else if simulatedName != nil {
-            // 调试模拟：未配置的名称用固定测试尺寸
-            cfg = DeviceConfig(name: name, kind: .tablet, width: 2360, height: 1640)
+
+        let plan: ResolvedDisplayPlan
+        if simulatedName != nil,
+           manualOverride == nil,
+           !sessionNoAdjust,
+           store.device(named: name) == nil,
+           store.config.rememberedChoice(for: name) == nil {
+            // 调试模拟：未配置且无记忆的名称用固定测试尺寸
+            plan = .useConfig(DeviceConfig(name: name, kind: .tablet, width: 2360, height: 1640, customEnabled: true), source: .staticDeviceConfig)
         } else {
-            cfg = nil
-            if !display.isActive {
-                Log.info("「\(name)」不在设备列表里，不调整")
-            }
+            plan = DisplayResolutionResolver.resolve(
+                controllerName: name,
+                config: store.config,
+                sessionOverride: manualOverride,
+                sessionNoAdjust: sessionNoAdjust
+            )
         }
-        apply(cfg)
+
+        switch plan {
+        case .useConfig(let cfg, let source):
+            let effective = applySwapped(cfg)
+            let outcome = graceState.handleReconnect(resolvedConfig: effective)
+            if case .reuseExisting = outcome, display.matches(effective) {
+                Log.info("♻️ 宽限期内同一设备重连，直接复用现有虚拟屏 \(effective.sizeLabel)（来源：\(source.rawValue)）")
+                display.syncSessionState()
+                onChange?()
+                return
+            }
+            applyResolved(effective)
+        case .noAdjust(let reason):
+            graceState.cancel()
+            if !display.isActive {
+                Log.info("「\(name)」不调整：\(reason)")
+            } else {
+                display.remove()
+            }
+            onChange?()
+        }
     }
 
     private func applySwapped(_ cfg: DeviceConfig) -> DeviceConfig {
@@ -251,30 +425,28 @@ final class Coordinator {
         return copy
     }
 
-    private func apply(_ cfg: DeviceConfig?) {
+    private func applyResolved(_ cfg: DeviceConfig) {
         defer { onChange?() }
-        guard let cfg, cfg.kind != .computer, cfg.hasSize else {
+        guard cfg.hasSize else {
             if display.isActive { display.remove() }
             return
         }
-        let effective = applySwapped(cfg)
-        if display.matches(effective) {
+        if display.matches(cfg) {
             display.syncSessionState()
             return
         }
-        display.create(effective)
+        display.create(cfg)
     }
 
     private func keepWarmConfig() -> DeviceConfig? {
         guard let targetName = store.config.keepWarmDevice,
               let cfg = store.device(named: targetName),
-              cfg.kind != .computer,
-              cfg.hasSize else { return nil }
+              cfg.shouldApplyStaticResolution else { return nil }
         return cfg
     }
 
     private func applyKeepWarmIfIdle() {
-        guard !shuttingDown, !connected, !store.config.paused else { return }
+        guard !shuttingDown, !connected, !store.config.paused, !graceState.active else { return }
         if let warm = keepWarmConfig() {
             if !display.matches(warm) {
                 Log.info("待机预热虚拟屏：\(warm.name) (\(warm.sizeLabel))")
@@ -288,12 +460,41 @@ final class Coordinator {
         onChange?()
     }
 
-    // MARK: - 菜单操作
+    // MARK: - 记忆持久化与外部切屏捕获
+
+    private func rememberIfEnabled(width: Int, height: Int, hiDPI: Bool, label: String, slotName: String? = nil, forDevice explicitDevice: String? = nil) {
+        guard store.config.shouldRememberLastResolution else { return }
+        guard let targetName = explicitDevice ?? controllerName, !targetName.isEmpty else { return }
+        let choice = RememberedDisplayChoice.custom(width: width, height: height, hiDPI: hiDPI, label: label, slotName: slotName)
+        var cfg = store.config
+        cfg.recordChoice(choice, for: targetName)
+        store.config = cfg
+        Log.info("已为「\(targetName)」记住上次分辨率：\(choice.sizeLabel)\(slotName.map { "（槽位：\($0)）" } ?? "")")
+    }
+
+    private func handleExternalModeChange(pixelWidth: Int, pixelHeight: Int, hiDPI: Bool) {
+        guard connected, !store.config.paused, let name = controllerName else {
+            onChange?()
+            return
+        }
+        let updated = DeviceConfig(name: name, kind: .tablet, width: pixelWidth, height: pixelHeight, hiDPI: hiDPI, customEnabled: true)
+        if manualOverride != nil {
+            manualOverride = updated
+        }
+        rememberIfEnabled(width: pixelWidth, height: pixelHeight, hiDPI: hiDPI, label: "系统/UU 调整", forDevice: name)
+        onChange?()
+    }
+
+    // MARK: - 菜单、校准器与 HTTP 同步操作
 
     func setPaused(_ paused: Bool) {
         store.config.paused = paused
+        graceWorkItem?.cancel()
+        graceWorkItem = nil
+        graceState.cancel()
         if paused {
             manualOverride = nil
+            sessionNoAdjust = false
             display.remove()
         } else if connected {
             handleConnect()
@@ -303,16 +504,39 @@ final class Coordinator {
         onChange?()
     }
 
-    /// 菜单栏手动切换虚拟屏规格（当前会话生效；传入 nil 则恢复自动按设备匹配）
-    func applyManualOverride(_ cfg: DeviceConfig?) {
+    /// 菜单栏手动切换虚拟屏规格（传入 nil 则恢复自动按设备匹配）
+    func applyManualOverride(_ cfg: DeviceConfig?, slotName: String? = nil, remember: Bool = true) {
         swappedOrientation = false
+        sessionNoAdjust = false
+        graceWorkItem?.cancel()
+        graceWorkItem = nil
+        graceState.cancel()
+
         if let cfg {
-            manualOverride = cfg
-            Log.info("手动切换虚拟屏规格：\(cfg.name) (\(cfg.sizeLabel))")
-            display.create(cfg)
+            let effective = DeviceConfig(
+                name: controllerName ?? cfg.name,
+                kind: cfg.kind,
+                width: cfg.width,
+                height: cfg.height,
+                hiDPI: cfg.hiDPI,
+                customEnabled: true
+            )
+            manualOverride = effective
+            Log.info("手动切换虚拟屏规格：\(cfg.name) (\(effective.sizeLabel))")
+            display.create(effective)
+            if remember && connected {
+                rememberIfEnabled(
+                    width: effective.effectivePixels.width,
+                    height: effective.effectivePixels.height,
+                    hiDPI: effective.hiDPI,
+                    label: cfg.name,
+                    slotName: slotName
+                )
+            }
             onChange?()
             return
         }
+
         manualOverride = nil
         Log.info("恢复自动按设备匹配虚拟屏")
         if connected && !store.config.paused {
@@ -330,10 +554,145 @@ final class Coordinator {
         }
     }
 
+    /// 菜单栏显式选择「本机屏幕 / 不调整」；若开启记忆且已识别控制端，记为 .noAdjust 避免下次强行切屏
+    func selectNoAdjustForCurrentSession(remember: Bool = true) {
+        swappedOrientation = false
+        manualOverride = nil
+        sessionNoAdjust = true
+        graceWorkItem?.cancel()
+        graceWorkItem = nil
+        graceState.cancel()
+
+        if remember && store.config.shouldRememberLastResolution, let name = controllerName {
+            var cfg = store.config
+            cfg.recordChoice(.noAdjust(), for: name)
+            store.config = cfg
+            Log.info("已为「\(name)」记住：使用本机屏幕（不调整）")
+        }
+        display.remove()
+        onChange?()
+    }
+
+    func forgetRememberedForCurrentDevice() {
+        guard let name = controllerName else { return }
+        var cfg = store.config
+        cfg.forgetRememberedChoice(for: name)
+        store.config = cfg
+        manualOverride = nil
+        sessionNoAdjust = false
+        Log.info("已忘记「\(name)」的上次分辨率记忆")
+        if connected && !store.config.paused {
+            resolve(name)
+        } else {
+            onChange?()
+        }
+    }
+
+    /// 未知设备连入并已有活跃虚拟屏时，一键保存当前规格为该设备配置与记忆
+    func saveCurrentSpecForCurrentDevice() {
+        guard let name = controllerName, let active = display.current, active.hasSize else { return }
+        let ep = active.effectivePixels
+        var cfg = store.config
+        if let idx = cfg.devices.firstIndex(where: { $0.name == name }) {
+            cfg.devices[idx].width = ep.width
+            cfg.devices[idx].height = ep.height
+            cfg.devices[idx].hiDPI = active.hiDPI
+            cfg.devices[idx].customEnabled = true
+        } else {
+            let guessedKind = Presets.guessKind(name: name, isComputerGroup: false)
+            cfg.devices.append(DeviceConfig(
+                name: name,
+                kind: guessedKind,
+                width: ep.width,
+                height: ep.height,
+                hiDPI: active.hiDPI,
+                customEnabled: true
+            ))
+        }
+        if cfg.shouldRememberLastResolution {
+            cfg.recordChoice(.custom(width: ep.width, height: ep.height, hiDPI: active.hiDPI, label: name), for: name)
+        }
+        store.config = cfg
+        Log.info("已为「\(name)」保存当前虚拟屏规格：\(active.sizeLabel)")
+        onChange?()
+    }
+
+    func setRememberLastResolution(_ on: Bool) {
+        store.config.rememberLastResolution = on
+        Log.info("设置：自动记住各设备上次分辨率 → \(on ? "开" : "关")")
+        onChange?()
+    }
+
+    func applySlot(_ slot: NamedDisplaySlot, for deviceName: String) {
+        let cfg = slot.toDeviceConfig(deviceName: deviceName)
+        applyManualOverride(cfg, slotName: slot.name, remember: true)
+    }
+
+    /// 校准器实时预览应用（不立即写盘，保存按钮再持久化）
+    func applyCalibrationPreview(width: Int, height: Int, hiDPI: Bool) {
+        guard DeviceConfig.validSize.contains(width), DeviceConfig.validSize.contains(height) else { return }
+        let name = controllerName ?? display.current?.name ?? "窗口校准"
+        let cfg = DeviceConfig(name: name, kind: .tablet, width: width, height: height, hiDPI: hiDPI, customEnabled: true)
+        applyManualOverride(cfg, remember: false)
+    }
+
+    /// 校准器保存或 HTTP `POST /v1/fit-window` 调用：应用分辨率并按需持久化到 lastUsedByDevice / savedSlotsByDevice
+    @discardableResult
+    func applyWindowFit(
+        device: String?,
+        width: Int,
+        height: Int,
+        hiDPI: Bool,
+        save: Bool,
+        slotName: String?
+    ) -> (width: Int, height: Int, logicalWidth: Int, logicalHeight: Int, hiDPI: Bool, saved: Bool, device: String?) {
+        let alignedW = width & ~1
+        let alignedH = height & ~1
+        let targetDevice = (device?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? device : nil) ?? controllerName
+        let displayName = targetDevice ?? "窗口适配"
+        let cfg = DeviceConfig(name: displayName, kind: .tablet, width: alignedW, height: alignedH, hiDPI: hiDPI, customEnabled: true)
+
+        swappedOrientation = false
+        sessionNoAdjust = false
+        graceWorkItem?.cancel()
+        graceWorkItem = nil
+        graceState.cancel()
+        manualOverride = cfg
+        display.create(cfg)
+
+        var didSave = false
+        let cleanSlot = slotName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSlot = (cleanSlot?.isEmpty == false) ? cleanSlot : nil
+
+        if save, let devName = targetDevice {
+            var appCfg = store.config
+            if appCfg.shouldRememberLastResolution {
+                appCfg.recordChoice(
+                    .custom(width: alignedW, height: alignedH, hiDPI: hiDPI, label: effectiveSlot ?? "窗口适配", slotName: effectiveSlot),
+                    for: devName
+                )
+                didSave = true
+            }
+            if let sName = effectiveSlot {
+                appCfg.upsertSlot(NamedDisplaySlot(name: sName, width: alignedW, height: alignedH, hiDPI: hiDPI), for: devName)
+                didSave = true
+            }
+            if didSave {
+                store.config = appCfg
+            }
+        }
+
+        let ls = cfg.logicalSize
+        Log.info("窗口适配应用：\(displayName) → \(cfg.sizeLabel)\(effectiveSlot.map { " [\($0)]" } ?? "")\(didSave ? "（已保存）" : "")")
+        onChange?()
+        return (alignedW, alignedH, ls.width, ls.height, hiDPI, didSave, targetDevice)
+    }
+
     /// 配置变更后，若正在被控则按新配置重新应用；否则刷新待机保活
     func configChanged() {
         swappedOrientation = false
         if manualOverride != nil {
+            display.syncSessionState()
             onChange?()
             return
         }
@@ -349,22 +708,30 @@ final class Coordinator {
         onChange?()
     }
 
-    /// 一键切换当前虚拟屏横竖屏（当前会话有效，不改永久配置）
+    /// 一键切换当前虚拟屏横竖屏（快捷键 ⌃⌥⌘0 / 菜单栏；开启记忆时同步更新该设备上次分辨率）
     func swapOrientation() {
         guard display.isActive, let current = display.current, current.width != current.height else { return }
         swappedOrientation.toggle()
         var flipped = current
         flipped.width = current.height
         flipped.height = current.width
-        if manualOverride != nil { manualOverride = flipped }
+        manualOverride = flipped
         Log.info("横竖屏互换：\(current.sizeLabel) → \(flipped.sizeLabel)")
         display.create(flipped)
+        if connected {
+            rememberIfEnabled(
+                width: flipped.effectivePixels.width,
+                height: flipped.effectivePixels.height,
+                hiDPI: flipped.hiDPI,
+                label: "\(flipped.name)（横竖互换）"
+            )
+        }
         onChange?()
     }
 
-    /// 快捷键 ⌃⌥⌘9 / 菜单：立即恢复物理屏
+    /// 快捷键 ⌃⌥⌘9 / 菜单：立即恢复物理屏与内建屏亮度
     func restorePhysical() {
-        Log.info("手动恢复物理屏")
+        Log.info("手动恢复物理屏与内建屏亮度")
         display.restorePhysicalNow()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.onChange?() }
     }
@@ -375,8 +742,15 @@ final class Coordinator {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.onChange?() }
     }
 
-    func clearResidualRecovery() {
-        display.clearResidualMarkers()
+    @discardableResult
+    func clearResidualRecovery() -> (cleared: Bool, message: String) {
+        let res = display.clearResidualMarkers()
+        onChange?()
+        return res
+    }
+
+    func clearBuiltInRecoveryAlert() {
+        display.clearBuiltInRecoveryAlert()
         onChange?()
     }
 
@@ -390,8 +764,31 @@ final class Coordinator {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.onChange?() }
     }
 
+    func setAllowDisableBuiltIn(_ on: Bool) {
+        store.config.allowDisableBuiltIn = on
+        Log.info("设置：允许软关闭内建屏 → \(on ? "开（高风险）" : "关（推荐）")")
+        if on && physicalDisableAllowed {
+            display.disablePhysicalIfNeeded()
+        } else if !on {
+            display.syncSessionState()
+        }
+        onChange?()
+    }
+
+    func setDimBuiltInDisplay(_ on: Bool) {
+        store.config.dimBuiltInDisplay = on
+        Log.info("设置：内建屏隐私暗屏 → \(on ? "开" : "关")")
+        if !on {
+            display.restoreBuiltInBrightnessNow(reason: "关闭隐私暗屏")
+        }
+        display.syncSessionState()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.onChange?() }
+    }
+
     func shutdown(completion: @escaping () -> Void) {
         shuttingDown = true
+        cancelTimers()
+        graceState.cancel()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil

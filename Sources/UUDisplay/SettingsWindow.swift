@@ -1,7 +1,7 @@
 // 设置窗口（上中下结构）
-// 上：工作原理图「控制端 ⇢ 被控 Mac ⇢ 兜底」，点各自按钮向下展开对应面板（同一时间只展开一个）
-// 中：立即恢复所有屏幕 / 权限设置 / 功能导览
-// 下：关于本应用 / 完全退出（右对齐）
+// 上：顶部运行状态 + 主机显示形态条 + 工作原理图「控制端 ⇢ 被控 Mac ⇢ 兜底」
+// 中：立即恢复所有屏幕 / 权限设置 / 诊断 / 功能导览 / 快速上手
+// 下：版本号 / 关于本应用 / 完全退出
 import AppKit
 import ServiceManagement
 import SwiftUI
@@ -13,59 +13,132 @@ enum SettingsPane: String, CaseIterable, Identifiable {
 }
 
 final class SettingsModel: ObservableObject {
-    // 注意：SwiftUI 的 @State 在仅有 Command Line Tools 时无法编译（宏插件缺失），界面状态统一放在 ObservableObject 里
     @Published var expanded: SettingsPane?
     @Published var autoVirtual: Bool
     @Published var disablePhysical: Bool
-    @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @Published var allowDisableBuiltIn: Bool
+    @Published var dimBuiltInDisplay: Bool
+    @Published var rememberLastResolution: Bool
+    @Published var disconnectGraceSeconds: Int
+    @Published var fallbackToLastOnUnknown: Bool
+    @Published var launchAtLogin = false
     @Published var loginError: String?
     @Published var watchdogEnabled: Bool
-    @Published var watchdogRunning = Watchdog.isRunning
-    @Published var physicalOff = PhysicalDisplays.pending != nil
-    @Published var axGranted = UUReader.isTrusted
+    @Published var watchdogRunning = false
+    @Published var physicalOff = false
+    @Published var builtInDimmed = false
+    @Published var builtInRecoveryRequired = false
+    @Published var axGranted = false
     @Published var hasConflict = false
     @Published var savedHint = false
     @Published var quickStartShown = false
     @Published var keepWarmDevice = ""
+    @Published var hostProfile: HostDisplayProfile
+    @Published var windowSyncEnabled: Bool
+    @Published var windowSyncBindAll: Bool
+    @Published var windowSyncPort: Int
+    @Published var windowSyncRunning = false
+    @Published var windowSyncError: String?
+    @Published var syncActionHint: String?
 
-    let devices = WizardModel()
+    let devices: WizardModel
     var onConfigChanged: (() -> Void)?
     var onPaneChanged: ((SettingsPane?) -> Void)?
     var onWatchdogEnabled: (() -> Void)?
     var setDisablePhysical: ((Bool) -> Void)?
+    var setAllowDisableBuiltIn: ((Bool) -> Void)?
+    var setDimBuiltInDisplay: ((Bool) -> Void)?
     var setPaused: ((Bool) -> Void)?
     var restorePhysical: (() -> Void)?
+    var clearBuiltInAlert: (() -> Void)?
     var openPermissions: (() -> Void)?
     var openDiagnostics: (() -> Void)?
     var openTour: (() -> Void)?
+    weak var windowSyncServer: WindowSyncServer?
+    var onWindowSyncConfigChanged: (() -> Void)?
     private var timer: Timer?
-    private let store = ConfigStore.shared
+    private var store: ConfigStore { ConfigStore.shared }
 
-    init() {
-        autoVirtual = !store.config.paused
-        disablePhysical = store.config.shouldDisablePhysical
-        watchdogEnabled = store.config.shouldRunWatchdog
-        keepWarmDevice = store.config.keepWarmDevice ?? ""
+    init(forRenderSample: Bool = false) {
+        if forRenderSample {
+            autoVirtual = true
+            disablePhysical = true
+            allowDisableBuiltIn = false
+            dimBuiltInDisplay = true
+            rememberLastResolution = true
+            disconnectGraceSeconds = 8
+            fallbackToLastOnUnknown = false
+            launchAtLogin = true
+            watchdogEnabled = true
+            watchdogRunning = true
+            physicalOff = false
+            builtInDimmed = false
+            builtInRecoveryRequired = false
+            axGranted = true
+            keepWarmDevice = ""
+            hostProfile = HostDisplayProfile(
+                formFactor: .laptopWithBuiltIn,
+                builtInIDs: [1],
+                externalPhysicalIDs: [],
+                headlessPlaceholderIDs: [],
+                virtualIDs: [],
+                hasLaptopHardware: true
+            )
+            windowSyncEnabled = true
+            windowSyncBindAll = true
+            windowSyncPort = 18421
+            windowSyncRunning = true
+            windowSyncError = nil
+            devices = WizardModel(forRenderSample: true)
+            return
+        }
+
+        let cfg = ConfigStore.shared.config
+        autoVirtual = !cfg.paused
+        disablePhysical = cfg.shouldDisablePhysical
+        allowDisableBuiltIn = cfg.shouldAllowDisableBuiltIn
+        dimBuiltInDisplay = cfg.shouldDimBuiltInDisplay
+        rememberLastResolution = cfg.shouldRememberLastResolution
+        disconnectGraceSeconds = cfg.effectiveDisconnectGraceSeconds
+        fallbackToLastOnUnknown = cfg.shouldFallbackToLastOnUnknown
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+        watchdogEnabled = cfg.shouldRunWatchdog
+        watchdogRunning = Watchdog.isRunning
+        physicalOff = PhysicalDisplays.hasRetryablePending
+        builtInDimmed = BuiltInBrightnessController.hasPending
+        builtInRecoveryRequired = PhysicalDisplays.hasBuiltInRecoveryAlert
+        axGranted = UUReader.isTrusted
+        keepWarmDevice = cfg.keepWarmDevice ?? ""
+        hostProfile = PhysicalDisplays.currentHostProfile()
+        windowSyncEnabled = cfg.isWindowSyncEnabled
+        windowSyncBindAll = cfg.shouldWindowSyncBindAll
+        windowSyncPort = cfg.effectiveWindowSyncPort
+        devices = WizardModel()
         devices.onSaved = { [weak self] in self?.devicesSaved() }
     }
 
     var keepWarmCandidates: [DeviceConfig] {
-        devices.rows.filter { $0.kind != .computer && $0.hasSize }
+        devices.rows.filter { $0.shouldApplyStaticResolution }
     }
 
-    func setKeepWarmDevice(_ name: String) {
-        keepWarmDevice = name
-        store.config.keepWarmDevice = name.isEmpty ? nil : name
-        Log.info("设置：空闲时保持虚拟屏就绪 → \(name.isEmpty ? "关" : name)")
-        onConfigChanged?()
+    var supportsBuiltInControls: Bool {
+        hostProfile.supportsBuiltInControls
     }
 
-    var fallbackAvailable: Bool { autoVirtual && disablePhysical }
+    var fallbackAvailable: Bool {
+        autoVirtual && (disablePhysical || dimBuiltInDisplay)
+    }
+
+    var canRestoreNow: Bool {
+        physicalOff || builtInDimmed || builtInRecoveryRequired
+    }
 
     var headerStatusText: String {
+        if builtInRecoveryRequired { return "⚠️ 内建屏无法软恢复（1001）：请合盖 2–3 秒再开盖或重启 Mac" }
         if !axGranted { return "未授予辅助功能权限，暂无法自动识别控制端设备" }
         if !autoVirtual { return "自动准备虚拟屏已暂停" }
         if physicalOff { return "当前处于仅虚拟屏模式 · 按 ⌃⌥⌘9 可立即恢复所有屏幕" }
+        if builtInDimmed { return "内建屏隐私暗屏中 · 按 ⌃⌥⌘9 可立即恢复亮度" }
         if !keepWarmDevice.isEmpty { return "待机保活已启用：\(keepWarmDevice)" }
         return "待机运行中 · 连入设备后将自动匹配虚拟屏"
     }
@@ -73,8 +146,9 @@ final class SettingsModel: ObservableObject {
     func start() {
         refresh()
         checkConflictAsync()
-        let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in self?.refresh() }
+        let t = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in self?.refresh() }
         t.tolerance = 0.4
+        RunLoop.main.add(t, forMode: .common)
         timer = t
     }
 
@@ -93,8 +167,12 @@ final class SettingsModel: ObservableObject {
     func refresh() {
         let running = Watchdog.isRunning
         if running != watchdogRunning { watchdogRunning = running }
-        let off = PhysicalDisplays.pending != nil
+        let off = PhysicalDisplays.hasRetryablePending
         if off != physicalOff { physicalOff = off }
+        let dimmed = BuiltInBrightnessController.hasPending
+        if dimmed != builtInDimmed { builtInDimmed = dimmed }
+        let alert = PhysicalDisplays.hasBuiltInRecoveryAlert
+        if alert != builtInRecoveryRequired { builtInRecoveryRequired = alert }
         let login = SMAppService.mainApp.status == .enabled
         if login != launchAtLogin { launchAtLogin = login }
         let ax = UUReader.isTrusted
@@ -102,9 +180,15 @@ final class SettingsModel: ObservableObject {
             axGranted = ax
             devices.trusted = ax
         }
+        let profile = PhysicalDisplays.currentHostProfile()
+        if profile != hostProfile { hostProfile = profile }
+        let syncUp = windowSyncServer?.isRunning ?? false
+        if syncUp != windowSyncRunning { windowSyncRunning = syncUp }
+        let syncErr = windowSyncServer?.lastError
+        if syncErr != windowSyncError { windowSyncError = syncErr }
+        devices.reloadMetadataFromStore()
     }
 
-    /// 点同一个按钮再次收起；兜底面板只在开启软关闭后可展开
     func toggle(_ pane: SettingsPane) {
         if pane == .fallback && !fallbackAvailable { return }
         withAnimation(.spring(response: 0.35, dampingFraction: 0.88)) {
@@ -113,11 +197,10 @@ final class SettingsModel: ObservableObject {
         onPaneChanged?(expanded)
     }
 
-    /// 设备列表自动保存后：按新配置重新应用，并短暂显示「已自动保存」
     func devicesSaved() {
         if !keepWarmDevice.isEmpty {
             let stillValid = store.config.devices.contains {
-                $0.name == keepWarmDevice && $0.kind != .computer && $0.hasSize
+                $0.name == keepWarmDevice && $0.shouldApplyStaticResolution
             }
             if !stillValid {
                 keepWarmDevice = ""
@@ -127,6 +210,13 @@ final class SettingsModel: ObservableObject {
         onConfigChanged?()
         savedHint = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.savedHint = false }
+    }
+
+    func setKeepWarmDevice(_ name: String) {
+        keepWarmDevice = name
+        store.config.keepWarmDevice = name.isEmpty ? nil : name
+        Log.info("设置：空闲时保持虚拟屏就绪 → \(name.isEmpty ? "关" : name)")
+        onConfigChanged?()
     }
 
     func toggleLaunchAtLogin(_ on: Bool) {
@@ -150,17 +240,107 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    func toggleDisablePhysical(_ on: Bool) {
-        disablePhysical = on
-        setDisablePhysical?(on)
-        Log.info("设置：自动软关闭物理屏 → \(on ? "开" : "关")")
-        if !on && expanded == .fallback {
+    func toggleRememberLastResolution(_ on: Bool) {
+        rememberLastResolution = on
+        store.config.rememberLastResolution = on
+        Log.info("设置：自动记住各设备上次分辨率 → \(on ? "开" : "关")")
+        onConfigChanged?()
+    }
+
+    func setDisconnectGraceSeconds(_ seconds: Int) {
+        disconnectGraceSeconds = seconds
+        store.config.disconnectGraceSeconds = seconds
+        Log.info("设置：断线虚拟屏复用宽限期 → \(seconds) 秒")
+    }
+
+    func toggleFallbackToLastOnUnknown(_ on: Bool) {
+        fallbackToLastOnUnknown = on
+        store.config.fallbackToLastOnUnknown = on
+        Log.info("设置：未读到控制端名时回退最近一次规格 → \(on ? "开" : "关")")
+    }
+
+    func toggleDimBuiltInDisplay(_ on: Bool) {
+        dimBuiltInDisplay = on
+        setDimBuiltInDisplay?(on)
+        if !fallbackAvailable && expanded == .fallback {
             withAnimation { expanded = nil }
             onPaneChanged?(nil)
         }
     }
 
-    /// 只有在这里开启，看门狗才会安装为 LaunchAgent 并加载；关闭即卸载
+    func toggleDisablePhysical(_ on: Bool) {
+        disablePhysical = on
+        setDisablePhysical?(on)
+        Log.info("设置：自动软关闭物理屏 → \(on ? "开" : "关")")
+        if !fallbackAvailable && expanded == .fallback {
+            withAnimation { expanded = nil }
+            onPaneChanged?(nil)
+        }
+    }
+
+    func toggleAllowDisableBuiltIn(_ on: Bool) {
+        allowDisableBuiltIn = on
+        setAllowDisableBuiltIn?(on)
+    }
+
+    func toggleWindowSyncEnabled(_ on: Bool) {
+        windowSyncEnabled = on
+        store.config.windowSyncEnabled = on
+        Log.info("设置：窗口尺寸同步服务 → \(on ? "开" : "关")")
+        onWindowSyncConfigChanged?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh() }
+    }
+
+    func toggleWindowSyncBindAll(_ on: Bool) {
+        windowSyncBindAll = on
+        store.config.windowSyncBindAll = on
+        Log.info("设置：允许局域网/Tailscale 访问窗口同步服务 → \(on ? "开 (0.0.0.0)" : "关 (仅 127.0.0.1)")")
+        onWindowSyncConfigChanged?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh() }
+    }
+
+    func copyWindowSyncToken() {
+        let token = windowSyncServer?.token ?? WindowSyncTokenStore.loadOrCreate()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(token, forType: .string)
+        showSyncHint("已复制 Bearer Token 到剪贴板（切勿公开分享）")
+    }
+
+    func resetWindowSyncToken() {
+        let updated: String?
+        if let server = windowSyncServer {
+            updated = server.resetToken()
+        } else {
+            updated = WindowSyncTokenStore.reset()
+        }
+        if updated != nil {
+            showSyncHint("已重新生成 Bearer Token，旧客户端需更新 Token")
+        } else {
+            showSyncHint("⚠️ 重置 Token 落盘失败，已保留原 Token 不变")
+        }
+    }
+
+    func copyClientSyncCommand() {
+        let hostPlaceholder = windowSyncBindAll ? "<被控Mac的局域网或Tailscale-IP>" : "127.0.0.1"
+        let cmd = """
+        # 先将剪贴板复制的 Token 写入环境变量 UUYC_SYNC_TOKEN
+        # Windows (PowerShell):
+        #   $env:UUYC_SYNC_TOKEN="<Token>"; .\\clients\\windows\\uuyc-window-sync.ps1 -TargetUrl "http://\(hostPlaceholder):\(windowSyncPort)" -Save -Watch
+        # macOS (Terminal):
+        #   export UUYC_SYNC_TOKEN="<Token>"; "/Applications/UUyc companion.app/Contents/MacOS/UUDisplay" --sync-window-to "http://\(hostPlaceholder):\(windowSyncPort)" --save --watch
+        """
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        showSyncHint("已复制 Windows / macOS 控制端同步命令模板")
+    }
+
+    private func showSyncHint(_ text: String) {
+        syncActionHint = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            if self?.syncActionHint == text { self?.syncActionHint = nil }
+        }
+    }
+
     func toggleWatchdog(_ on: Bool) {
         watchdogEnabled = on
         store.config.watchdogEnabled = on
@@ -174,9 +354,14 @@ final class SettingsModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refresh() }
     }
 
+    func clearBuiltInRecoveryAlertAction() {
+        clearBuiltInAlert?()
+        builtInRecoveryRequired = false
+        refresh()
+    }
+
     func showAbout() { AboutPage.show() }
 
-    /// 完全退出：停掉本次登录中的看门狗（不卸载，下次打开 App 或重新登录时恢复），再退出主程序
     func quitCompletely() {
         Log.info("完全退出：停止看门狗并退出主程序")
         WatchdogAgent.stopForSession()
@@ -252,7 +437,6 @@ private struct Card<Content: View>: View {
 
 // MARK: - 工作原理图
 
-/// 虚线箭头，中间带说明文字；纵向对齐到图标中线
 private struct DashedConnector: View {
     let label: String
     var compact = false
@@ -283,7 +467,6 @@ private struct DashedConnector: View {
     }
 }
 
-/// 控制端图标：平板 + 手机 组合
 private struct ControllerIcon: View {
     var compact = false
 
@@ -341,7 +524,6 @@ private struct FlowNode<Icon: View>: View {
 
 // MARK: - 展开面板
 
-/// 被控制端：开机启动 / 自动启动虚拟屏 / 自动软关闭物理屏
 struct ControlledPanel: View {
     @ObservedObject var model: SettingsModel
 
@@ -358,32 +540,118 @@ struct ControlledPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("被控端设置").font(.title3.bold())
+            HStack {
+                Text("被控端设置").font(.title3.bold())
+                Spacer()
+                Label(model.hostProfile.summaryLabel, systemImage: model.supportsBuiltInControls ? "laptopcomputer" : "desktopcomputer")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+            }
+
             row("开机启动",
-                "待机时轻量常驻，内存占用约 20MB。",
+                "待机时轻量常驻，内存占用约 20MB，并已声明禁用 App Nap 避免后台冻结。",
                 isOn: Binding(get: { model.launchAtLogin }, set: { model.toggleLaunchAtLogin($0) }))
             if let err = model.loginError {
                 Text(err).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
+
             Divider()
+
             row("自动准备虚拟屏",
-                "远程开始时自动准备名为\"UUyc Companion\"的虚拟屏，供平板或手机使用；在 UU远程 选择此屏幕即可获得无黑边的高清画面，远程结束时自动移除。",
+                "远程开始时自动准备名为 \"UUyc Companion\" 的虚拟屏，支持平滑原地变焦；远程结束时按宽限期复用或自动移除。",
                 isOn: Binding(get: { model.autoVirtual }, set: { model.toggleAutoVirtual($0) }))
+
             Divider()
-            row("远程时关闭除虚拟屏之外的所有屏幕",
-                "若不想手工选择虚拟屏，或希望远程时所有窗口与 Dock 只停留在虚拟屏中，请打开此功能；远程结束时自动恢复。\n若担心恢复失败，可在「恢复兜底」中开启守护助手。",
+
+            row("自动记住各设备上次分辨率",
+                "在菜单栏切屏、横竖屏互换（⌃⌥⌘0）、窗口校准或系统/UU 内改分辨率后，自动记住该控制端设备上次使用的规格（电脑组同样支持）。",
+                isOn: Binding(get: { model.rememberLastResolution }, set: { model.toggleRememberLastResolution($0) }),
+                enabled: model.autoVirtual)
+
+            Divider()
+
+            // 断线复用宽限期 + 未知设备回退
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("断线虚拟屏复用宽限期")
+                        .font(.headline)
+                        .foregroundStyle(model.autoVirtual ? .primary : .secondary)
+                    Text("远控短暂断线重连时，在宽限期内保留虚拟屏不立即销毁，避免闪屏和音频中断（带屏 Mac 宽限期会先交还主屏与亮度）。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                Picker("", selection: Binding(
+                    get: { model.disconnectGraceSeconds },
+                    set: { model.setDisconnectGraceSeconds($0) }
+                )) {
+                    Text("关闭 (0 秒)").tag(0)
+                    Text("5 秒").tag(5)
+                    Text("8 秒（推荐）").tag(8)
+                    Text("15 秒").tag(15)
+                }
+                .labelsHidden()
+                .frame(width: 150)
+                .disabled(!model.autoVirtual)
+            }
+
+            row("持续未读到控制端名时回退最近一次规格",
+                "若休眠唤醒后 UU 主界面长时间未显示设备名，在补试后仍无法识别时临时回退最近使用过的虚拟屏规格。",
+                isOn: Binding(get: { model.fallbackToLastOnUnknown }, set: { model.toggleFallbackToLastOnUnknown($0) }),
+                enabled: model.autoVirtual)
+
+            // MacBook 内建屏隐私暗屏（无头机自动隐藏）
+            if model.supportsBuiltInControls {
+                Divider()
+                row("远程时将内建屏背光调至 0（隐私暗屏）",
+                    "专为 MacBook 设计：远程虚拟屏激活时记录原亮度并将内建屏背光调为 0，不卸载显示器 ID；断开、唤醒、按 ⌃⌥⌘9 或看门狗兜底时无损还原。",
+                    isOn: Binding(get: { model.dimBuiltInDisplay }, set: { model.toggleDimBuiltInDisplay($0) }),
+                    enabled: model.autoVirtual)
+            }
+
+            Divider()
+
+            row(model.supportsBuiltInControls ? "远程时关闭外接物理屏（默认保护内建屏）" : "远程时关闭除虚拟屏之外的所有屏幕",
+                model.supportsBuiltInControls
+                    ? "远程期间软关闭外接物理显示器，默认自动跳过 MacBook 内建屏以防止 Apple Silicon 不可软恢复黑屏；远程结束自动恢复。"
+                    : "若不想手工选择虚拟屏，或希望远程时所有窗口与 Dock 只停留在虚拟屏中，请打开此功能；远程结束时自动恢复。",
                 isOn: Binding(get: { model.disablePhysical }, set: { model.toggleDisablePhysical($0) }),
                 enabled: model.autoVirtual)
-            if !model.autoVirtual {
-                Text("要先打开「自动准备虚拟屏」。").font(.caption).foregroundStyle(.secondary)
+
+            if model.supportsBuiltInControls && model.disablePhysical {
+                VStack(alignment: .leading, spacing: 8) {
+                    row("高阶：允许软关闭内建屏（不推荐）",
+                        "开启后会连同 MacBook 内建屏一并调用底层禁用接口。",
+                        isOn: Binding(get: { model.allowDisableBuiltIn }, set: { model.toggleAllowDisableBuiltIn($0) }),
+                        enabled: model.autoVirtual)
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text("警告：Apple Silicon（尤其基础款 M3 MacBook）软关内建屏可能导致 CGError=1001 无法软恢复，需合盖等待 2–3 秒再开盖或重启 Mac。强烈建议保持关闭并改用上方「隐私暗屏」。")
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+                }
+                .padding(.leading, 12)
             }
+
             Divider()
+
+            // 待机预热 keepWarm
             HStack(alignment: .top, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("空闲时保持虚拟屏就绪（防切屏丢声）")
                         .font(.headline)
                         .foregroundStyle(model.autoVirtual ? .primary : .secondary)
-                    Text("未在远控时保留一块虚拟屏，避免无显示器 Mac mini 切屏瞬间桌面乱飞或音频输出丢失；待机期间不关闭物理屏，且不阻止屏幕休眠。")
+                    Text(model.supportsBuiltInControls || model.hostProfile.hasAnyRealPhysical
+                         ? "主要面向无显示器的无头 Mac mini；在带物理屏的 Mac 上开启时，待机期间不会抢占主屏，仅在远控连入后切为主屏。"
+                         : "未在远控时保留一块虚拟屏，避免无显示器 Mac mini 切屏瞬间桌面乱飞或音频输出丢失；待机期间不阻止屏幕休眠。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -406,13 +674,68 @@ struct ControlledPanel: View {
                 .frame(width: 210)
                 .disabled(!model.autoVirtual || (model.keepWarmCandidates.isEmpty && model.keepWarmDevice.isEmpty))
             }
+
+            Divider()
+
+            // 局域网 / Tailscale 窗口尺寸同步服务
+            VStack(alignment: .leading, spacing: 10) {
+                let portText = String(model.windowSyncPort)
+                row("启用窗口尺寸自动同步服务（端口 \(portText)）",
+                    "配合 Windows / macOS 控制端同步脚本，自动接收 UU远程 窗口尺寸并实时原地调整虚拟屏（需 Bearer Token 鉴权，默认仅监听本机 127.0.0.1）。",
+                    isOn: Binding(get: { model.windowSyncEnabled }, set: { model.toggleWindowSyncEnabled($0) }))
+
+                if model.windowSyncEnabled {
+                    HStack(alignment: .center, spacing: 12) {
+                        Toggle("允许局域网 / Tailscale 访问（监听 0.0.0.0）", isOn: Binding(
+                            get: { model.windowSyncBindAll },
+                            set: { model.toggleWindowSyncBindAll($0) }
+                        ))
+                        .toggleStyle(.checkbox)
+                        Spacer()
+                        Label {
+                            Text(verbatim: model.windowSyncRunning
+                                 ? "监听中 · \(model.windowSyncBindAll ? "0.0.0.0" : "127.0.0.1"):\(portText)"
+                                 : (model.windowSyncError != nil ? "启动失败" : "启动中 / 未监听"))
+                        } icon: {
+                            Image(systemName: model.windowSyncRunning
+                                  ? "checkmark.circle.fill"
+                                  : (model.windowSyncError != nil ? "exclamationmark.triangle.fill" : "clock"))
+                        }
+                        .font(.caption)
+                        .foregroundStyle(model.windowSyncRunning ? .green : (model.windowSyncError != nil ? .orange : .secondary))
+                    }
+
+                    Text("安全提示：HTTP 协议以明文携带 Bearer Token，仅限可信局域网或 Tailscale 私网使用，切勿映射至公网。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let syncErr = model.windowSyncError, !model.windowSyncRunning {
+                        Text(verbatim: "监听失败：\(syncErr)")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("复制 Token") { model.copyWindowSyncToken() }
+                        Button("重置 Token") { model.resetWindowSyncToken() }
+                        Button("复制客户端同步命令") { model.copyClientSyncCommand() }
+                        Spacer()
+                    }
+                    .controlSize(.small)
+
+                    if let hint = model.syncActionHint {
+                        Text(hint).font(.caption).foregroundStyle(.green)
+                    }
+                }
+            }
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-/// 兜底选项：快捷键 + 看门狗
 struct FallbackPanel: View {
     @ObservedObject var model: SettingsModel
 
@@ -420,32 +743,32 @@ struct FallbackPanel: View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("恢复兜底").font(.title3.bold())
-                Text("远程结束时，虚拟屏之外的屏幕会自动恢复。万一失败，请用下面的方法兜底找回。").foregroundStyle(.secondary)
+                Text("远程结束时，物理屏与内建屏亮度会自动恢复。万一失败，请用下面的方法兜底找回。").foregroundStyle(.secondary)
             }
 
             Card(icon: "keyboard", title: "快捷键人肉兜底", tag: "随时可用") {
-                Text("有人在本机前时、同时按下 **⌃ control + ⌥ option + ⌘ command + 9**，所有屏幕会立刻恢复，远程不受影响。")
+                Text("有人在本机前时，同时按下 **⌃ control + ⌥ option + ⌘ command + 9**，所有屏幕与内建屏背光会立刻恢复，远程不受影响。")
                     .fixedSize(horizontal: false, vertical: true)
                 HotkeyKeysView()
                 Text("若没人在本机前，再次远程本机，点设置窗口的「立即恢复所有屏幕」，效果一样。")
                     .font(.callout).foregroundStyle(.secondary)
             }
 
-            Card(icon: "shield.lefthalf.filled", title: "守护助手", tag: "可选") {
-                Text("打开后，守护助手会在后台每 5 秒检查所有屏幕。遇到下面任一情况，它会自动把屏幕点亮：")
+            Card(icon: "shield.lefthalf.filled", title: "守护助手（抗误杀加固）", tag: "可选") {
+                Text("打开后，守护助手会在后台每 5 秒检查一次，并具备单调时钟与休眠唤醒跳变防误杀保护。遇到下面任一情况，它会自动恢复内建屏亮度与被关闭的物理屏：")
                     .fixedSize(horizontal: false, vertical: true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("• 本程序 崩溃或意外退出")
-                    Text("• 本程序 卡住超过 10 秒没响应")
-                    Text("• 远程已经断开，但屏幕却没亮")
+                    Text("• 本程序 心跳连续 2 次超时（超过 25 秒无响应）")
+                    Text("• 远程已经断开，但屏幕或亮度却未恢复")
                 }
                 .font(.callout)
-                Text("守护助手若自身意外退出，会在 5 秒内恢复。")
+                Text("守护助手若自身意外退出，会在 5 秒内自动重启恢复。")
                     .font(.callout).foregroundStyle(.secondary)
 
                 Divider()
                 Text("需要你允许的事").font(.subheadline.bold())
-                Text("守护助手打开后，macOS 会提示「UUDisplayWatchdog已添加后台项目」，占用内存3MB。守护助手无需其他权限；关掉此处开关就会被彻底移除。")
+                Text("守护助手打开后，macOS 会提示「UUDisplayWatchdog 已添加后台项目」，占用内存约 3MB。守护助手无需其他权限；关掉此处开关就会被彻底移除。")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 12) {
@@ -465,7 +788,7 @@ struct FallbackPanel: View {
             }
 
             if !model.watchdogEnabled {
-                Label("若本程序意外退出，远程结束时被关闭的屏幕不会自动恢复。",
+                Label("若本程序意外退出，远程结束时被关闭的物理屏或调暗的背光不会自动恢复。",
                       systemImage: "info.circle")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -475,14 +798,12 @@ struct FallbackPanel: View {
     }
 }
 
-// MARK: - 快速上手
-
 private struct QuickStartView: View {
     private let steps = [
         "在要用于远程的平板、手机、电脑和本机上登录同一个 UU远程 账号，本软件会自动读取设备列表。",
-        "在「控制端设置」中直接选用内置预设（含手机、折叠屏、iPad、桌面）或手动填入设备物理像素分辨率；点 ⇄ 可随时切换横竖屏。",
-        "开启「自动准备虚拟屏」后，远程连入时将自动生成名为 \"UUyc Companion\" 的高清虚拟屏；也可在菜单栏「切换虚拟屏规格」中临时切屏。",
-        "若不想手动切屏，或希望彻底避免窗口和 Dock 乱跑，可打开「远程时关闭除虚拟屏之外的所有屏幕」（建议搭配守护助手）。",
+        "在「控制端设置」中直接选用内置预设或填入分辨率；电脑端连入后也可通过菜单栏切屏或「适配当前窗口大小…」实时微调并自动记住。",
+        "开启「自动准备虚拟屏」后，远程连入自动提供高清虚拟屏；按 ⌃⌥⌘0 可随时横竖屏互换，折叠屏形态与槽位可在菜单栏一键直达。",
+        "MacBook 推荐开启「内建屏隐私暗屏」无损息屏；外接多屏场景可按需开启「远程时关闭外接物理屏」并搭配守护助手（按 ⌃⌥⌘9 随时恢复）。",
     ]
 
     var body: some View {
@@ -496,7 +817,7 @@ private struct QuickStartView: View {
             }
         }
         .padding(18)
-        .frame(width: 440)
+        .frame(width: 450)
     }
 }
 
@@ -514,9 +835,13 @@ struct SettingsView: View {
         case .controller:
             WizardView(model: model.devices, openPermissions: model.openPermissions, embedded: true,
                        savedHint: model.savedHint)
-                .frame(height: 450)
+                .frame(height: forRender ? 630 : 450)
         case .controlled:
-            ControlledPanel(model: model)
+            if forRender {
+                ControlledPanel(model: model)
+            } else {
+                ScrollView { ControlledPanel(model: model) }.frame(height: 460)
+            }
         case .fallback:
             if forRender {
                 FallbackPanel(model: model)
@@ -529,26 +854,33 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.0"
     }
 
     private var statusBadgeColor: Color {
+        if model.builtInRecoveryRequired { return .red }
         if !model.axGranted { return .orange }
         if !model.autoVirtual { return .secondary }
-        if model.physicalOff { return .blue }
+        if model.physicalOff || model.builtInDimmed { return .blue }
         return .green
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            // 顶部实时运行状态条
+            // 顶部实时运行状态 + 主机形态条
             HStack(spacing: 8) {
                 Circle().fill(statusBadgeColor).frame(width: 8, height: 8)
                 Text(model.headerStatusText)
                     .font(.caption)
-                    .foregroundStyle(model.axGranted ? .secondary : .primary)
+                    .foregroundStyle(model.builtInRecoveryRequired || !model.axGranted ? .primary : .secondary)
                     .lineLimit(1)
                 Spacer(minLength: 8)
+                Text(model.hostProfile.formFactor.label)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
                 if !model.axGranted {
                     Button("去授权") { model.openPermissions?() }
                         .buttonStyle(.link)
@@ -569,6 +901,22 @@ struct SettingsView: View {
             .padding(.vertical, 8)
             .background(Color.primary.opacity(0.03))
 
+            if model.builtInRecoveryRequired {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
+                    Text("内建屏无法软恢复（CGError=1001），请合盖等待 2–3 秒再开盖，或重启 Mac；恢复后可点击右侧清理告警。")
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("清理告警") { model.clearBuiltInRecoveryAlertAction() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.10))
+            }
+
             Divider()
 
             // 上：工作原理图
@@ -582,12 +930,12 @@ struct SettingsView: View {
                 FlowNode(caption: "本机", buttonTitle: "设置被控端",
                          selected: model.expanded == .controlled, compact: isExpanded,
                          action: { model.toggle(.controlled) }) {
-                    Image(systemName: "desktopcomputer")
+                    Image(systemName: model.supportsBuiltInControls ? "laptopcomputer" : "desktopcomputer")
                 }
-                DashedConnector(label: "只保留虚拟屏时", compact: isExpanded)
-                FlowNode(caption: "万一物理屏没恢复", buttonTitle: "恢复兜底",
+                DashedConnector(label: "暗屏 / 关屏时", compact: isExpanded)
+                FlowNode(caption: "万一屏幕没恢复", buttonTitle: "恢复兜底",
                          enabled: model.fallbackAvailable, selected: model.expanded == .fallback, compact: isExpanded,
-                         hint: model.fallbackAvailable ? nil : "先在「设置被控端」里打开「远程时关闭除虚拟屏之外的所有屏幕」",
+                         hint: model.fallbackAvailable ? nil : "先在「设置被控端」里打开「隐私暗屏」或「关闭外接物理屏」",
                          action: { model.toggle(.fallback) }) {
                     Image(systemName: "lifepreserver")
                 }
@@ -612,8 +960,8 @@ struct SettingsView: View {
                 Button { model.restorePhysical?() } label: {
                     Label("立即恢复所有屏幕", systemImage: "display.2")
                 }
-                .disabled(!model.physicalOff)
-                .help(model.physicalOff ? "也可以按 ⌃ control + ⌥ option + ⌘ command + 9" : "现在没有熄灭的屏幕")
+                .disabled(!model.canRestoreNow)
+                .help(model.canRestoreNow ? "也可以按 ⌃ control + ⌥ option + ⌘ command + 9" : "现在没有熄灭或调暗的屏幕")
                 Button { model.openPermissions?() } label: { Label("权限设置", systemImage: "hand.raised") }
                 Button { model.openDiagnostics?() } label: { Label("诊断", systemImage: "stethoscope") }
                 Button { model.openTour?() } label: { Label("功能介绍", systemImage: "sparkles") }
@@ -646,7 +994,6 @@ struct SettingsView: View {
 final class SettingsWindowController {
     private var window: NSWindow?
     private var model: SettingsModel?
-    /// 自测用：当前设置窗口的模型与窗口
     var currentModel: SettingsModel? { model }
     var currentWindow: NSWindow? { window }
     var openPermissions: (() -> Void)?
@@ -656,8 +1003,13 @@ final class SettingsWindowController {
     var onPaneChanged: ((SettingsPane?) -> Void)?
     var onWatchdogEnabled: (() -> Void)?
     var setDisablePhysical: ((Bool) -> Void)?
+    var setAllowDisableBuiltIn: ((Bool) -> Void)?
+    var setDimBuiltInDisplay: ((Bool) -> Void)?
     var setPaused: ((Bool) -> Void)?
     var restorePhysical: (() -> Void)?
+    var clearBuiltInAlert: (() -> Void)?
+    weak var windowSyncServer: WindowSyncServer?
+    var onWindowSyncConfigChanged: (() -> Void)?
 
     private func clampToVisibleScreen(_ window: NSWindow) {
         guard let screen = window.screen ?? NSScreen.main else { return }
@@ -674,7 +1026,6 @@ final class SettingsWindowController {
         }
     }
 
-    /// - Parameter pane: 打开时展开的面板，nil 表示全部收起
     func show(pane: SettingsPane? = nil) {
         if let window, let model {
             if let pane, model.expanded != pane { model.toggle(pane) }
@@ -689,22 +1040,26 @@ final class SettingsWindowController {
         model.onPaneChanged = onPaneChanged
         model.onWatchdogEnabled = onWatchdogEnabled
         model.setDisablePhysical = setDisablePhysical
+        model.setAllowDisableBuiltIn = setAllowDisableBuiltIn
+        model.setDimBuiltInDisplay = setDimBuiltInDisplay
         model.setPaused = setPaused
         model.restorePhysical = restorePhysical
+        model.clearBuiltInAlert = clearBuiltInAlert
         model.openPermissions = openPermissions
         model.openDiagnostics = openDiagnostics
         model.openTour = openTour
+        model.windowSyncServer = windowSyncServer
+        model.onWindowSyncConfigChanged = onWindowSyncConfigChanged
         model.start()
         self.model = model
-        // 用 NSHostingController 作为内容控制器：窗口尺寸随 SwiftUI 内容（展开/收起）自动调整。
-        // 注意：直接给 NSHostingView 设 sizingOptions = .preferredContentSize 会让窗口初始尺寸为 0×0（看不见）
+
         let hosting = NSHostingController(rootView: SettingsView(model: model))
         hosting.sizingOptions = [.preferredContentSize]
         let w = NSWindow(contentViewController: hosting)
         w.styleMask = [.titled, .closable, .miniaturizable]
         w.title = "设置"
         w.isReleasedWhenClosed = false
-        w.setContentSize(hosting.view.fittingSize)  // 先定好尺寸再居中，否则按 0×0 居中会偏到右侧
+        w.setContentSize(hosting.view.fittingSize)
         w.center()
         clampToVisibleScreen(w)
         NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: w, queue: .main) { [weak self, weak w] _ in
@@ -721,24 +1076,29 @@ final class SettingsWindowController {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// 调试：渲染各状态为 PNG（--render-settings <目录>）
+    /// 调试：离屏渲染设置窗口各状态为 PNG（使用脱敏示例数据，不读取/修改用户真实配置）
     static func render(to dir: URL) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let cases: [(String, SettingsPane?, Bool, Bool)] = [
-            ("collapsed-physical-off", nil, false, false),
-            ("collapsed-physical-on", nil, true, false),
-            ("controller", .controller, false, false),
-            ("controlled", .controlled, true, false),
-            ("fallback", .fallback, true, true),
+        let cases: [(String, SettingsPane?, Bool, Bool, Bool)] = [
+            ("collapsed-physical-off", nil, false, false, false),
+            ("collapsed-physical-on", nil, true, true, false),
+            ("controller", .controller, false, true, false),
+            ("controlled", .controlled, true, true, false),
+            ("fallback", .fallback, true, true, true),
         ]
-        for (name, pane, physical, watchdog) in cases {
-            let model = SettingsModel()
+        for (name, pane, physical, dimBuiltIn, watchdog) in cases {
+            let model = SettingsModel(forRenderSample: true)
             model.autoVirtual = true
             model.disablePhysical = physical
+            model.dimBuiltInDisplay = dimBuiltIn
             model.watchdogEnabled = watchdog
-            model.watchdogRunning = false
+            model.watchdogRunning = watchdog
             model.expanded = pane
-            let view = NSHostingView(rootView: SettingsView(model: model, forRender: true))
+            let root = SettingsView(model: model, forRender: true)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .environment(\.colorScheme, .light)
+            let view = NSHostingView(rootView: root)
+            view.appearance = NSAppearance(named: .aqua)
             view.frame = NSRect(origin: .zero, size: view.fittingSize)
             view.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.3))

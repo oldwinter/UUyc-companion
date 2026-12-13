@@ -1,4 +1,4 @@
-// 设备类型、常见分辨率预设与配置持久化
+// 设备类型、常见分辨率预设、按设备记忆、多槽位、便携导入导出与配置持久化
 import Foundation
 
 enum DeviceKind: String, Codable, CaseIterable, Identifiable {
@@ -171,12 +171,31 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
     /// 从 UU「全部设备」导入时记下的分组与系统类型（用于按 UU 的样子分组、显示图标）
     var uuComputer: Bool?
     var platform: String?
+    /// 显式控制是否启用自定义虚拟屏：nil 时电脑填了有效分辨率或移动设备默认启用；false 表示显式「不指定」（保留旧宽高以便随时切回）
+    var customEnabled: Bool?
+
     var id: String { name }
     var inComputerGroup: Bool { uuComputer ?? (kind == .computer) }
 
     /// 填了合理的分辨率才建虚拟屏
     var hasSize: Bool { DeviceConfig.validSize.contains(width) && DeviceConfig.validSize.contains(height) }
     static let validSize = 320...16384
+
+    /// UI 中是否处于「自定义分辨率」档位（解除 kind == .computer 的硬拦截：电脑填了分辨率同样可启用）
+    var isCustomModeSelected: Bool {
+        if let customEnabled { return customEnabled }
+        if kind == .computer {
+            // 兼容 v1.4 将手机/平板切到「不指定」时把 kind 改为 .computer 且 uuComputer == false 的旧记录
+            if uuComputer == false { return false }
+            return hasSize
+        }
+        return true
+    }
+
+    /// 静态配置是否应当生效（电脑默认 0×0 不调整；填了分辨率且未显式禁用即生效）
+    var shouldApplyStaticResolution: Bool {
+        isCustomModeSelected && hasSize
+    }
 
     /// HiDPI 模式下将宽高对齐为偶数，确保逻辑像素 = 物理像素 / 2 无半像素缩放失真
     var effectivePixels: (width: Int, height: Int) {
@@ -189,7 +208,7 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
     }
 
     var isRowValidForSave: Bool {
-        kind == .computer || hasSize || (width == 0 && height == 0)
+        !isCustomModeSelected || hasSize || (width == 0 && height == 0)
     }
 
     var sizeLabel: String {
@@ -235,19 +254,482 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
     }
 }
 
+// MARK: - 按控制端记忆、多槽位、自定义快捷规格与便携配置
+
+enum RememberedDisplayMode: String, Codable, Equatable, Hashable {
+    case custom
+    case noAdjust
+}
+
+struct RememberedDisplayChoice: Codable, Equatable, Hashable {
+    var mode: RememberedDisplayMode
+    var width: Int
+    var height: Int
+    var hiDPI: Bool
+    var label: String
+    var slotName: String?
+    var updatedAt: Date
+
+    var hasValidSize: Bool {
+        mode == .custom && DeviceConfig.validSize.contains(width) && DeviceConfig.validSize.contains(height)
+    }
+
+    var sizeLabel: String {
+        guard mode == .custom else { return "本机屏幕（不调整）" }
+        let ep = hiDPI ? (width & ~1, height & ~1) : (width, height)
+        return "\(ep.0)×\(ep.1)\(hiDPI ? " 高清" : "")"
+    }
+
+    func toDeviceConfig(deviceName: String, kind: DeviceKind = .tablet) -> DeviceConfig? {
+        guard hasValidSize else { return nil }
+        return DeviceConfig(name: deviceName, kind: kind, width: width, height: height, hiDPI: hiDPI, customEnabled: true)
+    }
+
+    static func custom(
+        width: Int,
+        height: Int,
+        hiDPI: Bool,
+        label: String,
+        slotName: String? = nil,
+        updatedAt: Date = Date()
+    ) -> RememberedDisplayChoice {
+        let ep = hiDPI ? (width & ~1, height & ~1) : (width, height)
+        return RememberedDisplayChoice(
+            mode: .custom,
+            width: ep.0,
+            height: ep.1,
+            hiDPI: hiDPI,
+            label: label,
+            slotName: slotName,
+            updatedAt: updatedAt
+        )
+    }
+
+    static func noAdjust(updatedAt: Date = Date()) -> RememberedDisplayChoice {
+        RememberedDisplayChoice(
+            mode: .noAdjust,
+            width: 0,
+            height: 0,
+            hiDPI: true,
+            label: "本机屏幕（不调整）",
+            slotName: nil,
+            updatedAt: updatedAt
+        )
+    }
+}
+
+struct NamedDisplaySlot: Codable, Equatable, Hashable, Identifiable {
+    var name: String
+    var width: Int
+    var height: Int
+    var hiDPI: Bool
+
+    var id: String { name }
+
+    var effectivePixels: (width: Int, height: Int) {
+        hiDPI ? (width & ~1, height & ~1) : (width, height)
+    }
+
+    var sizeLabel: String {
+        let ep = effectivePixels
+        return "\(ep.width)×\(ep.height)\(hiDPI ? " 高清" : "")"
+    }
+
+    func toDeviceConfig(deviceName: String) -> DeviceConfig {
+        let ep = effectivePixels
+        return DeviceConfig(name: deviceName, kind: .tablet, width: ep.width, height: ep.height, hiDPI: hiDPI, customEnabled: true)
+    }
+}
+
+struct CustomQuickSpec: Codable, Equatable, Hashable, Identifiable {
+    var title: String
+    var width: Int
+    var height: Int
+    var hiDPI: Bool
+
+    var id: String { "\(title)|\(width)x\(height)|\(hiDPI)" }
+
+    var effectivePixels: (width: Int, height: Int) {
+        hiDPI ? (width & ~1, height & ~1) : (width, height)
+    }
+
+    var sizeLabel: String {
+        let ep = effectivePixels
+        return "\(ep.width)×\(ep.height)\(hiDPI ? " 高清" : "")"
+    }
+
+    func toDeviceConfig() -> DeviceConfig {
+        DeviceConfig(name: title, kind: .tablet, width: width, height: height, hiDPI: hiDPI, customEnabled: true)
+    }
+
+    static let defaults: [CustomQuickSpec] = [
+        CustomQuickSpec(title: "1080p 桌面", width: 1920, height: 1080, hiDPI: false),
+        CustomQuickSpec(title: "2K 桌面", width: 2560, height: 1440, hiDPI: false),
+        CustomQuickSpec(title: "iPad Air 11\"", width: 2360, height: 1640, hiDPI: true),
+        CustomQuickSpec(title: "4K 桌面", width: 3840, height: 2160, hiDPI: true),
+    ]
+}
+
+enum PortableProfileError: Error, LocalizedError, Equatable {
+    case unsupportedSchemaVersion(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedSchemaVersion(let v):
+            return "不支持的便携配置版本（schemaVersion=\(v)），当前仅支持版本 1。"
+        }
+    }
+}
+
+/// 多机共享便携配置：仅包含设备列表、按设备记忆、命名槽位与常用快捷规格，严格排除单机硬件策略与同步服务配置
+struct PortableProfile: Codable, Equatable {
+    static let currentSchemaVersion = 1
+
+    var schemaVersion: Int = 1
+    var exportedAt: Date = Date()
+    var devices: [DeviceConfig]
+    var lastUsedByDevice: [String: RememberedDisplayChoice]
+    var savedSlotsByDevice: [String: [NamedDisplaySlot]]
+    var customQuickSpecs: [CustomQuickSpec]
+
+    /// 校验 schemaVersion、按名称去重并过滤越界尺寸，防止重复设备名或脏数据导致保存崩溃
+    func sanitized() throws -> PortableProfile {
+        guard schemaVersion == PortableProfile.currentSchemaVersion else {
+            throw PortableProfileError.unsupportedSchemaVersion(schemaVersion)
+        }
+
+        // 1. 设备列表按名称去重（保留靠后的最新项，同时保持首次出现顺序）并规整尺寸
+        var dedupedDevices: [DeviceConfig] = []
+        var indexByName: [String: Int] = [:]
+        for var dev in devices {
+            let trimmedName = dev.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else { continue }
+            dev.name = trimmedName
+            if !(dev.width == 0 && dev.height == 0) && !dev.hasSize {
+                dev.width = 0
+                dev.height = 0
+            }
+            if let existingIdx = indexByName[trimmedName] {
+                dedupedDevices[existingIdx] = dev
+            } else {
+                indexByName[trimmedName] = dedupedDevices.count
+                dedupedDevices.append(dev)
+            }
+        }
+
+        // 2. 按设备记忆过滤空键与非法尺寸
+        var cleanRemembered: [String: RememberedDisplayChoice] = [:]
+        for (rawKey, choice) in lastUsedByDevice {
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            if choice.mode == .noAdjust || choice.hasValidSize {
+                cleanRemembered[key] = choice
+            }
+        }
+
+        // 3. 命名槽位按名称去重并校验合法尺寸
+        var cleanSlots: [String: [NamedDisplaySlot]] = [:]
+        for (rawKey, list) in savedSlotsByDevice {
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            var deduped: [NamedDisplaySlot] = []
+            var slotIndex: [String: Int] = [:]
+            for slot in list {
+                let sName = slot.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !sName.isEmpty,
+                      DeviceConfig.validSize.contains(slot.width),
+                      DeviceConfig.validSize.contains(slot.height) else { continue }
+                let ep = slot.effectivePixels
+                let normalized = NamedDisplaySlot(name: sName, width: ep.width, height: ep.height, hiDPI: slot.hiDPI)
+                if let idx = slotIndex[sName] {
+                    deduped[idx] = normalized
+                } else {
+                    slotIndex[sName] = deduped.count
+                    deduped.append(normalized)
+                }
+            }
+            if !deduped.isEmpty { cleanSlots[key] = deduped }
+        }
+
+        // 4. 快捷规格按标题去重并校验合法尺寸
+        var cleanQuickSpecs: [CustomQuickSpec] = []
+        var quickIndex: [String: Int] = [:]
+        for spec in customQuickSpecs {
+            let title = spec.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty,
+                  DeviceConfig.validSize.contains(spec.width),
+                  DeviceConfig.validSize.contains(spec.height) else { continue }
+            let normalized = CustomQuickSpec(title: title, width: spec.width, height: spec.height, hiDPI: spec.hiDPI)
+            if let idx = quickIndex[title] {
+                cleanQuickSpecs[idx] = normalized
+            } else {
+                quickIndex[title] = cleanQuickSpecs.count
+                cleanQuickSpecs.append(normalized)
+            }
+        }
+
+        return PortableProfile(
+            schemaVersion: PortableProfile.currentSchemaVersion,
+            exportedAt: exportedAt,
+            devices: dedupedDevices,
+            lastUsedByDevice: cleanRemembered,
+            savedSlotsByDevice: cleanSlots,
+            customQuickSpecs: cleanQuickSpecs
+        )
+    }
+}
+
 struct AppConfig: Codable {
     var devices: [DeviceConfig] = []
     var paused = false
-    /// 远程时关闭物理屏（缺省关闭，在设置里开启；可选类型以兼容旧配置文件）
+    /// 远程时关闭物理屏（缺省关闭；默认跳过 MacBook 内建屏以防 M3 1001 不可恢复黑屏）
     var disablePhysical: Bool?
     var shouldDisablePhysical: Bool { disablePhysical ?? false }
-    /// 看门狗（兜底恢复物理屏）缺省关闭，只有用户在设置里开启才安装
+    /// 高阶开关：允许软关闭内建屏（默认 false；Apple Silicon 尤其基础款 M3 存在不可软恢复风险）
+    var allowDisableBuiltIn: Bool?
+    var shouldAllowDisableBuiltIn: Bool { allowDisableBuiltIn ?? false }
+    /// MacBook 隐私暗屏：远程虚拟屏激活期间将内建屏背光调至 0，结束/恢复/看门狗自动无损还原
+    var dimBuiltInDisplay: Bool?
+    var shouldDimBuiltInDisplay: Bool { dimBuiltInDisplay ?? false }
+    /// 看门狗（兜底恢复物理屏与内建屏亮度）缺省关闭，只有用户在设置里开启才安装
     var watchdogEnabled: Bool?
     var shouldRunWatchdog: Bool { watchdogEnabled ?? false }
     /// 是否已看过首次启动功能导览
     var tourShown: Bool?
-    /// 可选：空闲时保持指定设备的虚拟屏就绪（改善切屏丢音频或连入黑屏瞬态；默认 nil）
+    /// 可选：空闲时保持指定设备的虚拟屏就绪（主要面向无头 Mac mini；带屏 Mac 待机时不抢主屏）
     var keepWarmDevice: String?
+    /// 自动记住每个控制端设备上次使用的分辨率/不调整选择（默认 true）
+    var rememberLastResolution: Bool?
+    var shouldRememberLastResolution: Bool { rememberLastResolution ?? true }
+    /// 按控制端设备名记录的上次分辨率选择（不要求设备已在静态列表中）
+    var lastUsedByDevice: [String: RememberedDisplayChoice]?
+    /// 按控制端设备名保存的命名窗口槽位（如「半屏」「全屏」）
+    var savedSlotsByDevice: [String: [NamedDisplaySlot]]?
+    /// 菜单栏「临时常用分辨率」自定义快捷规格（为空时使用内置 4 项）
+    var customQuickSpecs: [CustomQuickSpec]?
+    var effectiveQuickSpecs: [CustomQuickSpec] {
+        guard let list = customQuickSpecs, !list.isEmpty else { return CustomQuickSpec.defaults }
+        return list
+    }
+    /// 断线虚拟屏复用宽限期（秒；默认 8，可选 0 / 5 / 8 / 15）
+    var disconnectGraceSeconds: Int?
+    var effectiveDisconnectGraceSeconds: Int { max(0, disconnectGraceSeconds ?? 8) }
+    /// 持续未读到控制端名时，回退使用最近一次用过的虚拟屏规格（默认 false）
+    var fallbackToLastOnUnknown: Bool?
+    var shouldFallbackToLastOnUnknown: Bool { fallbackToLastOnUnknown ?? false }
+    /// 内置窗口尺寸同步 HTTP 服务（默认关闭、默认仅监听 127.0.0.1:18421）
+    var windowSyncEnabled: Bool?
+    var isWindowSyncEnabled: Bool { windowSyncEnabled ?? false }
+    var windowSyncBindAll: Bool?
+    var shouldWindowSyncBindAll: Bool { windowSyncBindAll ?? false }
+    var windowSyncPort: Int?
+    var effectiveWindowSyncPort: Int {
+        let p = windowSyncPort ?? 18421
+        return (1024...65535).contains(p) ? p : 18421
+    }
+
+    func rememberedChoice(for deviceName: String) -> RememberedDisplayChoice? {
+        lastUsedByDevice?[deviceName]
+    }
+
+    func savedSlots(for deviceName: String) -> [NamedDisplaySlot] {
+        savedSlotsByDevice?[deviceName] ?? []
+    }
+
+    /// 查找最近一次被使用过的有效自定义规格（用于未知控制端容错回退）
+    func mostRecentCustomChoice() -> (deviceName: String, choice: RememberedDisplayChoice)? {
+        guard let map = lastUsedByDevice else { return nil }
+        return map
+            .filter { $0.value.hasValidSize }
+            .max { $0.value.updatedAt < $1.value.updatedAt }
+            .map { ($0.key, $0.value) }
+    }
+
+    mutating func recordChoice(_ choice: RememberedDisplayChoice, for deviceName: String) {
+        var map = lastUsedByDevice ?? [:]
+        map[deviceName] = choice
+        lastUsedByDevice = map
+    }
+
+    mutating func forgetRememberedChoice(for deviceName: String) {
+        lastUsedByDevice?.removeValue(forKey: deviceName)
+    }
+
+    mutating func upsertSlot(_ slot: NamedDisplaySlot, for deviceName: String) {
+        let trimmed = slot.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              DeviceConfig.validSize.contains(slot.width),
+              DeviceConfig.validSize.contains(slot.height) else { return }
+        let normalized = NamedDisplaySlot(
+            name: trimmed,
+            width: slot.effectivePixels.width,
+            height: slot.effectivePixels.height,
+            hiDPI: slot.hiDPI
+        )
+        var map = savedSlotsByDevice ?? [:]
+        var list = map[deviceName] ?? []
+        if let idx = list.firstIndex(where: { $0.name == trimmed }) {
+            list[idx] = normalized
+        } else {
+            list.append(normalized)
+        }
+        map[deviceName] = list
+        savedSlotsByDevice = map
+    }
+
+    mutating func removeSlot(named slotName: String, for deviceName: String) {
+        guard var list = savedSlotsByDevice?[deviceName] else { return }
+        list.removeAll { $0.name == slotName }
+        if list.isEmpty {
+            savedSlotsByDevice?.removeValue(forKey: deviceName)
+        } else {
+            savedSlotsByDevice?[deviceName] = list
+        }
+    }
+
+    func exportPortableProfile(now: Date = Date()) -> PortableProfile {
+        PortableProfile(
+            schemaVersion: 1,
+            exportedAt: now,
+            devices: devices,
+            lastUsedByDevice: lastUsedByDevice ?? [:],
+            savedSlotsByDevice: savedSlotsByDevice ?? [:],
+            customQuickSpecs: effectiveQuickSpecs
+        )
+    }
+
+    /// 仅覆盖设备与记忆类便携配置（先经 schemaVersion 校验与去重清洗），绝不改动本机硬件策略与服务开关
+    mutating func applyPortableProfile(_ profile: PortableProfile) throws {
+        let clean = try profile.sanitized()
+        devices = clean.devices
+        lastUsedByDevice = clean.lastUsedByDevice
+        savedSlotsByDevice = clean.savedSlotsByDevice
+        if !clean.customQuickSpecs.isEmpty {
+            customQuickSpecs = clean.customQuickSpecs
+        }
+    }
+}
+
+// MARK: - 纯分辨率匹配优先级解析与断线宽限状态机（纯函数，便于单元测试）
+
+enum ResolutionSource: String, Equatable {
+    case sessionOverride
+    case rememberedLastUsed
+    case staticDeviceConfig
+    case fallbackMostRecent
+}
+
+enum ResolvedDisplayPlan: Equatable {
+    case useConfig(DeviceConfig, source: ResolutionSource)
+    case noAdjust(reason: String)
+}
+
+enum DisplayResolutionResolver {
+    /// 优先级：当前会话显式操作 → lastUsedByDevice[controllerName]（开启记忆时）→ devices 静态配置 → 未知设备回退最近一次（开启容错时）→ 不调整
+    static func resolve(
+        controllerName: String?,
+        config: AppConfig,
+        sessionOverride: DeviceConfig?,
+        sessionNoAdjust: Bool,
+        allowUnknownFallback: Bool = false
+    ) -> ResolvedDisplayPlan {
+        if sessionNoAdjust {
+            return .noAdjust(reason: "当前会话已选「本机屏幕 / 不调整」")
+        }
+        if let override = sessionOverride, override.hasSize {
+            return .useConfig(override, source: .sessionOverride)
+        }
+
+        if let name = controllerName {
+            if config.shouldRememberLastResolution, let remembered = config.rememberedChoice(for: name) {
+                switch remembered.mode {
+                case .noAdjust:
+                    return .noAdjust(reason: "已记住「\(name)」使用本机屏幕（不调整）")
+                case .custom:
+                    let existingKind = config.devices.first(where: { $0.name == name })?.kind ?? .tablet
+                    if let cfg = remembered.toDeviceConfig(deviceName: name, kind: existingKind) {
+                        return .useConfig(cfg, source: .rememberedLastUsed)
+                    }
+                }
+            }
+
+            if let staticCfg = config.devices.first(where: { $0.name == name }) {
+                if staticCfg.shouldApplyStaticResolution {
+                    return .useConfig(staticCfg, source: .staticDeviceConfig)
+                }
+                return .noAdjust(reason: "该设备已设为「不指定分辨率」")
+            }
+
+            return .noAdjust(reason: "「\(name)」不在设备列表且暂无历史记忆")
+        }
+
+        if allowUnknownFallback && config.shouldFallbackToLastOnUnknown,
+           let recent = config.mostRecentCustomChoice(),
+           let cfg = recent.choice.toDeviceConfig(deviceName: recent.deviceName) {
+            return .useConfig(cfg, source: .fallbackMostRecent)
+        }
+
+        return .noAdjust(reason: "正在或未能读取控制端设备名")
+    }
+}
+
+/// 断线虚拟屏复用宽限期状态机（纯值类型，供 Coordinator 使用与单元测试）
+struct DisconnectGraceState: Equatable {
+    private(set) var active = false
+    private(set) var startedAt: Date?
+    private(set) var expiresAt: Date?
+    private(set) var deviceName: String?
+    private(set) var retainedConfig: DeviceConfig?
+
+    enum ReconnectOutcome: Equatable {
+        case none
+        case reuseExisting(DeviceConfig)
+        case cancelAndSwitch
+    }
+
+    mutating func begin(deviceName: String?, config: DeviceConfig?, graceSeconds: Int, now: Date) -> Bool {
+        guard graceSeconds > 0, let config else {
+            cancel()
+            return false
+        }
+        active = true
+        startedAt = now
+        expiresAt = now.addingTimeInterval(TimeInterval(graceSeconds))
+        self.deviceName = deviceName
+        retainedConfig = config
+        return true
+    }
+
+    mutating func handleReconnect(resolvedConfig: DeviceConfig?) -> ReconnectOutcome {
+        guard active else { return .none }
+        let kept = retainedConfig
+        cancel()
+        if let kept, let target = resolvedConfig {
+            let a = kept.effectivePixels
+            let b = target.effectivePixels
+            if a.width == b.width && a.height == b.height && kept.hiDPI == target.hiDPI {
+                return .reuseExisting(kept)
+            }
+        }
+        return .cancelAndSwitch
+    }
+
+    mutating func checkExpired(now: Date) -> Bool {
+        guard active, let expiresAt else { return false }
+        if now >= expiresAt {
+            cancel()
+            return true
+        }
+        return false
+    }
+
+    mutating func cancel() {
+        active = false
+        startedAt = nil
+        expiresAt = nil
+        deviceName = nil
+        retainedConfig = nil
+    }
 }
 
 final class ConfigStore {
@@ -273,17 +755,31 @@ final class ConfigStore {
         return config.devices.first { $0.name == name }
     }
 
-    /// 合并编辑中的设备列表：有效行立即保存；正在半途输入的单行回退保留其上次已保存值，避免互相阻塞
+    /// 合并编辑中的设备列表：有效行立即保存；正在半途输入的单行回退保留其上次已保存值，避免互相阻塞（兼容重复名称防崩溃）
     static func mergeValidDevices(edited: [DeviceConfig], previous: [DeviceConfig]) -> [DeviceConfig] {
-        let prevMap = Dictionary(uniqueKeysWithValues: previous.map { ($0.name, $0) })
-        return edited.map { row in
-            if row.isRowValidForSave { return row }
-            if let old = prevMap[row.name] { return old }
-            var cleared = row
-            cleared.width = 0
-            cleared.height = 0
-            return cleared
+        let prevMap = Dictionary(previous.map { ($0.name, $0) }, uniquingKeysWith: { _, latest in latest })
+        var result: [DeviceConfig] = []
+        var seenIndex: [String: Int] = [:]
+        for row in edited {
+            let resolved: DeviceConfig
+            if row.isRowValidForSave {
+                resolved = row
+            } else if let old = prevMap[row.name] {
+                resolved = old
+            } else {
+                var cleared = row
+                cleared.width = 0
+                cleared.height = 0
+                resolved = cleared
+            }
+            if let existing = seenIndex[resolved.name] {
+                result[existing] = resolved
+            } else {
+                seenIndex[resolved.name] = result.count
+                result.append(resolved)
+            }
         }
+        return result
     }
 
     private func save() {

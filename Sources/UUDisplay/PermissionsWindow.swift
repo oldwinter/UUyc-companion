@@ -16,7 +16,10 @@ final class PermissionsModel: ObservableObject {
     static var allGranted: Bool { UUReader.isTrusted }
 
     func start() {
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+        t.tolerance = 0.2
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     func stop() { timer?.invalidate() }

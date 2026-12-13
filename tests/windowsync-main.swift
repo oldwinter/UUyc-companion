@@ -1,0 +1,290 @@
+// WindowSyncServer 真实 localhost 端到端 HTTP 测试 + Token 0600 权限 + 常量时间比对 + WindowSyncClient 纯逻辑测试
+import CoreGraphics
+import Foundation
+
+private func httpRequest(
+    port: UInt16,
+    method: String,
+    path: String,
+    token: String? = nil,
+    body: Data? = nil
+) -> (status: Int, bodyText: String) {
+    let url = URL(string: "http://127.0.0.1:\(port)\(path)")!
+    var req = URLRequest(url: url, timeoutInterval: 5.0)
+    req.httpMethod = method
+    if let token {
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    if let body {
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+    }
+
+    let sema = DispatchSemaphore(value: 0)
+    var out = (status: 0, bodyText: "")
+    let cfg = URLSessionConfiguration.ephemeral
+    let session = URLSession(configuration: cfg)
+    session.dataTask(with: req) { data, resp, err in
+        defer { sema.signal() }
+        if let err {
+            out = (0, "ERR: \(err.localizedDescription)")
+            return
+        }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        out = (code, text)
+    }.resume()
+
+    let waitResult = sema.wait(timeout: .now() + 6.0)
+    precondition(waitResult == .success, "HTTP 请求超时：\(method) \(path)")
+    session.invalidateAndCancel()
+    return out
+}
+
+@main struct WindowSyncTests {
+    static func main() {
+        Log.writeToFile = false
+        // 1. 常量时间字符串比对与 Token 0600 权限测试
+        precondition(WindowSyncHTTP.constantTimeEquals("abcdef123456", "abcdef123456"))
+        precondition(!WindowSyncHTTP.constantTimeEquals("abcdef123456", "abcdef123457"))
+        precondition(!WindowSyncHTTP.constantTimeEquals("abcdef", "abcdef123"))
+        precondition(!WindowSyncHTTP.constantTimeEquals("", ""))
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("uuyc-sync-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let tokenURL = tempDir.appendingPathComponent("window-sync-token")
+
+        let server = WindowSyncServer(tokenURL: tokenURL)
+        let token = server.token
+        precondition(token.count == 64, "随机 Bearer Token 应为 32 字节 64 位 hex，实际 \(token.count)")
+        let attrs = try! FileManager.default.attributesOfItem(atPath: tokenURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        precondition(perms == 0o600, "token 文件权限必须为 0600，实际 \(String(perms, radix: 8))")
+
+        // 2. 启动真实 localhost NWListener（port=0 自动分配空闲端口，绝不冲突）
+        var fitCallCount = 0
+        var lastFitWidth = 0
+        var lastFitHeight = 0
+        var lastFitHiDPI = false
+        var lastFitSlot: String?
+
+        server.statusProvider = {
+            WindowSyncStatusPayload(
+                version: "1.5.0",
+                hostMode: HostDisplayFormFactor.laptopWithBuiltIn.rawValue,
+                hostModeLabel: "带内建屏笔记本（MacBook）",
+                connected: true,
+                controllerName: "Windows PC",
+                activeDisplay: WindowSyncActiveDisplayInfo(
+                    width: 2560, height: 1440, logicalWidth: 1280, logicalHeight: 720, hiDPI: true, label: "2560×1440 高清"
+                ),
+                savedSlots: ["Windows PC": [NamedDisplaySlot(name: "半屏", width: 1440, height: 1600, hiDPI: true)]]
+            )
+        }
+        server.fitWindowHandler = { req, w, h, hiDPI in
+            precondition(Thread.isMainThread, "fitWindowHandler 必须在主线程执行")
+            fitCallCount += 1
+            lastFitWidth = w
+            lastFitHeight = h
+            lastFitHiDPI = hiDPI
+            lastFitSlot = req.slotName
+            return FitWindowResponse(
+                ok: true,
+                device: req.device ?? "Windows PC",
+                width: w,
+                height: h,
+                logicalWidth: hiDPI ? w / 2 : w,
+                logicalHeight: hiDPI ? h / 2 : h,
+                hiDPI: hiDPI,
+                saved: req.save ?? false,
+                slotName: req.slotName
+            )
+        }
+
+        var boundPort: UInt16 = 0
+        let readySema = DispatchSemaphore(value: 0)
+        server.start(port: 0, bindAll: false) { port in
+            boundPort = port ?? 0
+            readySema.signal()
+        }
+        precondition(readySema.wait(timeout: .now() + 5.0) == .success && boundPort > 0, "WindowSyncServer 应在本地端口就绪")
+
+        // 在后台线程执行 HTTP 请求，让主线程 RunLoop 持续派发 DispatchQueue.main.async 回调
+        let doneSema = DispatchSemaphore(value: 0)
+        var testFailure: String?
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { doneSema.signal() }
+
+            // 2a. 401 无 Token
+            let rNoAuth = httpRequest(port: boundPort, method: "GET", path: "/v1/status", token: nil)
+            if rNoAuth.status != 401 { testFailure = "无 Token 应返回 401，实际 \(rNoAuth)"; return }
+
+            // 2b. 401 错 Token
+            let rBadAuth = httpRequest(port: boundPort, method: "GET", path: "/v1/status", token: String(repeating: "a", count: 64))
+            if rBadAuth.status != 401 { testFailure = "错 Token 应返回 401，实际 \(rBadAuth)"; return }
+
+            // 2c. 200 GET /v1/status（校验结构且绝不含 Token）
+            let rStatus = httpRequest(port: boundPort, method: "GET", path: "/v1/status", token: token)
+            if rStatus.status != 200 { testFailure = "GET /v1/status 应返回 200，实际 \(rStatus)"; return }
+            if rStatus.bodyText.contains(token) { testFailure = "GET /v1/status 绝不能返回 Token 明文"; return }
+            guard let statusData = rStatus.bodyText.data(using: .utf8),
+                  let statusPayload = try? JSONDecoder().decode(WindowSyncStatusPayload.self, from: statusData),
+                  statusPayload.version == "1.5.0",
+                  statusPayload.controllerName == "Windows PC",
+                  statusPayload.savedSlots["Windows PC"]?.count == 1 else {
+                testFailure = "GET /v1/status 载荷解析不符：\(rStatus.bodyText)"
+                return
+            }
+
+            // 2d. 400 越界尺寸（width=100 小于 320）
+            let badSizeBody = #"{"width":100,"height":1080}"#.data(using: .utf8)!
+            let rBadSize = httpRequest(port: boundPort, method: "POST", path: "/v1/fit-window", token: token, body: badSizeBody)
+            if rBadSize.status != 400 { testFailure = "越界尺寸应返回 400，实际 \(rBadSize)"; return }
+
+            let hugeSizeBody = #"{"width":20000,"height":1080}"#.data(using: .utf8)!
+            let rHugeSize = httpRequest(port: boundPort, method: "POST", path: "/v1/fit-window", token: token, body: hugeSizeBody)
+            if rHugeSize.status != 400 { testFailure = "超大尺寸应返回 400，实际 \(rHugeSize)"; return }
+
+            // 2e. 200 POST /v1/fit-window（奇数像素应自动偶数对齐，并推断 HiDPI）
+            let goodBody = #"{"device":"Windows PC","width":1921,"height":1081,"scale":2.0,"save":true,"slotName":"半屏"}"#.data(using: .utf8)!
+            let rFit = httpRequest(port: boundPort, method: "POST", path: "/v1/fit-window", token: token, body: goodBody)
+            if rFit.status != 200 { testFailure = "POST /v1/fit-window 应返回 200，实际 \(rFit)"; return }
+            guard let fitData = rFit.bodyText.data(using: .utf8),
+                  let fitResp = try? JSONDecoder().decode(FitWindowResponse.self, from: fitData),
+                  fitResp.ok, fitResp.width == 1920, fitResp.height == 1080,
+                  fitResp.logicalWidth == 960, fitResp.logicalHeight == 540,
+                  fitResp.hiDPI == true, fitResp.saved == true, fitResp.slotName == "半屏" else {
+                testFailure = "POST /v1/fit-window 返回不符：\(rFit.bodyText)"
+                return
+            }
+
+            // 2f. 404 未知路由
+            let rNotFound = httpRequest(port: boundPort, method: "GET", path: "/v1/nope", token: token)
+            if rNotFound.status != 404 { testFailure = "未知路由应返回 404，实际 \(rNotFound)"; return }
+        }
+
+        let deadline = Date().addingTimeInterval(10.0)
+        while doneSema.wait(timeout: .now()) != .success {
+            precondition(Date() < deadline, "localhost HTTP 测试超时")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        server.stop()
+
+        if let testFailure {
+            preconditionFailure(testFailure)
+        }
+        precondition(fitCallCount == 1 && lastFitWidth == 1920 && lastFitHeight == 1080 && lastFitHiDPI && lastFitSlot == "半屏")
+
+        // 3. P1-1 回归测试：原子 0600 落盘 + 不可写路径 resetToken 失败时不覆盖内存旧 Token
+        let blockedDir = tempDir.appendingPathComponent("readonly-parent")
+        try! FileManager.default.createDirectory(at: blockedDir, withIntermediateDirectories: true)
+        let lockedTokenURL = blockedDir.appendingPathComponent("window-sync-token")
+        let lockedServer = WindowSyncServer(tokenURL: lockedTokenURL)
+        let origToken = lockedServer.token
+        precondition(origToken.count == 64)
+        // 把父目录设为 0500 禁止写入临时文件（测完还原权限以便 defer 清理）
+        try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o500)], ofItemAtPath: blockedDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: blockedDir.path) }
+        let resetResult = lockedServer.resetToken()
+        precondition(resetResult == nil, "父目录只读时 resetToken 必须返回 nil")
+        precondition(lockedServer.token == origToken, "落盘失败时绝不能覆盖内存中的旧有效 Token")
+
+        // 4. P1-2 回归测试：主线程慢处理 + 短超时并发竞态（绝不数据竞争或双发响应，超时后返回 408 且后续请求仍正常）
+        let raceTokenURL = tempDir.appendingPathComponent("race-token")
+        let slowServer = WindowSyncServer(tokenURL: raceTokenURL, readTimeoutSeconds: 0.25)
+        let slowToken = slowServer.token
+        var slowMode = true
+        slowServer.statusProvider = {
+            if slowMode {
+                Thread.sleep(forTimeInterval: 0.45)
+            }
+            return WindowSyncStatusPayload(
+                version: "1.5.0",
+                hostMode: HostDisplayFormFactor.headless.rawValue,
+                hostModeLabel: "无头 Mac",
+                connected: false,
+                controllerName: nil,
+                activeDisplay: nil,
+                savedSlots: [:]
+            )
+        }
+        var slowPort: UInt16 = 0
+        let slowReady = DispatchSemaphore(value: 0)
+        slowServer.start(port: 0, bindAll: false) { p in
+            slowPort = p ?? 0
+            slowReady.signal()
+        }
+        precondition(slowReady.wait(timeout: .now() + 5.0) == .success && slowPort > 0)
+
+        let raceDone = DispatchSemaphore(value: 0)
+        var raceError: String?
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { raceDone.signal() }
+            let rTimeout = httpRequest(port: slowPort, method: "GET", path: "/v1/status", token: slowToken)
+            if rTimeout.status != 408 {
+                raceError = "慢主线程超过读超时应干净返回 408，实际 \(rTimeout)"
+                return
+            }
+            // 等慢主线程闭包真正返回（验证迟到的 reply 不会二次 send 或崩溃）
+            Thread.sleep(forTimeInterval: 0.35)
+            slowMode = false
+            let rHealthy = httpRequest(port: slowPort, method: "GET", path: "/v1/status", token: slowToken)
+            if rHealthy.status != 200 {
+                raceError = "超时事件后服务应仍可正常处理后续请求，实际 \(rHealthy)"
+                return
+            }
+        }
+        let raceDeadline = Date().addingTimeInterval(10.0)
+        while raceDone.wait(timeout: .now()) != .success {
+            precondition(Date() < raceDeadline, "慢主线程超时测试超时")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        slowServer.stop()
+        if let raceError { preconditionFailure(raceError) }
+
+        // 5. 请求大小超 16KB 拦截测试
+        let oversized = Data(repeating: 0x41, count: WindowSyncHTTP.maxRequestBytes + 1)
+        precondition(WindowSyncHTTP.parseRequest(from: oversized) == .payloadTooLarge)
+
+        // 6. macOS WindowSyncClient 纯逻辑测试（参数解析、UURemote 窗口筛选、标题栏扣除与全屏豁免）
+        let parsedArgs = WindowSyncClient.parseArgs([
+            "UUDisplay", "--sync-window-to", "http://127.0.0.1:18421",
+            "--token-env", "MY_TOKEN", "--device", "MacBook Pro", "--slot", "半屏",
+            "--inset-top", "36", "--save", "--watch"
+        ])
+        precondition(parsedArgs?.targetURL == "http://127.0.0.1:18421")
+        precondition(parsedArgs?.tokenEnv == "MY_TOKEN" && parsedArgs?.device == "MacBook Pro" && parsedArgs?.slotName == "半屏")
+        precondition(parsedArgs?.insetTopPx == 36 && parsedArgs?.save == true && parsedArgs?.watch == true)
+
+        let picked = WindowSyncClient.selectUURemoteWindow(from: [
+            WindowCandidate(ownerName: "UURemoteServer", title: "", layer: 0, bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080)),
+            WindowCandidate(ownerName: "UURemote", title: "Small", layer: 0, bounds: CGRect(x: 0, y: 0, width: 400, height: 300)),
+            WindowCandidate(ownerName: "UURemote", title: "Main Remote", layer: 0, bounds: CGRect(x: 0, y: 0, width: 1200, height: 800)),
+        ])
+        precondition(picked?.title == "Main Remote", "应忽略 UURemoteServer 并挑选最大 UURemote 窗口")
+
+        // 窗口模式扣除 28pt 标题栏（@2x = 56px）+ insetTop 20px
+        let pxWin = WindowSyncClient.computeTargetPixels(
+            windowBounds: CGRect(x: 100, y: 100, width: 1000, height: 700),
+            screenBounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            scale: 2.0,
+            titleBarPoints: 28,
+            insetTopPx: 20,
+            insetBottomPx: 0
+        )
+        precondition(pxWin?.width == 2000 && pxWin?.height == (1400 - 56 - 20) && pxWin?.hiDPI == true)
+
+        // 全屏模式不扣除标题栏
+        let pxFull = WindowSyncClient.computeTargetPixels(
+            windowBounds: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            screenBounds: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            scale: 2.0,
+            titleBarPoints: 28,
+            insetTopPx: 0,
+            insetBottomPx: 0
+        )
+        precondition(pxFull?.width == 2880 && pxFull?.height == 1800 && pxFull?.hiDPI == true)
+
+        print("PASS: WindowSyncServer real localhost HTTP (401/400/200/404/408-race, atomic 0600 token, 16KB limit) & WindowSyncClient logic")
+    }
+}

@@ -1,4 +1,4 @@
-// 诊断与日志面板 + CLI（--diagnose）：一键排查虚拟屏残留、头less占位屏、ICC膨胀、权限与冲突后台进程
+// 诊断与日志面板 + CLI（--diagnose）：排查主机显示形态、内建屏 1001 告警、背光暗屏状态、虚拟屏残留、ICC 膨胀、权限、同步服务与冲突后台进程
 import AppKit
 import CoreGraphics
 import Foundation
@@ -8,6 +8,7 @@ struct DiagnosticSnapshot {
     let conflicts: [String]
     let iccURLs: [URL]
     let hasMarkers: Bool
+    let hasBuiltInRecoveryAlert: Bool
     let report: String
 
     var hasConflict: Bool { !conflicts.isEmpty }
@@ -170,26 +171,42 @@ enum Diagnostics {
 
     static func collectSnapshot() -> DiagnosticSnapshot {
         var lines: [String] = []
-        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.5.0"
         let buildPath = Bundle.main.bundlePath
         let os = ProcessInfo.processInfo.operatingSystemVersionString
         let config = ConfigStore.shared.config
+        let hostProfile = PhysicalDisplays.currentHostProfile()
+        let builtInAlerts = PhysicalDisplays.builtInRecoveryAlerts
 
         lines.append("=== UU远程伴侣 诊断报告 ===")
         lines.append("时间：\(ISO8601DateFormatter().string(from: Date()))")
         lines.append("版本：\(version)  路径：\(buildPath)")
         lines.append("系统：\(os)")
+        lines.append("主机显示形态：\(hostProfile.summaryLabel) [formFactor=\(hostProfile.formFactor.rawValue), laptopHW=\(hostProfile.hasLaptopHardware)]")
         lines.append("")
 
-        lines.append("[连接与权限]")
+        if !builtInAlerts.isEmpty {
+            lines.append("[⛔️ 内建屏恢复告警]")
+            lines.append("  以下内建屏在软恢复时遇到 CGError=1001，已停止死循环重试并保留告警：\(builtInAlerts.map(\.id))")
+            lines.append("  恢复建议：请合盖等待 2–3 秒再开盖，或重启 Mac；屏幕亮起后可在菜单栏/设置页/本诊断面板点击清理告警。")
+            lines.append("")
+        }
+
+        lines.append("[连接、权限与策略]")
         lines.append("  辅助功能权限（AXIsProcessTrusted）：\(UUReader.isTrusted ? "已授权" : "未授权")")
         lines.append("  UU远程 主程序进程：\(UUReader.app.map { "运行中 (pid=\($0.processIdentifier))" } ?? "未运行")")
         lines.append("  UURemoteServer 覆盖窗口：\(UUMonitor.overlayPresent() ? "有" : "无")")
         lines.append("  UURemoteServer 防息屏断言：\(UUPowerAssertion.uuServerHasDisplayAssertion() ? "活跃" : "无")")
         lines.append("  物理屏私有控制 API：\(PhysicalDisplays.available ? "可用" : "不可用")")
+        lines.append("  内建屏背光控制 API（DisplayServices/CoreDisplay）：\(BuiltInBrightnessController.isSupportedBySystem ? "可用" : "不可用")")
         lines.append("  自动准备虚拟屏：\(!config.paused ? "开" : "关")")
-        lines.append("  远程时软关闭物理屏：\(config.shouldDisablePhysical ? "开" : "关")")
+        lines.append("  自动记住各设备上次分辨率：\(config.shouldRememberLastResolution ? "开" : "关")（已记忆 \((config.lastUsedByDevice ?? [:]).count) 台，槽位 \((config.savedSlotsByDevice ?? [:]).values.reduce(0) { $0 + $1.count }) 个）")
+        lines.append("  断线虚拟屏复用宽限期：\(config.effectiveDisconnectGraceSeconds) 秒")
+        lines.append("  未知控制端回退最近一次规格：\(config.shouldFallbackToLastOnUnknown ? "开" : "关")")
+        lines.append("  远程时内建屏隐私暗屏：\(config.shouldDimBuiltInDisplay ? "开" : "关")")
+        lines.append("  远程时软关闭物理屏：\(config.shouldDisablePhysical ? "开" : "关")（允许软关内建屏：\(config.shouldAllowDisableBuiltIn ? "是 ⚠️高风险" : "否 · 已保护")）")
         lines.append("  待机保活设备：\(config.keepWarmDevice ?? "未启用")")
+        lines.append("  窗口尺寸同步 HTTP 服务：\(config.isWindowSyncEnabled ? "启用（\(config.shouldWindowSyncBindAll ? "0.0.0.0" : "127.0.0.1"):\(config.effectiveWindowSyncPort)，Token 已隐藏）" : "关闭")")
         lines.append("  守护助手（Watchdog）：启用=\(config.shouldRunWatchdog ? "是" : "否"), Loaded=\(WatchdogAgent.isLoaded ? "是" : "否"), Running=\(Watchdog.isRunning ? "是" : "否")")
         lines.append("")
 
@@ -202,6 +219,7 @@ enum Diagnostics {
                 let active = CGDisplayIsActive(id) != 0 ? "active" : "inactive"
                 let asleep = CGDisplayIsAsleep(id) != 0 ? ", asleep" : ""
                 let builtin = CGDisplayIsBuiltin(id) != 0 ? ", builtin" : ""
+                let mainTag = CGDisplayIsMain(id) != 0 ? ", main" : ""
                 let vendor = String(format: "0x%04X", CGDisplayVendorNumber(id))
                 let model = String(format: "0x%04X", CGDisplayModelNumber(id))
                 let serial = String(format: "0x%08X", CGDisplaySerialNumber(id))
@@ -213,17 +231,33 @@ enum Diagnostics {
                     tag = "虚拟屏"
                 } else if PhysicalDisplays.isHeadlessPlaceholder(id) {
                     tag = "macOS 无头占位屏（不纳入禁用）"
+                } else if PhysicalDisplays.isBuiltIn(id) {
+                    tag = "MacBook 内建屏"
                 } else {
-                    tag = "物理屏"
+                    tag = "外接物理屏"
                 }
-                lines.append("  #\(id) [\(tag)] \(pxW)×\(pxH)px (logical \(Int(bounds.width))×\(Int(bounds.height))) \(active)\(asleep)\(builtin) vendor=\(vendor) model=\(model) serial=\(serial)")
+                lines.append("  #\(id) [\(tag)] \(pxW)×\(pxH)px (logical \(Int(bounds.width))×\(Int(bounds.height))) \(active)\(mainTag)\(asleep)\(builtin) vendor=\(vendor) model=\(model) serial=\(serial)")
             }
         }
         lines.append("")
 
         lines.append("[残留标记与状态文件]")
-        let pending = PhysicalDisplays.pending
-        lines.append("  disabled-displays.json：\(pending.map { "\($0)" } ?? "无")")
+        let pendingRecords = PhysicalDisplays.pendingRecords
+        if let pendingRecords {
+            let desc = pendingRecords.map { r in
+                "#\(r.id)(builtIn=\(r.isBuiltIn), recoveryRequired=\(r.isRecoveryRequired))"
+            }.joined(separator: ", ")
+            lines.append("  disabled-displays.json：\(desc)")
+        } else {
+            lines.append("  disabled-displays.json：无")
+        }
+        let dimmedRecords = BuiltInBrightnessController.pending
+        if let dimmedRecords {
+            let desc = dimmedRecords.map { "#\($0.displayID)(origBrightness=\(String(format: "%.2f", $0.originalBrightness)))" }.joined(separator: ", ")
+            lines.append("  dimmed-builtin.json：\(desc)")
+        } else {
+            lines.append("  dimmed-builtin.json：无")
+        }
         let sessionURL = ConfigStore.dir.appendingPathComponent("session.json")
         let sessionExists = FileManager.default.fileExists(atPath: sessionURL.path)
         if let rawSession = try? String(contentsOf: sessionURL, encoding: .utf8) {
@@ -260,7 +294,8 @@ enum Diagnostics {
         return DiagnosticSnapshot(
             conflicts: conflicts,
             iccURLs: iccURLs,
-            hasMarkers: pending != nil || sessionExists,
+            hasMarkers: pendingRecords != nil || dimmedRecords != nil || sessionExists,
+            hasBuiltInRecoveryAlert: !builtInAlerts.isEmpty,
             report: lines.joined(separator: "\n")
         )
     }
@@ -275,12 +310,14 @@ final class DiagnosticsModel: ObservableObject {
     @Published var hasConflict = false
     @Published var iccCount = 0
     @Published var hasMarkers = false
+    @Published var hasBuiltInRecoveryAlert = false
     @Published var isRefreshing = false
     @Published var copiedHint = false
     @Published var copiedText = "已复制报告"
     @Published var actionMessage: String?
 
-    var onClearMarkers: (() -> Void)?
+    var onClearMarkers: (() -> (cleared: Bool, message: String))?
+    var onClearBuiltInAlert: (() -> Void)?
     private var refreshGeneration = 0
 
     func refresh() {
@@ -295,18 +332,15 @@ final class DiagnosticsModel: ObservableObject {
                 self.hasConflict = snap.hasConflict
                 self.iccCount = snap.iccCount
                 self.hasMarkers = snap.hasMarkers
+                self.hasBuiltInRecoveryAlert = snap.hasBuiltInRecoveryAlert
                 self.report = snap.report
             }
         }
     }
 
-    func copyReport() {
-        copyToPasteboard(report, label: "已复制报告")
-    }
+    func copyReport() { copyToPasteboard(report, label: "已复制报告") }
 
-    func copyICCCleanCommand() {
-        copyToPasteboard(Diagnostics.iccCleanupCommand, label: "已复制命令")
-    }
+    func copyICCCleanCommand() { copyToPasteboard(Diagnostics.iccCleanupCommand, label: "已复制命令") }
 
     private func copyToPasteboard(_ content: String, label: String) {
         NSPasteboard.general.clearContents()
@@ -364,7 +398,15 @@ final class DiagnosticsModel: ObservableObject {
     }
 
     func clearMarkers() {
-        onClearMarkers?()
+        if let res = onClearMarkers?() {
+            actionMessage = res.message
+        }
+        refresh()
+    }
+
+    func clearBuiltInAlert() {
+        onClearBuiltInAlert?()
+        actionMessage = "已清理内建屏恢复告警。"
         refresh()
     }
 }
@@ -400,6 +442,21 @@ struct DiagnosticsView: View {
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+            }
+
+            if model.hasBuiltInRecoveryAlert {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
+                    Text("内建屏软恢复遇到 CGError=1001 无法软恢复，请合盖等待 2–3 秒再开盖，或重启 Mac；恢复后可点击右侧清理告警。")
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button("已恢复，清理告警") { model.clearBuiltInAlert() }
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.red.opacity(0.12)))
             }
 
             if model.hasConflict {
@@ -448,7 +505,7 @@ struct DiagnosticsView: View {
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.1)))
         }
         .padding(20)
-        .frame(width: 740, height: 540)
+        .frame(width: 760, height: 560)
         .onAppear { model.refresh() }
     }
 }
@@ -456,7 +513,8 @@ struct DiagnosticsView: View {
 final class DiagnosticsWindowController {
     private var window: NSWindow?
     private var model: DiagnosticsModel?
-    var onClearMarkers: (() -> Void)?
+    var onClearMarkers: (() -> (cleared: Bool, message: String))?
+    var onClearBuiltInAlert: (() -> Void)?
 
     func show() {
         if let window {
@@ -467,6 +525,7 @@ final class DiagnosticsWindowController {
         }
         let model = DiagnosticsModel()
         model.onClearMarkers = onClearMarkers
+        model.onClearBuiltInAlert = onClearBuiltInAlert
         model.refresh()
         self.model = model
         let hosting = NSHostingController(rootView: DiagnosticsView(model: model))

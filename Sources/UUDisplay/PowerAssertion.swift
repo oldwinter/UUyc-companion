@@ -28,10 +28,11 @@ enum UUPowerAssertion {
     }
 }
 
-/// 远控会话期间的防屏幕休眠守护（限时断言 + 平滑续期，先建新再释旧）
+/// 远控会话期间的防屏幕休眠守护（限时断言 + DispatchSourceTimer 平滑续期，不受菜单栏 RunLoop 模式冻结影响）
 final class DisplaySleepGuard {
     private var assertionID: IOPMAssertionID = IOPMAssertionID(0)
-    private var renewTimer: Timer?
+    private var renewTimer: DispatchSourceTimer?
+    private let queue = DispatchQueue(label: "uudisplay.sleep-guard")
     private let lock = NSLock()
 
     deinit {
@@ -45,38 +46,36 @@ final class DisplaySleepGuard {
         if alreadyActive { return }
 
         acquire(timeout: 45, reason: "UUyc companion active remote display session")
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.renewTimer?.invalidate()
-            self.renewTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
-                self?.acquire(timeout: 45, reason: "UUyc companion active remote display session")
-            }
+        lock.lock()
+        renewTimer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 20, repeating: 20, leeway: .seconds(1))
+        t.setEventHandler { [weak self] in
+            self?.acquire(timeout: 45, reason: "UUyc companion active remote display session")
         }
+        renewTimer = t
+        lock.unlock()
+        t.resume()
     }
 
     /// 断开阶段：停止续期，换为 30 秒不续期的收尾保护断言
     func beginClosing() {
-        DispatchQueue.main.async { [weak self] in
-            self?.renewTimer?.invalidate()
-            self?.renewTimer = nil
-        }
+        lock.lock()
+        let t = renewTimer
+        renewTimer = nil
+        lock.unlock()
+        t?.cancel()
         acquire(timeout: 30, reason: "UUyc companion display teardown handoff")
     }
 
     func end() {
-        if Thread.isMainThread {
-            renewTimer?.invalidate()
-            renewTimer = nil
-        } else {
-            DispatchQueue.main.async { [weak self] in
-                self?.renewTimer?.invalidate()
-                self?.renewTimer = nil
-            }
-        }
         lock.lock()
+        let t = renewTimer
+        renewTimer = nil
         let old = assertionID
         assertionID = IOPMAssertionID(0)
         lock.unlock()
+        t?.cancel()
         if old != IOPMAssertionID(0) {
             IOPMAssertionRelease(old)
         }

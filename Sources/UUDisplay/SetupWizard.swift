@@ -1,28 +1,68 @@
-// 设备配置面板（设置窗口第一栏）：只列出从 UU「全部设备」导入的设备，为平板/手机/折叠屏填写虚拟屏分辨率，改动按行独立自动保存
+// 设备配置面板（设置窗口第一栏）：列出从 UU「全部设备」导入的设备，支持手机/平板/电脑分辨率自定义、
+// 按设备记忆与槽位摘要展示、常用预设、横竖屏互换以及多机共享便携配置的导入/导出（排除单机硬件策略）
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 final class WizardModel: ObservableObject {
     @Published var rows: [DeviceConfig] = [] {
         didSet { if !loading { scheduleSave() } }
     }
+    @Published var rememberedByDevice: [String: RememberedDisplayChoice] = [:]
+    @Published var slotsByDevice: [String: [NamedDisplaySlot]] = [:]
     @Published var message: String?
     @Published var trusted = UUReader.isTrusted
     @Published var refreshing = false
     @Published var collapsedComputers = false
     @Published var collapsedMobiles = false
+    @Published var collapsedQuickSpecs = true
+    @Published var quickSpecs: [CustomQuickSpec] = CustomQuickSpec.defaults
+    @Published var newSpecTitle = ""
+    @Published var newSpecWidth: Int? = nil
+    @Published var newSpecHeight: Int? = nil
+    @Published var newSpecHiDPI = true
 
-    /// 自动保存后回调（设置窗口借此重新应用配置、显示「已自动保存」）
+    /// 自动保存或导入配置后回调
     var onSaved: (() -> Void)?
 
     private let store = ConfigStore.shared
     private var loading = false
     private var saveWork: DispatchWorkItem?
 
-    init() {
+    init(forRenderSample: Bool = false) {
+        if forRenderSample {
+            loading = true
+            trusted = true
+            rows = [
+                DeviceConfig(name: "iPad Air 11\"", kind: .tablet, width: 2360, height: 1640, hiDPI: true, uuComputer: false, platform: "ios", customEnabled: true),
+                DeviceConfig(name: "vivo X Fold6", kind: .phone, width: 2312, height: 2504, hiDPI: true, uuComputer: false, platform: "android", customEnabled: true),
+                DeviceConfig(name: "iPhone 17 Pro", kind: .phone, width: 2622, height: 1206, hiDPI: true, uuComputer: false, platform: "ios", customEnabled: true),
+                DeviceConfig(name: "Windows 办公本", kind: .computer, width: 1920, height: 1080, hiDPI: false, uuComputer: true, platform: "windows", customEnabled: true),
+                DeviceConfig(name: "MacBook Pro 14\"", kind: .computer, width: 0, height: 0, hiDPI: true, uuComputer: true, platform: "macos", customEnabled: false),
+            ]
+            rememberedByDevice = [
+                "Windows 办公本": .custom(width: 1920, height: 1080, hiDPI: false, label: "半屏", slotName: "半屏"),
+            ]
+            slotsByDevice = [
+                "Windows 办公本": [
+                    NamedDisplaySlot(name: "半屏", width: 1440, height: 1600, hiDPI: true),
+                    NamedDisplaySlot(name: "全屏", width: 2560, height: 1440, hiDPI: false),
+                ],
+            ]
+            collapsedComputers = false
+            collapsedMobiles = false
+            collapsedQuickSpecs = true
+            quickSpecs = CustomQuickSpec.defaults
+            loading = false
+            return
+        }
+
         loading = true
         trusted = UUReader.isTrusted
         rows = store.config.devices
+        rememberedByDevice = store.config.lastUsedByDevice ?? [:]
+        slotsByDevice = store.config.savedSlotsByDevice ?? [:]
+        quickSpecs = store.config.effectiveQuickSpecs
         loading = false
         updateDefaultCollapse()
         if rows.isEmpty && trusted {
@@ -32,10 +72,54 @@ final class WizardModel: ObservableObject {
         }
     }
 
-    /// 存在手机/平板且所有电脑端均为默认「不指定」时，默认折叠电脑分组以突出需配置的移动设备
+    func reloadMetadataFromStore() {
+        rememberedByDevice = store.config.lastUsedByDevice ?? [:]
+        slotsByDevice = store.config.savedSlotsByDevice ?? [:]
+        quickSpecs = store.config.effectiveQuickSpecs
+    }
+
+    func addCustomQuickSpec() {
+        let title = newSpecTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty,
+              let w = newSpecWidth, let h = newSpecHeight,
+              DeviceConfig.validSize.contains(w), DeviceConfig.validSize.contains(h) else {
+            message = "请输入快捷规格名称与有效像素（320–16384）。"
+            return
+        }
+        let spec = CustomQuickSpec(title: title, width: w, height: h, hiDPI: newSpecHiDPI)
+        var list = store.config.effectiveQuickSpecs
+        list.removeAll { $0.title == title }
+        list.append(spec)
+        store.config.customQuickSpecs = list
+        quickSpecs = list
+        newSpecTitle = ""
+        newSpecWidth = nil
+        newSpecHeight = nil
+        message = "已添加快捷规格「\(title)」。"
+        onSaved?()
+    }
+
+    func removeCustomQuickSpec(_ spec: CustomQuickSpec) {
+        var list = store.config.effectiveQuickSpecs
+        list.removeAll { $0.id == spec.id }
+        store.config.customQuickSpecs = list.isEmpty ? nil : list
+        quickSpecs = store.config.effectiveQuickSpecs
+        onSaved?()
+    }
+
+    func resetQuickSpecsToDefaults() {
+        store.config.customQuickSpecs = nil
+        quickSpecs = CustomQuickSpec.defaults
+        message = "已恢复默认 4 项常用快捷规格。"
+        onSaved?()
+    }
+
+    /// 存在手机/平板且所有电脑端均未开启自定义且无历史记忆时，默认折叠电脑分组以突出移动设备
     private func updateDefaultCollapse() {
         let hasMobiles = rows.contains { !$0.inComputerGroup }
-        let allComputersDefault = rows.filter { $0.inComputerGroup }.allSatisfy { $0.kind == .computer }
+        let allComputersDefault = rows.filter { $0.inComputerGroup }.allSatisfy { dev in
+            !dev.isCustomModeSelected && rememberedByDevice[dev.name] == nil
+        }
         collapsedComputers = hasMobiles && allComputersDefault
     }
 
@@ -52,10 +136,7 @@ final class WizardModel: ObservableObject {
         }
     }
 
-    /// 兼容旧调用点；统一改为后台异步刷新，绝不阻塞主线程
-    func load() {
-        refreshFromUU()
-    }
+    func load() { refreshFromUU() }
 
     func openUUMainWindow() {
         guard trusted else {
@@ -64,6 +145,63 @@ final class WizardModel: ObservableObject {
         }
         DispatchQueue.global(qos: .userInitiated).async {
             UUReader.showMainWindow()
+        }
+    }
+
+    func forgetMemory(for deviceName: String) {
+        var cfg = store.config
+        cfg.forgetRememberedChoice(for: deviceName)
+        store.config = cfg
+        reloadMetadataFromStore()
+        onSaved?()
+    }
+
+    /// 导出多机共享便携配置（严格排除单机硬件策略与同步服务开关）
+    func exportPortableProfile() {
+        let panel = NSSavePanel()
+        panel.title = "导出设备与记忆配置（不含本机硬件策略）"
+        panel.nameFieldStringValue = "uuyc-portable-profile.json"
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let profile = store.config.exportPortableProfile()
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            let data = try enc.encode(profile)
+            try data.write(to: url, options: .atomic)
+            message = "已导出 \(profile.devices.count) 台设备、\(profile.lastUsedByDevice.count) 条记忆与 \(profile.savedSlotsByDevice.values.reduce(0) { $0 + $1.count }) 个槽位。"
+            Log.info("导出便携配置成功：\(profile.devices.count) 台设备")
+        } catch {
+            message = "导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 导入多机共享便携配置（严格保留当前 Mac 的硬件保护、暗屏、看门狗与同步服务配置）
+    func importPortableProfile() {
+        let panel = NSOpenPanel()
+        panel.title = "导入设备与记忆配置"
+        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            let profile = try JSONDecoder().decode(PortableProfile.self, from: data)
+            var cfg = store.config
+            cfg.applyPortableProfile(profile)
+            store.config = cfg
+            loading = true
+            rows = cfg.devices
+            rememberedByDevice = cfg.lastUsedByDevice ?? [:]
+            slotsByDevice = cfg.savedSlotsByDevice ?? [:]
+            quickSpecs = cfg.effectiveQuickSpecs
+            loading = false
+            updateDefaultCollapse()
+            message = "已导入 \(profile.devices.count) 台设备与 \(profile.lastUsedByDevice.count) 条记忆（已保留本机硬件与守护策略）。"
+            Log.info("导入便携配置成功：\(profile.devices.count) 台设备")
+            onSaved?()
+        } catch {
+            message = "导入失败，请确认文件为有效的便携配置 JSON：\(error.localizedDescription)"
         }
     }
 
@@ -111,7 +249,6 @@ final class WizardModel: ObservableObject {
         }
     }
 
-    /// 输入分辨率时逐字触发，稍等再保存，避免按半截数字建虚拟屏
     private func scheduleSave() {
         saveWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.save() }
@@ -129,7 +266,6 @@ final class WizardModel: ObservableObject {
 
 // MARK: - UU 风格的设备图标
 
-/// 简笔安卓机器人（SF Symbols 没有安卓图标）
 struct AndroidGlyph: View {
     var body: some View {
         Canvas { ctx, size in
@@ -175,27 +311,26 @@ struct DeviceIcon: View {
 
 struct DeviceRow: View {
     @Binding var cfg: DeviceConfig
+    var remembered: RememberedDisplayChoice? = nil
+    var slotCount: Int = 0
+    var onForgetMemory: (() -> Void)? = nil
 
-    /// 两档：不指定（由 UU 决定）/ 自定义分辨率；切换时保留所属分组，不意外跳组
+    /// 两档：不指定 / 自定义（解除电脑组限制，使用 customEnabled 独立记录，不篡改设备类型）
     private var customBinding: Binding<Bool> {
-        Binding(get: { cfg.kind != .computer }, set: { custom in
+        Binding(get: { cfg.isCustomModeSelected }, set: { custom in
             if cfg.uuComputer == nil {
                 cfg.uuComputer = (cfg.kind == .computer)
             }
-            if custom {
-                cfg.kind = Presets.guessKind(name: cfg.name, isComputerGroup: false)
-            } else {
-                cfg.kind = .computer
-            }
+            cfg.customEnabled = custom
         })
     }
 
-    /// 0 显示为空（显示灰字「宽」「高」）
     private func sizeBinding(_ key: WritableKeyPath<DeviceConfig, Int>) -> Binding<Int?> {
         Binding(get: { cfg[keyPath: key] == 0 ? nil : cfg[keyPath: key] }, set: { cfg[keyPath: key] = $0 ?? 0 })
     }
 
     private func applyPreset(_ preset: ResolutionPreset) {
+        cfg.customEnabled = true
         cfg.width = preset.width
         cfg.height = preset.height
         cfg.hiDPI = preset.hiDPI
@@ -207,7 +342,7 @@ struct DeviceRow: View {
                 DeviceIcon(cfg: cfg)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(cfg.name).font(.system(size: 14, weight: .medium)).lineLimit(1)
-                    if cfg.kind != .computer {
+                    if cfg.isCustomModeSelected {
                         if cfg.hasSize {
                             Text(cfg.detailSummary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         } else {
@@ -215,6 +350,8 @@ struct DeviceRow: View {
                         }
                     } else if cfg.hasSize {
                         Text(verbatim: "不指定（已保留 \(cfg.width)×\(cfg.height)）").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    } else {
+                        Text("默认不调整，连入后手动切屏可自动记忆").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
@@ -225,8 +362,8 @@ struct DeviceRow: View {
                 }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 126)
 
-                if cfg.kind == .computer {
-                    Text("不指定，由 UU远程 决定")
+                if !cfg.isCustomModeSelected {
+                    Text("不指定，由 UU远程 或历史记忆决定")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -275,7 +412,33 @@ struct DeviceRow: View {
                 }
             }
 
-            if cfg.kind != .computer {
+            if remembered != nil || slotCount > 0 {
+                HStack(spacing: 8) {
+                    if let remembered {
+                        Label(
+                            remembered.mode == .noAdjust
+                                ? "上次记忆：本机屏幕（不调整）"
+                                : "上次记忆：\(remembered.sizeLabel)\(remembered.slotName.map { " [\($0)]" } ?? "")",
+                            systemImage: "clock.arrow.circlepath"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.blue)
+                        if let onForgetMemory {
+                            Button("忘记") { onForgetMemory() }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                        }
+                    }
+                    if slotCount > 0 {
+                        Text(verbatim: "· 已存 \(slotCount) 个窗口槽位")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.leading, 44)
+            }
+
+            if cfg.isCustomModeSelected {
                 if !cfg.hasSize, let suggested = Presets.suggestedPreset(for: cfg.name) {
                     Button {
                         applyPreset(suggested)
@@ -319,7 +482,6 @@ struct DeviceRow: View {
     }
 }
 
-/// 仿 UU「全部设备」的分组标题：⌄ 手机/平板 1
 struct DeviceGroupHeader: View {
     let title: String
     let count: Int
@@ -350,20 +512,27 @@ struct DeviceGroupHeader: View {
 struct WizardView: View {
     @ObservedObject var model: WizardModel
     var openPermissions: (() -> Void)?
-    /// 嵌入设置窗口时使用面板标题与自适应宽度
     var embedded = false
     var savedHint = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("为 UU远程 中已登录的设备指定虚拟屏分辨率").font(.title2.bold())
+            HStack(alignment: .center, spacing: 8) {
+                Text("为 UU远程 已登录设备指定虚拟屏分辨率").font(.title3.bold())
                 Spacer()
-                if savedHint { Label("已自动保存", systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
-                Button(model.refreshing ? "正在读取…" : "从 UU远程 刷新设备") { model.refreshFromUU() }
+                if savedHint {
+                    Label("已自动保存", systemImage: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+                Button("导出配置…") { model.exportPortableProfile() }
+                    .help("导出设备列表、按设备记忆、槽位与快捷规格（不含本机硬件与守护策略）")
+                Button("导入配置…") { model.importPortableProfile() }
+                    .help("从其他 Mac 导出的便携 JSON 恢复设备与记忆（保留本机硬件策略）")
+                Button(model.refreshing ? "正在读取…" : "从 UU 刷新") { model.refreshFromUU() }
                     .disabled(model.refreshing)
             }
-            if let m = model.message { Text(m).foregroundStyle(.secondary) }
+            if let m = model.message { Text(m).font(.callout).foregroundStyle(.secondary) }
             if !model.trusted {
                 Button("去授权…") { openPermissions?() }
             }
@@ -379,11 +548,11 @@ struct WizardView: View {
                                 .foregroundStyle(.secondary)
                             Text("暂无已同步的设备")
                                 .font(.headline)
-                            Text("请先在 UU远程 登录设备并切换到「全部设备」页面，然后点击下方刷新按钮。")
+                            Text("请先在 UU远程 登录设备并切换到「全部设备」页面，然后点击下方刷新按钮；也可直接导入其他 Mac 的便携配置。")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
-                                .frame(maxWidth: 420)
+                                .frame(maxWidth: 440)
                             HStack(spacing: 10) {
                                 Button("唤醒 UU远程 主界面") { model.openUUMainWindow() }
                                     .disabled(!model.trusted)
@@ -400,10 +569,18 @@ struct WizardView: View {
                         if !mobiles.isEmpty {
                             DeviceGroupHeader(title: "手机/平板", count: mobiles.count, collapsed: $model.collapsedMobiles)
                             if !model.collapsedMobiles {
-                                Text("💡 可从每行右侧「预设」菜单直接选择常见手机、折叠屏与 iPad 分辨率，或点 ⇄ 一键切换横竖屏。")
+                                Text("💡 可从每行右侧「预设」选择手机、折叠屏与 iPad 分辨率，点 ⇄ 切换横竖屏；远控期间切屏也会自动记忆。")
                                     .font(.callout).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
-                                ForEach(mobiles, id: \.wrappedValue.id) { DeviceRow(cfg: $0) }
+                                ForEach(mobiles, id: \.wrappedValue.id) { binding in
+                                    let name = binding.wrappedValue.name
+                                    DeviceRow(
+                                        cfg: binding,
+                                        remembered: model.rememberedByDevice[name],
+                                        slotCount: model.slotsByDevice[name]?.count ?? 0,
+                                        onForgetMemory: model.rememberedByDevice[name] != nil ? { model.forgetMemory(for: name) } : nil
+                                    )
+                                }
                             }
                         }
                         if !computers.isEmpty {
@@ -411,13 +588,59 @@ struct WizardView: View {
                                 title: "电脑",
                                 count: computers.count,
                                 collapsed: $model.collapsedComputers,
-                                collapsedHint: "默认不调整屏幕，点击展开可自定义"
+                                collapsedHint: "默认不调整，切为「自定义」或远控切屏后将自动沿用"
                             )
                             if !model.collapsedComputers {
-                                Text("💻 通常保持「不指定」即可；若从 Windows / Mac 远控无头 Mac 遇到分辨率过低或比例黑边，也可切为「自定义」指定 1080p / 2K / HiDPI 虚拟屏。")
+                                Text("💻 电脑端默认 0×0 不调整；若从 Windows / Mac 远控遇到比例黑边，可直接切为「自定义」或使用窗口校准保存规格，下次连入自动沿用。")
                                     .font(.caption).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
-                                ForEach(computers, id: \.wrappedValue.id) { DeviceRow(cfg: $0) }
+                                ForEach(computers, id: \.wrappedValue.id) { binding in
+                                    let name = binding.wrappedValue.name
+                                    DeviceRow(
+                                        cfg: binding,
+                                        remembered: model.rememberedByDevice[name],
+                                        slotCount: model.slotsByDevice[name]?.count ?? 0,
+                                        onForgetMemory: model.rememberedByDevice[name] != nil ? { model.forgetMemory(for: name) } : nil
+                                    )
+                                }
+                            }
+                        }
+
+                        DeviceGroupHeader(
+                            title: "菜单栏常用快捷规格",
+                            count: model.quickSpecs.count,
+                            collapsed: $model.collapsedQuickSpecs,
+                            collapsedHint: "可自定义菜单栏「切换虚拟屏规格」快捷项"
+                        )
+                        if !model.collapsedQuickSpecs {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(model.quickSpecs) { spec in
+                                    HStack(spacing: 8) {
+                                        Text(spec.title).font(.callout.weight(.medium))
+                                        Text(verbatim: spec.sizeLabel).font(.caption).foregroundStyle(.secondary)
+                                        Spacer()
+                                        Button("删除") { model.removeCustomQuickSpec(spec) }
+                                            .buttonStyle(.link)
+                                            .font(.caption)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
+                                }
+                                HStack(spacing: 6) {
+                                    TextField("名称（如 半屏 3:2）", text: $model.newSpecTitle)
+                                        .textFieldStyle(.roundedBorder)
+                                    TextField("宽", value: $model.newSpecWidth, format: .number.grouping(.never))
+                                        .textFieldStyle(.roundedBorder).frame(width: 60)
+                                    Text("×").foregroundStyle(.secondary)
+                                    TextField("高", value: $model.newSpecHeight, format: .number.grouping(.never))
+                                        .textFieldStyle(.roundedBorder).frame(width: 60)
+                                    Toggle("HiDPI", isOn: $model.newSpecHiDPI)
+                                    Button("添加") { model.addCustomQuickSpec() }
+                                    Button("恢复默认") { model.resetQuickSpecsToDefaults() }
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.top, 4)
                             }
                         }
                     }

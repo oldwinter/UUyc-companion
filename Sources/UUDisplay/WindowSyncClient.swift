@@ -1,0 +1,275 @@
+// macOS 控制端窗口尺寸上报客户端模式：
+// 用法：UUDisplay --sync-window-to <url> [--token-env <VAR> | --token-file <path>] [--device <name>] [--slot <name>] [--inset-top <px>] [--inset-bottom <px>] [--save] [--watch]
+// 通过 CGWindowListCopyWindowInfo 定位本机 UURemote 远控窗口几何区域，结合所在 NSScreen.backingScaleFactor
+// 扣除标题栏与可选工具栏 inset 计算精确物理像素；--watch 模式监听窗口变化，停稳 500ms 后自动 POST 上报。
+import AppKit
+import CoreGraphics
+import Foundation
+
+struct WindowSyncClientOptions: Equatable {
+    var targetURL: String
+    var tokenEnv: String = "UUYC_SYNC_TOKEN"
+    var tokenFile: String?
+    var device: String?
+    var slotName: String?
+    var insetTopPx: Int = 0
+    var insetBottomPx: Int = 0
+    var save: Bool = false
+    var watch: Bool = false
+    var titleBarPoints: CGFloat = 28
+    var debounceSeconds: TimeInterval = 0.5
+}
+
+struct WindowCandidate: Equatable {
+    let ownerName: String
+    let title: String
+    let layer: Int
+    let bounds: CGRect
+}
+
+struct ComputedWindowPixels: Equatable {
+    let width: Int
+    let height: Int
+    let scale: Double
+    let hiDPI: Bool
+}
+
+enum WindowSyncClient {
+    static func parseArgs(_ args: [String]) -> WindowSyncClientOptions? {
+        guard let idx = args.firstIndex(of: "--sync-window-to"), idx + 1 < args.count else {
+            return nil
+        }
+        var opts = WindowSyncClientOptions(targetURL: args[idx + 1])
+        var i = 1
+        while i < args.count {
+            switch args[i] {
+            case "--sync-window-to":
+                i += 2
+            case "--token-env":
+                if i + 1 < args.count { opts.tokenEnv = args[i + 1]; i += 2 } else { i += 1 }
+            case "--token-file":
+                if i + 1 < args.count { opts.tokenFile = args[i + 1]; i += 2 } else { i += 1 }
+            case "--device":
+                if i + 1 < args.count { opts.device = args[i + 1]; i += 2 } else { i += 1 }
+            case "--slot":
+                if i + 1 < args.count { opts.slotName = args[i + 1]; i += 2 } else { i += 1 }
+            case "--inset-top":
+                if i + 1 < args.count { opts.insetTopPx = max(0, Int(args[i + 1]) ?? 0); i += 2 } else { i += 1 }
+            case "--inset-bottom":
+                if i + 1 < args.count { opts.insetBottomPx = max(0, Int(args[i + 1]) ?? 0); i += 2 } else { i += 1 }
+            case "--titlebar-pt":
+                if i + 1 < args.count { opts.titleBarPoints = max(0, CGFloat(Double(args[i + 1]) ?? 28)); i += 2 } else { i += 1 }
+            case "--save":
+                opts.save = true; i += 1
+            case "--watch":
+                opts.watch = true; i += 1
+            default:
+                i += 1
+            }
+        }
+        return opts
+    }
+
+    /// 从窗口列表中挑选面积最大的 UURemote 主/远控窗口（排除菜单栏层与小浮窗）
+    static func selectUURemoteWindow(from candidates: [WindowCandidate]) -> WindowCandidate? {
+        candidates
+            .filter { cand in
+                let owner = cand.ownerName.lowercased()
+                let isUU = owner == "uuremote" || owner.contains("uuremote") || cand.ownerName.contains("UU远程")
+                return isUU && !owner.contains("server") && !owner.contains("helper") && !owner.contains("daemon")
+                    && cand.layer == 0
+                    && cand.bounds.width >= 320 && cand.bounds.height >= 240
+            }
+            .max { ($0.bounds.width * $0.bounds.height) < ($1.bounds.width * $1.bounds.height) }
+    }
+
+    /// 根据窗口 bounds、所在屏幕缩放因子与 inset 计算目标物理像素（偶数对齐）
+    static func computeTargetPixels(
+        windowBounds: CGRect,
+        screenBounds: CGRect?,
+        scale: Double,
+        titleBarPoints: CGFloat,
+        insetTopPx: Int,
+        insetBottomPx: Int
+    ) -> ComputedWindowPixels? {
+        let effScale = max(1.0, scale)
+        // 若窗口占满整个屏幕（全屏模式），不再扣除标准窗口标题栏
+        let isFullscreen: Bool
+        if let sb = screenBounds {
+            isFullscreen = abs(windowBounds.width - sb.width) <= 2 && abs(windowBounds.height - sb.height) <= 2
+        } else {
+            isFullscreen = false
+        }
+        let deductedTitlePx = isFullscreen ? 0 : Int((titleBarPoints * CGFloat(effScale)).rounded())
+        let rawW = Int((windowBounds.width * CGFloat(effScale)).rounded())
+        let rawH = Int((windowBounds.height * CGFloat(effScale)).rounded()) - deductedTitlePx - insetTopPx - insetBottomPx
+        let alignedW = rawW & ~1
+        let alignedH = rawH & ~1
+        guard DeviceConfig.validSize.contains(alignedW), DeviceConfig.validSize.contains(alignedH) else {
+            return nil
+        }
+        return ComputedWindowPixels(width: alignedW, height: alignedH, scale: effScale, hiDPI: effScale >= 1.5)
+    }
+
+    private static func currentCandidates() -> [WindowCandidate] {
+        let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return raw.compactMap { item in
+            guard let owner = item[kCGWindowOwnerName as String] as? String,
+                  let layer = item[kCGWindowLayer as String] as? Int,
+                  let boundsDict = item[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict) else {
+                return nil
+            }
+            let title = (item[kCGWindowName as String] as? String) ?? ""
+            return WindowCandidate(ownerName: owner, title: title, layer: layer, bounds: rect)
+        }
+    }
+
+    private static func screenInfo(for cgRect: CGRect) -> (bounds: CGRect?, scale: Double) {
+        let center = CGPoint(x: cgRect.midX, y: cgRect.midY)
+        let displays = PhysicalDisplays.onlineDisplays()
+        let matchedID = displays.first { CGDisplayBounds($0).contains(center) } ?? CGMainDisplayID()
+        let bounds = CGDisplayBounds(matchedID)
+        var scale = 2.0
+        if let mode = CGDisplayCopyDisplayMode(matchedID), mode.width > 0 {
+            scale = Double(mode.pixelWidth) / Double(mode.width)
+        }
+        for screen in NSScreen.screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               CGDirectDisplayID(num.uint32Value) == matchedID {
+                scale = Double(screen.backingScaleFactor)
+                break
+            }
+        }
+        return (bounds, scale)
+    }
+
+    private static func resolveToken(opts: WindowSyncClientOptions) -> String? {
+        if let file = opts.tokenFile {
+            if let raw = try? String(contentsOfFile: file, encoding: .utf8) {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+            return nil
+        }
+        if let envVal = ProcessInfo.processInfo.environment[opts.tokenEnv]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envVal.isEmpty {
+            return envVal
+        }
+        return nil
+    }
+
+    private static func endpointURL(base: String) -> URL? {
+        let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix("/v1/fit-window") {
+            return URL(string: trimmed)
+        }
+        let cleaned = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        return URL(string: "\(cleaned)/v1/fit-window")
+    }
+
+    private static func sendFit(url: URL, token: String, payload: FitWindowRequest) -> (ok: Bool, statusCode: Int, message: String) {
+        var req = URLRequest(url: url, timeoutInterval: 5.0)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try? JSONEncoder().encode(payload)
+
+        let sema = DispatchSemaphore(value: 0)
+        var result: (Bool, Int, String) = (false, 0, "request failed")
+        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+            defer { sema.signal() }
+            if let err {
+                result = (false, 0, err.localizedDescription)
+                return
+            }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            result = ((200..<300).contains(code), code, body)
+        }
+        task.resume()
+        _ = sema.wait(timeout: .now() + 6.0)
+        return result
+    }
+
+    static func runCLI(args: [String]) -> Int32 {
+        guard let opts = parseArgs(args) else {
+            fputs("用法：UUDisplay --sync-window-to <url> [--token-env <VAR> | --token-file <path>] [--device <name>] [--slot <name>] [--inset-top <px>] [--inset-bottom <px>] [--save] [--watch]\n", stderr)
+            return 2
+        }
+        guard let url = endpointURL(base: opts.targetURL) else {
+            fputs("❌ 无效目标地址：\(opts.targetURL)\n", stderr)
+            return 2
+        }
+        guard let token = resolveToken(opts: opts) else {
+            let sourceDesc = opts.tokenFile.map { "文件 \($0)" } ?? "环境变量 \(opts.tokenEnv)"
+            fputs("❌ 未读取到 Bearer Token（请检查 \(sourceDesc)）\n", stderr)
+            return 2
+        }
+
+        func captureCurrent() -> ComputedWindowPixels? {
+            guard let win = selectUURemoteWindow(from: currentCandidates()) else { return nil }
+            let info = screenInfo(for: win.bounds)
+            return computeTargetPixels(
+                windowBounds: win.bounds,
+                screenBounds: info.bounds,
+                scale: info.scale,
+                titleBarPoints: opts.titleBarPoints,
+                insetTopPx: opts.insetTopPx,
+                insetBottomPx: opts.insetBottomPx
+            )
+        }
+
+        func report(_ px: ComputedWindowPixels) -> Bool {
+            let payload = FitWindowRequest(
+                device: opts.device ?? Host.current().localizedName,
+                width: px.width,
+                height: px.height,
+                scale: px.scale,
+                hiDPI: px.hiDPI,
+                save: opts.save || (opts.slotName != nil),
+                slotName: opts.slotName
+            )
+            let res = sendFit(url: url, token: token, payload: payload)
+            if res.ok {
+                print("✅ 已上报 \(px.width)×\(px.height)（scale=\(String(format: "%.1f", px.scale)), hiDPI=\(px.hiDPI)）→ HTTP \(res.statusCode) \(res.message)")
+                return true
+            }
+            fputs("⚠️ 上报失败 HTTP \(res.statusCode)：\(res.message)\n", stderr)
+            return false
+        }
+
+        if !opts.watch {
+            guard let px = captureCurrent() else {
+                fputs("❌ 未检测到可见的 UURemote 远控窗口（请确认 UU远程 已打开远控画面）\n", stderr)
+                return 1
+            }
+            return report(px) ? 0 : 1
+        }
+
+        print("👀 正在监听本机 UURemote 窗口大小变化（停稳 \(Int(opts.debounceSeconds * 1000))ms 自动上报，Ctrl+C 退出）…")
+        var lastSent: ComputedWindowPixels?
+        var pending: ComputedWindowPixels?
+        var pendingSince = Date.distantPast
+
+        while true {
+            autoreleasepool {
+                let now = Date()
+                if let px = captureCurrent() {
+                    if px != pending {
+                        pending = px
+                        pendingSince = now
+                    } else if px != lastSent, now.timeIntervalSince(pendingSince) >= opts.debounceSeconds {
+                        if report(px) {
+                            lastSent = px
+                        } else {
+                            // 失败后延迟重试，避免刷屏
+                            pendingSince = now.addingTimeInterval(1.5)
+                        }
+                    }
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+    }
+}

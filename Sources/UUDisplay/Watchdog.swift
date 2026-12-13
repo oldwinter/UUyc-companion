@@ -1,25 +1,65 @@
-// 看门狗：由 launchd 托管（KeepAlive）的独立进程，兜底恢复被禁用的物理屏
-// 触发条件（存在禁用记录时）：主程序不在 / 心跳超时（卡死，先强杀再恢复）/ UU 已断开 5 秒
+// 看门狗：由 launchd 托管（KeepAlive）的独立进程，兜底恢复被禁用的物理屏与被调暗的内建屏背光
+// 触发条件（存在待恢复物理屏记录或内建屏暗屏记录时）：
+//   - 主程序不在 -> 立即恢复内建屏亮度 + 物理屏
+//   - 心跳连续 2 次超时（appMaxAge = 25s）-> 强杀卡死主程序并恢复
+//   - UU 已断开超过 5 秒 -> 恢复内建屏亮度 + 物理屏
+// 抗误杀保护：
+//   - 心跳记录单调时钟 systemUptime（兼容旧版 pid:connected 格式），免疫系统时间跳变
+//   - 检测 sleep 期间壁钟跳变（> interval + 4s，系统休眠/DarkWake 唤醒），自动重置超时计数并给予唤醒宽限
 import CoreGraphics
 import Foundation
 import ServiceManagement
+
+struct HeartbeatReading: Equatable {
+    let pid: pid_t
+    let connected: Bool
+    let uptime: TimeInterval?
+    let age: TimeInterval
+}
 
 enum Heartbeat {
     static let appURL = ConfigStore.dir.appendingPathComponent("heartbeat-app")
     static let watchdogURL = ConfigStore.dir.appendingPathComponent("heartbeat-watchdog")
 
-    static func beat(_ url: URL, connected: Bool = false) {
-        try? "\(getpid()):\(connected ? 1 : 0)".write(to: url, atomically: true, encoding: .utf8)
+    static func format(pid: pid_t = getpid(), connected: Bool = false, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String {
+        String(format: "%d:%d:%.2f", pid, connected ? 1 : 0, uptime)
     }
 
-    /// (pid, 是否连接, 距上次心跳秒数)
-    static func read(_ url: URL) -> (pid: pid_t, connected: Bool, age: TimeInterval)? {
-        guard let s = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":", maxSplits: 1)
-        guard let pidPart = parts.first, let pid = pid_t(pidPart),
-              let m = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else { return nil }
+    static func beat(_ url: URL, connected: Bool = false, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        try? format(pid: getpid(), connected: connected, uptime: uptime).write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// 解析心跳文本：兼容旧格式 `pid` / `pid:connected` 与新格式 `pid:connected:uptime`
+    static func parse(
+        _ raw: String,
+        fileMtime: Date,
+        now: Date = Date(),
+        currentUptime: TimeInterval? = ProcessInfo.processInfo.systemUptime
+    ) -> HeartbeatReading? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+        guard let pidPart = parts.first, let pid = pid_t(pidPart) else { return nil }
         let connected = parts.count > 1 ? (parts[1] == "1") : false
-        return (pid, connected, Date().timeIntervalSince(m))
+        let uptime: TimeInterval? = parts.count > 2 ? TimeInterval(parts[2]) : nil
+
+        let mtimeAge = max(0, now.timeIntervalSince(fileMtime))
+        let age: TimeInterval
+        if let uptime, let currentUptime, currentUptime >= uptime {
+            // 单调时钟有效（未重启）：优先使用单调耗时，避免系统时间校时/时区切换引发误判
+            age = max(0, currentUptime - uptime)
+        } else {
+            age = mtimeAge
+        }
+        return HeartbeatReading(pid: pid, connected: connected, uptime: uptime, age: age)
+    }
+
+    static func read(_ url: URL, now: Date = Date(), currentUptime: TimeInterval? = ProcessInfo.processInfo.systemUptime) -> HeartbeatReading? {
+        guard let s = try? String(contentsOf: url, encoding: .utf8),
+              let m = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else {
+            return nil
+        }
+        return parse(s, fileMtime: m, now: now, currentUptime: currentUptime)
     }
 
     static func alive(_ url: URL, maxAge: TimeInterval) -> Bool {
@@ -28,12 +68,120 @@ enum Heartbeat {
     }
 }
 
+struct WatchdogAction: Equatable {
+    var killPid: pid_t?
+    var restoreReason: String?
+}
+
+/// 可测试的纯看门狗决策状态机（连续超时确认 + 休眠/唤醒跳变防误杀）
+struct WatchdogEvaluator {
+    let interval: TimeInterval
+    let appMaxAge: TimeInterval
+    let uuGoneLimit: TimeInterval
+    let consecutiveTimeoutThreshold: Int
+    let wakeGraceSeconds: TimeInterval
+
+    private(set) var consecutiveTimeoutCount = 0
+    private(set) var uuGoneSince: Date?
+    private(set) var wakeGraceUntil: Date?
+
+    init(
+        interval: TimeInterval = Watchdog.interval,
+        appMaxAge: TimeInterval = Watchdog.appMaxAge,
+        uuGoneLimit: TimeInterval = Watchdog.uuGoneLimit,
+        consecutiveTimeoutThreshold: Int = Watchdog.consecutiveTimeoutThreshold,
+        wakeGraceSeconds: TimeInterval = Watchdog.wakeGraceSeconds
+    ) {
+        self.interval = interval
+        self.appMaxAge = appMaxAge
+        self.uuGoneLimit = uuGoneLimit
+        self.consecutiveTimeoutThreshold = max(1, consecutiveTimeoutThreshold)
+        self.wakeGraceSeconds = wakeGraceSeconds
+    }
+
+    /// 记录一次 sleep(interval) 实际消耗的壁钟时长；若明显超过 interval + 4s，说明刚经历休眠/DarkWake
+    @discardableResult
+    mutating func recordSleepElapsed(_ actualElapsed: TimeInterval, now: Date) -> Bool {
+        if actualElapsed > interval + 4.0 {
+            consecutiveTimeoutCount = 0
+            uuGoneSince = nil
+            wakeGraceUntil = now.addingTimeInterval(wakeGraceSeconds)
+            return true
+        }
+        return false
+    }
+
+    mutating func evaluate(
+        now: Date,
+        hasPendingWork: Bool,
+        heartbeat: HeartbeatReading?,
+        appProcessExists: Bool,
+        uuActiveSignal: Bool
+    ) -> WatchdogAction {
+        guard hasPendingWork else {
+            consecutiveTimeoutCount = 0
+            uuGoneSince = nil
+            return WatchdogAction()
+        }
+
+        // 系统刚从休眠唤醒：若主程序进程还在，绝不在宽限期内误杀或误判超时
+        if let graceUntil = wakeGraceUntil {
+            if now < graceUntil {
+                if !appProcessExists {
+                    consecutiveTimeoutCount = 0
+                    return WatchdogAction(killPid: nil, restoreReason: "看门狗：主程序不在")
+                }
+                consecutiveTimeoutCount = 0
+                uuGoneSince = nil
+                return WatchdogAction()
+            } else {
+                wakeGraceUntil = nil
+            }
+        }
+
+        if !appProcessExists {
+            consecutiveTimeoutCount = 0
+            return WatchdogAction(killPid: nil, restoreReason: "看门狗：主程序不在")
+        }
+
+        let appHealthy = (heartbeat?.age ?? .infinity) < appMaxAge
+        if !appHealthy {
+            consecutiveTimeoutCount += 1
+            if consecutiveTimeoutCount >= consecutiveTimeoutThreshold {
+                let count = consecutiveTimeoutCount
+                consecutiveTimeoutCount = 0
+                return WatchdogAction(
+                    killPid: heartbeat?.pid,
+                    restoreReason: "看门狗：主程序卡死（连续 \(count) 次心跳超时）"
+                )
+            }
+            return WatchdogAction()
+        }
+
+        consecutiveTimeoutCount = 0
+        let uuActive = uuActiveSignal || (heartbeat?.connected ?? false)
+        if uuActive {
+            uuGoneSince = nil
+            return WatchdogAction()
+        }
+
+        uuGoneSince = uuGoneSince ?? now
+        if let goneAt = uuGoneSince, now.timeIntervalSince(goneAt) > uuGoneLimit {
+            return WatchdogAction(killPid: nil, restoreReason: "看门狗：UU 已断开但屏幕未恢复")
+        }
+        return WatchdogAction()
+    }
+}
+
 enum Watchdog {
     /// 旧版用 SMAppService 注册的标识，迁移时注销
     static let legacyLabel = "com.corndog.uudisplay.watchdog"
-    /// 检查间隔（实测 1 秒间隔时 CPU 约 0.2%，改为 5 秒进一步降低开销，代价是恢复最多慢几秒）
+    /// 检查间隔（5 秒低开销）
     static let interval: TimeInterval = 5
-    static let appMaxAge: TimeInterval = 10
+    /// 主程序心跳超时阈值（由 10s 放宽至 25s，且需连续 2 次超时才 SIGKILL）
+    static let appMaxAge: TimeInterval = 25
+    static let consecutiveTimeoutThreshold = 2
+    static let wakeGraceSeconds: TimeInterval = 15
     static let uuGoneLimit: TimeInterval = 5
 
     /// 心跳超时须大于检查间隔，留出一个间隔的余量
@@ -43,31 +191,53 @@ enum Watchdog {
 
     static func run() -> Never {
         try? FileManager.default.createDirectory(at: ConfigStore.dir, withIntermediateDirectories: true)
-        Log.info("[看门狗] 启动 pid=\(getpid())")
-        var uuGoneSince: Date?
+        Log.info("[看门狗] 启动 pid=\(getpid())（appMaxAge=\(Int(appMaxAge))s, 连续超时阈值=\(consecutiveTimeoutThreshold)）")
+        var evaluator = WatchdogEvaluator()
         while true {
             autoreleasepool {
+                let now = Date()
                 Heartbeat.beat(Heartbeat.watchdogURL)
-                guard PhysicalDisplays.pending != nil else { uuGoneSince = nil; return }
+                let hasPendingWork = PhysicalDisplays.hasRetryablePending || BuiltInBrightnessController.hasPending
+                guard hasPendingWork else {
+                    _ = evaluator.evaluate(now: now, hasPendingWork: false, heartbeat: nil, appProcessExists: true, uuActiveSignal: true)
+                    return
+                }
 
-                let hb = Heartbeat.read(Heartbeat.appURL)
+                let hb = Heartbeat.read(Heartbeat.appURL, now: now)
                 let appExists = hb.map { kill($0.pid, 0) == 0 } ?? false
-                let appHealthy = appExists && (hb?.age ?? .infinity) < appMaxAge
-                // 测试开关 / 覆盖窗口 / UURemoteServer 防息屏断言 / 主程序活跃连接标记
-                let uu = assumeUU || UUMonitor.overlayPresent() || UUPowerAssertion.uuServerHasDisplayAssertion() || (appHealthy && (hb?.connected ?? false))
-                uuGoneSince = uu ? nil : (uuGoneSince ?? Date())
+                let uuSignal = assumeUU || UUMonitor.overlayPresent() || UUPowerAssertion.uuServerHasDisplayAssertion()
 
-                if !appHealthy {
-                    if appExists, let pid = hb?.pid {
-                        Log.info("[看门狗] 主程序心跳超时 \(Int(hb?.age ?? 0)) 秒，强制结束 pid=\(pid)")
-                        kill(pid, SIGKILL)
+                let action = evaluator.evaluate(
+                    now: now,
+                    hasPendingWork: true,
+                    heartbeat: hb,
+                    appProcessExists: appExists,
+                    uuActiveSignal: uuSignal
+                )
+
+                if let pid = action.killPid {
+                    Log.info("[看门狗] 主程序连续心跳超时（age=\(Int(hb?.age ?? 0))s），强制结束 pid=\(pid)")
+                    kill(pid, SIGKILL)
+                }
+                if let reason = action.restoreReason {
+                    // 先恢复内建屏亮度，再恢复被禁用的物理屏
+                    if BuiltInBrightnessController.hasPending {
+                        BuiltInBrightnessController.restore(reason: reason)
                     }
-                    PhysicalDisplays.restore(reason: "看门狗：主程序\(appExists ? "卡死" : "不在")")
-                } else if let t = uuGoneSince, Date().timeIntervalSince(t) > uuGoneLimit {
-                    PhysicalDisplays.restore(reason: "看门狗：UU 已断开但物理屏未恢复")
+                    if PhysicalDisplays.hasRetryablePending {
+                        PhysicalDisplays.restore(reason: reason)
+                    }
+                } else if appExists, (hb?.age ?? .infinity) >= appMaxAge, evaluator.consecutiveTimeoutCount > 0 {
+                    Log.info("[看门狗] 主程序心跳第 \(evaluator.consecutiveTimeoutCount)/\(consecutiveTimeoutThreshold) 次超时（age=\(Int(hb?.age ?? 0))s），等待下次复核")
                 }
             }
+            let beforeSleep = Date()
             Thread.sleep(forTimeInterval: interval)
+            let nowAfterSleep = Date()
+            let elapsed = nowAfterSleep.timeIntervalSince(beforeSleep)
+            if evaluator.recordSleepElapsed(elapsed, now: nowAfterSleep) {
+                Log.info("[看门狗] 检测到系统休眠/唤醒壁钟跳变（sleep 实际耗时 \(Int(elapsed))s），重置超时计数并给予 \(Int(wakeGraceSeconds))s 唤醒宽限")
+            }
         }
     }
 }

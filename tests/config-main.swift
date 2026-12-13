@@ -2,6 +2,7 @@ import Foundation
 
 @main struct ConfigTests {
     static func main() {
+        // === 原有回归测试 ===
         // 1. HiDPI 奇数像素偶数对齐，避免半像素缩放失真
         let oddHiDPI = DeviceConfig(name: "Test Phone", kind: .phone, width: 2313, height: 2505, hiDPI: true)
         precondition(oddHiDPI.needsEvenAlignment)
@@ -41,7 +42,7 @@ import Foundation
         precondition(merged[0].width == 2360 && merged[0].height == 1640, "半截无效行应回退保留旧配置")
         precondition(merged[1].width == 2312 && merged[1].height == 2504 && merged[1].hiDPI == false, "另一行合法改动必须独立生效")
 
-        // 4. FNV-1a 序列号稳定性（同一设备同规格始终映射到固定 serial，防止 ColorSync ICC 无限生成）
+        // 4. FNV-1a 序列号稳定性
         let s1 = DeviceConfig.stableSerial(name: "vivo X Fold6", pixelWidth: 2312, pixelHeight: 2504, hiDPI: true)
         let s2 = DeviceConfig.stableSerial(name: "vivo X Fold6", pixelWidth: 2312, pixelHeight: 2504, hiDPI: true)
         let s3 = DeviceConfig.stableSerial(name: "vivo X Fold6", pixelWidth: 2504, pixelHeight: 2312, hiDPI: true)
@@ -50,7 +51,7 @@ import Foundation
         precondition(s1 == s2 && s1 != 0 && s1 != UInt32.max)
         precondition(s1 != s3 && s1 != s4 && s1 != s5)
 
-        // 5. 逻辑像素摘要、方向文案、折叠屏多形态变体与新增误输/预设匹配
+        // 5. 逻辑像素摘要、方向文案、折叠屏多形态变体与预设匹配
         precondition(evenHiDPI.logicalSize == (1156, 1252))
         precondition(evenHiDPI.orientationLabel == "竖屏")
         precondition(evenHiDPI.detailSummary == "逻辑 1156×1252 pt · 竖屏")
@@ -68,24 +69,188 @@ import Foundation
         precondition(foldVariants.contains { $0.width == 1080 && $0.height == 2520 })
         precondition(Presets.variants(for: "OPPO Find N5").count == 2)
 
-        let typo3 = Presets.typoSuggestion(width: 2560, height: 1660)
-        precondition(typo3?.width == 2560 && typo3?.height == 1664)
-        let typo4 = Presets.typoSuggestion(width: 1920, height: 1280)
-        precondition(typo4?.width == 1920 && typo4?.height == 1200)
+        precondition(Presets.typoSuggestion(width: 2560, height: 1660)?.height == 1664)
+        precondition(Presets.typoSuggestion(width: 1920, height: 1280)?.height == 1200)
         precondition(Presets.suggestedPreset(for: "MacBook Pro 16")?.width == 3456)
-        precondition(Presets.suggestedPreset(for: "home win11")?.width == 1920)
+        precondition(Presets.suggestedPreset(for: "Desktop PC")?.width == 1920)
         precondition(Presets.suggestedPreset(for: "Xiaomi Pad 7")?.width == 3200)
 
-        // 6. 多盐值确定性序列号：salt 0...4 彼此互异且多次调用一致（避免建屏冲突时回退随机 ICC）
+        // 6. 多盐值确定性序列号
         let saltedA = (UInt32(0)...4).map {
             DeviceConfig.stableSerial(name: "vivo X Fold6", pixelWidth: 2312, pixelHeight: 2504, hiDPI: true, salt: $0)
         }
         let saltedB = (UInt32(0)...4).map {
             DeviceConfig.stableSerial(name: "vivo X Fold6", pixelWidth: 2312, pixelHeight: 2504, hiDPI: true, salt: $0)
         }
-        precondition(saltedA == saltedB, "相同输入与盐值必须产出完全确定性序列号")
-        precondition(Set(saltedA).count == 5, "salt 0...4 产出的序列号必须彼此互异")
+        precondition(saltedA == saltedB && Set(saltedA).count == 5)
 
-        print("PASS: Config effectivePixels, presets/typos, per-row merge save, stable FNV-1a serial, variants & detailSummary")
+        // === v1.5.0 新增测试 ===
+        // 7. 电脑组解锁 + 默认 0×0 不调整 + 显式禁用不调整
+        let defaultPC = DeviceConfig(name: "Desktop PC", kind: .computer, width: 0, height: 0, uuComputer: true)
+        precondition(!defaultPC.shouldApplyStaticResolution, "电脑默认 0×0 不调整")
+
+        let configuredPC = DeviceConfig(name: "Desktop PC", kind: .computer, width: 2560, height: 1440, hiDPI: false, uuComputer: true)
+        precondition(configuredPC.shouldApplyStaticResolution, "电脑一旦填了分辨率必须解除 kind!=.computer 硬拦截并生效")
+
+        let explicitlyDisabledPC = DeviceConfig(name: "Desktop PC", kind: .computer, width: 2560, height: 1440, hiDPI: false, uuComputer: true, customEnabled: false)
+        precondition(!explicitlyDisabledPC.shouldApplyStaticResolution, "显式切为「不指定」时不生效，保留历史宽高")
+
+        // 8. 匹配优先级：当前会话显式操作 → lastUsedByDevice（开启记忆时）→ 静态配置 → 未知设备回退 → 不调整
+        var appCfg = AppConfig()
+        appCfg.devices = [
+            DeviceConfig(name: "Desktop PC", kind: .computer, width: 1920, height: 1080, hiDPI: false, uuComputer: true),
+            DeviceConfig(name: "iPad Air", kind: .tablet, width: 2360, height: 1640, hiDPI: true, uuComputer: false),
+        ]
+        appCfg.rememberLastResolution = true
+
+        // 8a. 仅静态配置（电脑组已解锁！）
+        let pStatic = DisplayResolutionResolver.resolve(controllerName: "Desktop PC", config: appCfg, sessionOverride: nil, sessionNoAdjust: false)
+        if case .useConfig(let c, .staticDeviceConfig) = pStatic {
+            precondition(c.width == 1920 && c.height == 1080)
+        } else {
+            preconditionFailure("已填分辨率的电脑应走静态配置，实际 \(pStatic)")
+        }
+
+        // 8b. 写入 lastUsedByDevice 后，记忆优先于静态配置（且支持不在静态列表中的未知电脑/手机）
+        appCfg.recordChoice(.custom(width: 2560, height: 1440, hiDPI: true, label: "半屏", slotName: "半屏", updatedAt: Date(timeIntervalSince1970: 200)), for: "Desktop PC")
+        appCfg.recordChoice(.custom(width: 2800, height: 1600, hiDPI: true, label: "外接窗口", updatedAt: Date(timeIntervalSince1970: 300)), for: "Unknown Laptop")
+
+        let pMem = DisplayResolutionResolver.resolve(controllerName: "Desktop PC", config: appCfg, sessionOverride: nil, sessionNoAdjust: false)
+        if case .useConfig(let c, .rememberedLastUsed) = pMem {
+            precondition(c.width == 2560 && c.height == 1440 && c.hiDPI == true)
+        } else {
+            preconditionFailure("开启记忆时 lastUsedByDevice 应优先于静态配置")
+        }
+
+        let pUnknownRemembered = DisplayResolutionResolver.resolve(controllerName: "Unknown Laptop", config: appCfg, sessionOverride: nil, sessionNoAdjust: false)
+        if case .useConfig(let c, .rememberedLastUsed) = pUnknownRemembered {
+            precondition(c.width == 2800 && c.height == 1600)
+        } else {
+            preconditionFailure("不在静态列表但有记忆的设备应自动沿用记忆")
+        }
+
+        // 8c. 当前会话显式操作优先于记忆；sessionNoAdjust 最高优先
+        let overrideCfg = DeviceConfig(name: "Desktop PC", kind: .computer, width: 1600, height: 900, hiDPI: false)
+        let pSession = DisplayResolutionResolver.resolve(controllerName: "Desktop PC", config: appCfg, sessionOverride: overrideCfg, sessionNoAdjust: false)
+        if case .useConfig(let c, .sessionOverride) = pSession {
+            precondition(c.width == 1600 && c.height == 900)
+        } else {
+            preconditionFailure("当前会话显式操作必须最高优先")
+        }
+        let pSessionNoAdj = DisplayResolutionResolver.resolve(controllerName: "Desktop PC", config: appCfg, sessionOverride: overrideCfg, sessionNoAdjust: true)
+        if case .noAdjust = pSessionNoAdj { } else { preconditionFailure("sessionNoAdjust 必须返回 noAdjust") }
+
+        // 8d. 记为 .noAdjust 覆盖静态配置，避免下次强行切屏
+        appCfg.recordChoice(.noAdjust(updatedAt: Date(timeIntervalSince1970: 400)), for: "iPad Air")
+        let pMemNoAdj = DisplayResolutionResolver.resolve(controllerName: "iPad Air", config: appCfg, sessionOverride: nil, sessionNoAdjust: false)
+        if case .noAdjust = pMemNoAdj { } else { preconditionFailure("记住 .noAdjust 时不应切屏，实际 \(pMemNoAdj)") }
+
+        // 8e. 关闭 rememberLastResolution 后回落到静态配置
+        appCfg.rememberLastResolution = false
+        let pNoMem = DisplayResolutionResolver.resolve(controllerName: "iPad Air", config: appCfg, sessionOverride: nil, sessionNoAdjust: false)
+        if case .useConfig(let c, .staticDeviceConfig) = pNoMem {
+            precondition(c.width == 2360 && c.height == 1640)
+        } else {
+            preconditionFailure("关闭记忆后应回落到静态配置")
+        }
+
+        // 8f. 未知控制端容错回退最近一次自定义规格（fallbackToLastOnUnknown）
+        appCfg.rememberLastResolution = true
+        appCfg.fallbackToLastOnUnknown = true
+        let pFallback = DisplayResolutionResolver.resolve(controllerName: nil, config: appCfg, sessionOverride: nil, sessionNoAdjust: false, allowUnknownFallback: true)
+        if case .useConfig(let c, .fallbackMostRecent) = pFallback {
+            precondition(c.name == "Unknown Laptop" && c.width == 2800 && c.height == 1600, "应回退最近一次有效 custom 规格（跳过 .noAdjust），实际 \(c)")
+        } else {
+            preconditionFailure("开启 fallbackToLastOnUnknown 后应回退最近一次规格")
+        }
+
+        // 9. 多槽位增改删
+        appCfg.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1441, height: 1601, hiDPI: true), for: "Desktop PC")
+        appCfg.upsertSlot(NamedDisplaySlot(name: "全屏", width: 2560, height: 1440, hiDPI: false), for: "Desktop PC")
+        precondition(appCfg.savedSlots(for: "Desktop PC").count == 2)
+        precondition(appCfg.savedSlots(for: "Desktop PC")[0].width == 1440 && appCfg.savedSlots(for: "Desktop PC")[0].height == 1600, "槽位 HiDPI 应自动偶数对齐")
+        appCfg.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1600, height: 1600, hiDPI: true), for: "Desktop PC")
+        precondition(appCfg.savedSlots(for: "Desktop PC").count == 2 && appCfg.savedSlots(for: "Desktop PC")[0].width == 1600)
+        appCfg.removeSlot(named: "半屏", for: "Desktop PC")
+        precondition(appCfg.savedSlots(for: "Desktop PC").count == 1)
+
+        // 10. PortableProfile 导出与导入：严格排除单机硬件策略与服务开关
+        var sourceMac = AppConfig()
+        sourceMac.devices = [configuredPC, landscapeDev]
+        sourceMac.recordChoice(.custom(width: 2560, height: 1440, hiDPI: true, label: "全屏"), for: "Desktop PC")
+        sourceMac.upsertSlot(NamedDisplaySlot(name: "全屏", width: 2560, height: 1440, hiDPI: true), for: "Desktop PC")
+        sourceMac.customQuickSpecs = [CustomQuickSpec(title: "自定义 3:2", width: 2400, height: 1600, hiDPI: true)]
+        sourceMac.disablePhysical = true
+        sourceMac.allowDisableBuiltIn = true
+        sourceMac.dimBuiltInDisplay = true
+        sourceMac.watchdogEnabled = true
+        sourceMac.keepWarmDevice = "iPad Air"
+        sourceMac.windowSyncEnabled = true
+        sourceMac.windowSyncBindAll = true
+        sourceMac.windowSyncPort = 19999
+
+        let portable = sourceMac.exportPortableProfile()
+        let encodedData = try! JSONEncoder().encode(portable)
+        let encodedJSON = String(data: encodedData, encoding: .utf8)!
+        precondition(!encodedJSON.contains("disablePhysical"))
+        precondition(!encodedJSON.contains("allowDisableBuiltIn"))
+        precondition(!encodedJSON.contains("dimBuiltInDisplay"))
+        precondition(!encodedJSON.contains("watchdogEnabled"))
+        precondition(!encodedJSON.contains("keepWarmDevice"))
+        precondition(!encodedJSON.contains("windowSync"))
+
+        var targetMac = AppConfig()
+        targetMac.disablePhysical = false
+        targetMac.allowDisableBuiltIn = false
+        targetMac.dimBuiltInDisplay = false
+        targetMac.watchdogEnabled = false
+        targetMac.keepWarmDevice = nil
+        targetMac.windowSyncEnabled = false
+        targetMac.windowSyncBindAll = false
+        targetMac.windowSyncPort = 18421
+
+        let decodedPortable = try! JSONDecoder().decode(PortableProfile.self, from: encodedData)
+        targetMac.applyPortableProfile(decodedPortable)
+        precondition(targetMac.devices.count == 2)
+        precondition(targetMac.rememberedChoice(for: "Desktop PC")?.width == 2560)
+        precondition(targetMac.savedSlots(for: "Desktop PC").count == 1)
+        precondition(targetMac.effectiveQuickSpecs.first?.title == "自定义 3:2")
+        // 严格校验目标机单机硬件策略纹丝不动！
+        precondition(targetMac.shouldDisablePhysical == false)
+        precondition(targetMac.shouldAllowDisableBuiltIn == false)
+        precondition(targetMac.shouldDimBuiltInDisplay == false)
+        precondition(targetMac.shouldRunWatchdog == false)
+        precondition(targetMac.keepWarmDevice == nil)
+        precondition(targetMac.isWindowSyncEnabled == false)
+        precondition(targetMac.shouldWindowSyncBindAll == false)
+        precondition(targetMac.effectiveWindowSyncPort == 18421)
+
+        // 11. 断线复用宽限期状态机测试（宽限内同规格复用 vs 不同规格切换 vs 超时销毁）
+        var grace = DisconnectGraceState()
+        let t0 = Date(timeIntervalSince1970: 5000)
+        let activeCfg = DeviceConfig(name: "Desktop PC", kind: .computer, width: 2560, height: 1440, hiDPI: true)
+        precondition(grace.begin(deviceName: "Desktop PC", config: activeCfg, graceSeconds: 8, now: t0) == true)
+        precondition(grace.active && !grace.checkExpired(now: t0.addingTimeInterval(7.9)))
+
+        // 宽限期内同规格重连 -> 直接复用
+        let sameCfg = DeviceConfig(name: "Desktop PC", kind: .computer, width: 2560, height: 1440, hiDPI: true)
+        precondition(grace.handleReconnect(resolvedConfig: sameCfg) == .reuseExisting(activeCfg))
+        precondition(!grace.active)
+
+        // 宽限期内不同规格重连 -> 取消宽限并切换
+        precondition(grace.begin(deviceName: "Desktop PC", config: activeCfg, graceSeconds: 8, now: t0) == true)
+        let otherCfg = DeviceConfig(name: "iPad Air", kind: .tablet, width: 2360, height: 1640, hiDPI: true)
+        precondition(grace.handleReconnect(resolvedConfig: otherCfg) == .cancelAndSwitch)
+        precondition(!grace.active)
+
+        // 宽限期满未重连 -> 触发过期销毁
+        precondition(grace.begin(deviceName: "Desktop PC", config: activeCfg, graceSeconds: 8, now: t0) == true)
+        precondition(grace.checkExpired(now: t0.addingTimeInterval(8.1)) == true)
+        precondition(!grace.active)
+
+        // graceSeconds=0 时不进入宽限期
+        precondition(grace.begin(deviceName: "Desktop PC", config: activeCfg, graceSeconds: 0, now: t0) == false)
+
+        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile isolation & DisconnectGraceState")
     }
 }

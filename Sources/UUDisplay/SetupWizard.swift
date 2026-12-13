@@ -11,7 +11,7 @@ final class WizardModel: ObservableObject {
     @Published var rememberedByDevice: [String: RememberedDisplayChoice] = [:]
     @Published var slotsByDevice: [String: [NamedDisplaySlot]] = [:]
     @Published var message: String?
-    @Published var trusted = UUReader.isTrusted
+    @Published var trusted = false
     @Published var refreshing = false
     @Published var collapsedComputers = false
     @Published var collapsedMobiles = false
@@ -25,7 +25,7 @@ final class WizardModel: ObservableObject {
     /// 自动保存或导入配置后回调
     var onSaved: (() -> Void)?
 
-    private let store = ConfigStore.shared
+    private var store: ConfigStore { ConfigStore.shared }
     private var loading = false
     private var saveWork: DispatchWorkItem?
 
@@ -188,7 +188,7 @@ final class WizardModel: ObservableObject {
             let data = try Data(contentsOf: url)
             let profile = try JSONDecoder().decode(PortableProfile.self, from: data)
             var cfg = store.config
-            cfg.applyPortableProfile(profile)
+            try cfg.applyPortableProfile(profile)
             store.config = cfg
             loading = true
             rows = cfg.devices
@@ -197,8 +197,8 @@ final class WizardModel: ObservableObject {
             quickSpecs = cfg.effectiveQuickSpecs
             loading = false
             updateDefaultCollapse()
-            message = "已导入 \(profile.devices.count) 台设备与 \(profile.lastUsedByDevice.count) 条记忆（已保留本机硬件与守护策略）。"
-            Log.info("导入便携配置成功：\(profile.devices.count) 台设备")
+            message = "已导入 \(cfg.devices.count) 台设备与 \((cfg.lastUsedByDevice ?? [:]).count) 条记忆（已自动去重并保留本机硬件与守护策略）。"
+            Log.info("导入便携配置成功：\(cfg.devices.count) 台设备")
             onSaved?()
         } catch {
             message = "导入失败，请确认文件为有效的便携配置 JSON：\(error.localizedDescription)"

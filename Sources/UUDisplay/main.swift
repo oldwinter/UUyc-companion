@@ -67,13 +67,14 @@ private final class HeartbeatTracker {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let coordinator = Coordinator()
-    let settings = SettingsWindowController()
-    let diagnostics = DiagnosticsWindowController()
-    let permissions = PermissionsWindowController()
-    let calibrator = WindowCalibratorController()
-    let tour = TourController()
-    let windowSyncServer = WindowSyncServer()
+    // 延迟初始化，确保 `--render-*` 离屏渲染路径绝不触碰真实 config.json 与 window-sync-token
+    lazy var coordinator = Coordinator()
+    lazy var settings = SettingsWindowController()
+    lazy var diagnostics = DiagnosticsWindowController()
+    lazy var permissions = PermissionsWindowController()
+    lazy var calibrator = WindowCalibratorController()
+    lazy var tour = TourController()
+    lazy var windowSyncServer = WindowSyncServer()
     var statusBar: StatusBarController?
 
     private let heartbeatQueue = DispatchQueue(label: "uudisplay.heartbeat", qos: .utility)
@@ -142,7 +143,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Log.info("启动 UUDisplay v1.5.0，主机形态：\(hostProfile.summaryLabel)，辅助功能权限：\(UUReader.isTrusted)")
         installMainMenu()
 
-        diagnostics.onClearMarkers = { [weak self] in self?.coordinator.clearResidualRecovery() }
+        diagnostics.onClearMarkers = { [weak self] in
+            self?.coordinator.clearResidualRecovery() ?? (false, "当前状态不可用")
+        }
         diagnostics.onClearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() }
 
         coordinator.display.onVirtualDisplayChange = { [weak self] displayID, _ in

@@ -51,6 +51,15 @@ if (-not $Once -and -not $Watch) {
     $Once = $true
 }
 
+if ($InsetTop -lt 0) {
+    Write-Warning ("InsetTop={0} 小于 0，已自动规整为 0。" -f $InsetTop)
+    $InsetTop = 0
+}
+if ($InsetBottom -lt 0) {
+    Write-Warning ("InsetBottom={0} 小于 0，已自动规整为 0。" -f $InsetBottom)
+    $InsetBottom = 0
+}
+
 Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
@@ -105,20 +114,28 @@ public static class UURemoteWindowHelper
         public uint Dpi;
     }
 
-    public static void EnablePerMonitorDpiV2()
+    public static string EnablePerMonitorDpiV2()
     {
         try
         {
             // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (IntPtr)(-4)
-            if (!SetProcessDpiAwarenessContext(new IntPtr(-4)))
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4)))
             {
-                SetProcessDPIAware();
+                return "per-monitor-v2";
             }
         }
-        catch
+        catch { }
+
+        try
         {
-            try { SetProcessDPIAware(); } catch { }
+            if (SetProcessDPIAware())
+            {
+                return "system-dpi-fallback";
+            }
         }
+        catch { }
+
+        return "failed";
     }
 
     public static WindowSnapshot FindBestUURemoteWindow(string titleFilter)
@@ -197,7 +214,13 @@ public static class UURemoteWindowHelper
 }
 "@
 
-[UURemoteWindowHelper]::EnablePerMonitorDpiV2()
+$dpiMode = [UURemoteWindowHelper]::EnablePerMonitorDpiV2()
+if ($dpiMode -eq "system-dpi-fallback") {
+    Write-Warning "SetProcessDpiAwarenessContext(-4) 失败，已退化为系统级 DPI 感知；多屏不同缩放比例下客户区像素可能存在轻微偏差。"
+}
+elseif ($dpiMode -ne "per-monitor-v2") {
+    Write-Warning "DPI 感知初始化失败（SetProcessDpiAwarenessContext 与 SetProcessDPIAware 均返回 false），上报像素可能受 Windows 宿主 DPI 缩放影响。"
+}
 
 $endpoint = $TargetUrl.TrimEnd("/")
 if (-not $endpoint.EndsWith("/v1/fit-window")) {

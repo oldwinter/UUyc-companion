@@ -316,7 +316,7 @@ final class DiagnosticsModel: ObservableObject {
     @Published var copiedText = "已复制报告"
     @Published var actionMessage: String?
 
-    var onClearMarkers: (() -> Void)?
+    var onClearMarkers: (() -> (cleared: Bool, message: String))?
     var onClearBuiltInAlert: (() -> Void)?
     private var refreshGeneration = 0
 
@@ -398,7 +398,9 @@ final class DiagnosticsModel: ObservableObject {
     }
 
     func clearMarkers() {
-        onClearMarkers?()
+        if let res = onClearMarkers?() {
+            actionMessage = res.message
+        }
         refresh()
     }
 
@@ -511,7 +513,7 @@ struct DiagnosticsView: View {
 final class DiagnosticsWindowController {
     private var window: NSWindow?
     private var model: DiagnosticsModel?
-    var onClearMarkers: (() -> Void)?
+    var onClearMarkers: (() -> (cleared: Bool, message: String))?
     var onClearBuiltInAlert: (() -> Void)?
 
     func show() {

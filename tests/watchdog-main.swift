@@ -1,4 +1,5 @@
 // Watchdog 抗误杀单元测试：心跳新旧格式解析、单调时钟优先、连续超时阈值、休眠唤醒壁钟跳变宽限、主程序不在/UU断开兜底
+import Darwin
 import Foundation
 
 @main struct WatchdogTests {
@@ -77,6 +78,72 @@ import Foundation
         let u2 = uuEval.evaluate(now: baseNow.addingTimeInterval(6), hasPendingWork: true, heartbeat: idleHB, appProcessExists: true, uuActiveSignal: false)
         precondition(u2.killPid == nil && u2.restoreReason != nil, "UU 断开超 5 秒应触发兜底恢复且不杀健康主程序")
 
-        print("PASS: Watchdog heartbeat compat, monotonic uptime, 2x consecutive timeout, wake-jump grace, and UU-gone fallback")
+        // 5. P0-1 回归测试：真实无关子进程（/bin/sleep 30）PID 写入模拟心跳并超时 -> 绝不 SIGKILL 该进程，仍触发兜底恢复
+        let sleepProc = Process()
+        sleepProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleepProc.arguments = ["30"]
+        try! sleepProc.run()
+        defer {
+            if sleepProc.isRunning { sleepProc.terminate() }
+            sleepProc.waitUntilExit()
+        }
+        let sleepPID = sleepProc.processIdentifier
+        let hbDir = FileManager.default.temporaryDirectory.appendingPathComponent("uuyc-wd-test-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: hbDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: hbDir) }
+        let fakeHBURL = hbDir.appendingPathComponent("heartbeat-app")
+        // 写入带过期单调时钟的模拟心跳，指向无辜的 /bin/sleep 30
+        try! "\(sleepPID):1:1.00".write(to: fakeHBURL, atomically: true, encoding: .utf8)
+        let parsedFake = Heartbeat.read(fakeHBURL, now: baseNow, currentUptime: 100.0)
+        precondition(parsedFake?.pid == sleepPID && (parsedFake?.age ?? 0) >= 90)
+
+        let expectedApp = "/Applications/UUyc companion.app/Contents/MacOS/UUDisplay"
+        // 身份校验必须拒绝 /bin/sleep 30 与自身 PID
+        precondition(!Watchdog.isVerifiedUUDisplayProcess(pid: sleepPID, expectedExecutablePath: expectedApp),
+                     "无关子进程 /bin/sleep 绝不能通过 UUDisplay 进程身份校验")
+        precondition(!Watchdog.isVerifiedUUDisplayProcess(pid: getpid(), expectedExecutablePath: expectedApp),
+                     "看门狗绝不能通过自身 PID 校验")
+
+        // 即使强行调用 safeKillTarget，也必须拒绝 SIGKILL 且 /bin/sleep 依然存活
+        let didKill = Watchdog.safeKillTarget(pid: sleepPID, expectedExecutablePath: expectedApp)
+        precondition(!didKill, "safeKillTarget 必须拒绝杀无关进程")
+        precondition(Darwin.kill(sleepPID, 0) == 0 && sleepProc.isRunning, "/bin/sleep 30 必须保持存活未被误杀")
+
+        // 配合状态机：因为 appExists=false，应立即触发「主程序不在」兜底恢复且 killPid=nil
+        var reuseEval = WatchdogEvaluator()
+        let appVerified = Watchdog.isVerifiedUUDisplayProcess(pid: sleepPID, expectedExecutablePath: expectedApp)
+        let reuseAction = reuseEval.evaluate(now: baseNow, hasPendingWork: true, heartbeat: parsedFake, appProcessExists: appVerified, uuActiveSignal: false)
+        precondition(reuseAction.killPid == nil && reuseAction.restoreReason == "看门狗：主程序不在",
+                     "PID 复用时应直接走主程序不在恢复路径且不发 SIGKILL，实际 \(reuseAction)")
+
+        // 启动时间戳校验：路径一致但 startTime 不符（同路径重建/复用）同样拒绝
+        let startMismatch = Watchdog.isVerifiedUUDisplayProcess(
+            pid: 55555,
+            expectedStartTime: 1_000_000,
+            currentPid: 12345,
+            expectedExecutablePath: expectedApp,
+            livenessCheck: { _ in true },
+            pathLookup: { _ in expectedApp },
+            startTimeLookup: { _ in 1_000_500 }
+        )
+        precondition(!startMismatch, "启动时间戳不符必须拒绝")
+        let startMatch = Watchdog.isVerifiedUUDisplayProcess(
+            pid: 55555,
+            expectedStartTime: 1_000_000,
+            currentPid: 12345,
+            expectedExecutablePath: expectedApp,
+            livenessCheck: { _ in true },
+            pathLookup: { _ in expectedApp },
+            startTimeLookup: { _ in 1_000_000 }
+        )
+        precondition(startMatch, "路径与启动时间均匹配时应放行")
+
+        // 同包推算检查
+        precondition(
+            Watchdog.expectedAppExecutablePath(watchdogPath: "/Applications/UUyc companion.app/Contents/MacOS/UUDisplayWatchdog")
+                == "/Applications/UUyc companion.app/Contents/MacOS/UUDisplay"
+        )
+
+        print("PASS: Watchdog heartbeat compat, monotonic uptime, 2x consecutive timeout, wake-jump grace, PID verification & anti-PID-reuse")
     }
 }

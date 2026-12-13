@@ -21,14 +21,14 @@ final class SettingsModel: ObservableObject {
     @Published var rememberLastResolution: Bool
     @Published var disconnectGraceSeconds: Int
     @Published var fallbackToLastOnUnknown: Bool
-    @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @Published var launchAtLogin = false
     @Published var loginError: String?
     @Published var watchdogEnabled: Bool
-    @Published var watchdogRunning = Watchdog.isRunning
-    @Published var physicalOff = PhysicalDisplays.hasRetryablePending
-    @Published var builtInDimmed = BuiltInBrightnessController.hasPending
-    @Published var builtInRecoveryRequired = PhysicalDisplays.hasBuiltInRecoveryAlert
-    @Published var axGranted = UUReader.isTrusted
+    @Published var watchdogRunning = false
+    @Published var physicalOff = false
+    @Published var builtInDimmed = false
+    @Published var builtInRecoveryRequired = false
+    @Published var axGranted = false
     @Published var hasConflict = false
     @Published var savedHint = false
     @Published var quickStartShown = false
@@ -38,6 +38,7 @@ final class SettingsModel: ObservableObject {
     @Published var windowSyncBindAll: Bool
     @Published var windowSyncPort: Int
     @Published var windowSyncRunning = false
+    @Published var windowSyncError: String?
     @Published var syncActionHint: String?
 
     let devices: WizardModel
@@ -56,7 +57,7 @@ final class SettingsModel: ObservableObject {
     weak var windowSyncServer: WindowSyncServer?
     var onWindowSyncConfigChanged: (() -> Void)?
     private var timer: Timer?
-    private let store = ConfigStore.shared
+    private var store: ConfigStore { ConfigStore.shared }
 
     init(forRenderSample: Bool = false) {
         if forRenderSample {
@@ -67,6 +68,7 @@ final class SettingsModel: ObservableObject {
             rememberLastResolution = true
             disconnectGraceSeconds = 8
             fallbackToLastOnUnknown = false
+            launchAtLogin = true
             watchdogEnabled = true
             watchdogRunning = true
             physicalOff = false
@@ -86,23 +88,31 @@ final class SettingsModel: ObservableObject {
             windowSyncBindAll = true
             windowSyncPort = 18421
             windowSyncRunning = true
+            windowSyncError = nil
             devices = WizardModel(forRenderSample: true)
             return
         }
 
-        autoVirtual = !store.config.paused
-        disablePhysical = store.config.shouldDisablePhysical
-        allowDisableBuiltIn = store.config.shouldAllowDisableBuiltIn
-        dimBuiltInDisplay = store.config.shouldDimBuiltInDisplay
-        rememberLastResolution = store.config.shouldRememberLastResolution
-        disconnectGraceSeconds = store.config.effectiveDisconnectGraceSeconds
-        fallbackToLastOnUnknown = store.config.shouldFallbackToLastOnUnknown
-        watchdogEnabled = store.config.shouldRunWatchdog
-        keepWarmDevice = store.config.keepWarmDevice ?? ""
+        let cfg = ConfigStore.shared.config
+        autoVirtual = !cfg.paused
+        disablePhysical = cfg.shouldDisablePhysical
+        allowDisableBuiltIn = cfg.shouldAllowDisableBuiltIn
+        dimBuiltInDisplay = cfg.shouldDimBuiltInDisplay
+        rememberLastResolution = cfg.shouldRememberLastResolution
+        disconnectGraceSeconds = cfg.effectiveDisconnectGraceSeconds
+        fallbackToLastOnUnknown = cfg.shouldFallbackToLastOnUnknown
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+        watchdogEnabled = cfg.shouldRunWatchdog
+        watchdogRunning = Watchdog.isRunning
+        physicalOff = PhysicalDisplays.hasRetryablePending
+        builtInDimmed = BuiltInBrightnessController.hasPending
+        builtInRecoveryRequired = PhysicalDisplays.hasBuiltInRecoveryAlert
+        axGranted = UUReader.isTrusted
+        keepWarmDevice = cfg.keepWarmDevice ?? ""
         hostProfile = PhysicalDisplays.currentHostProfile()
-        windowSyncEnabled = store.config.isWindowSyncEnabled
-        windowSyncBindAll = store.config.shouldWindowSyncBindAll
-        windowSyncPort = store.config.effectiveWindowSyncPort
+        windowSyncEnabled = cfg.isWindowSyncEnabled
+        windowSyncBindAll = cfg.shouldWindowSyncBindAll
+        windowSyncPort = cfg.effectiveWindowSyncPort
         devices = WizardModel()
         devices.onSaved = { [weak self] in self?.devicesSaved() }
     }
@@ -174,6 +184,8 @@ final class SettingsModel: ObservableObject {
         if profile != hostProfile { hostProfile = profile }
         let syncUp = windowSyncServer?.isRunning ?? false
         if syncUp != windowSyncRunning { windowSyncRunning = syncUp }
+        let syncErr = windowSyncServer?.lastError
+        if syncErr != windowSyncError { windowSyncError = syncErr }
         devices.reloadMetadataFromStore()
     }
 
@@ -295,8 +307,17 @@ final class SettingsModel: ObservableObject {
     }
 
     func resetWindowSyncToken() {
-        _ = windowSyncServer?.resetToken() ?? WindowSyncTokenStore.reset()
-        showSyncHint("已重新生成 Bearer Token，旧客户端需更新 Token")
+        let updated: String?
+        if let server = windowSyncServer {
+            updated = server.resetToken()
+        } else {
+            updated = WindowSyncTokenStore.reset()
+        }
+        if updated != nil {
+            showSyncHint("已重新生成 Bearer Token，旧客户端需更新 Token")
+        } else {
+            showSyncHint("⚠️ 重置 Token 落盘失败，已保留原 Token 不变")
+        }
     }
 
     func copyClientSyncCommand() {
@@ -674,12 +695,26 @@ struct ControlledPanel: View {
                         Label {
                             Text(verbatim: model.windowSyncRunning
                                  ? "监听中 · \(model.windowSyncBindAll ? "0.0.0.0" : "127.0.0.1"):\(portText)"
-                                 : "启动中 / 未监听")
+                                 : (model.windowSyncError != nil ? "启动失败" : "启动中 / 未监听"))
                         } icon: {
-                            Image(systemName: model.windowSyncRunning ? "checkmark.circle.fill" : "clock")
+                            Image(systemName: model.windowSyncRunning
+                                  ? "checkmark.circle.fill"
+                                  : (model.windowSyncError != nil ? "exclamationmark.triangle.fill" : "clock"))
                         }
                         .font(.caption)
-                        .foregroundStyle(model.windowSyncRunning ? .green : .secondary)
+                        .foregroundStyle(model.windowSyncRunning ? .green : (model.windowSyncError != nil ? .orange : .secondary))
+                    }
+
+                    Text("安全提示：HTTP 协议以明文携带 Bearer Token，仅限可信局域网或 Tailscale 私网使用，切勿映射至公网。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let syncErr = model.windowSyncError, !model.windowSyncRunning {
+                        Text(verbatim: "监听失败：\(syncErr)")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     HStack(spacing: 8) {

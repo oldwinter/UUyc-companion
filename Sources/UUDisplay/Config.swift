@@ -370,14 +370,113 @@ struct CustomQuickSpec: Codable, Equatable, Hashable, Identifiable {
     ]
 }
 
+enum PortableProfileError: Error, LocalizedError, Equatable {
+    case unsupportedSchemaVersion(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedSchemaVersion(let v):
+            return "不支持的便携配置版本（schemaVersion=\(v)），当前仅支持版本 1。"
+        }
+    }
+}
+
 /// 多机共享便携配置：仅包含设备列表、按设备记忆、命名槽位与常用快捷规格，严格排除单机硬件策略与同步服务配置
 struct PortableProfile: Codable, Equatable {
+    static let currentSchemaVersion = 1
+
     var schemaVersion: Int = 1
     var exportedAt: Date = Date()
     var devices: [DeviceConfig]
     var lastUsedByDevice: [String: RememberedDisplayChoice]
     var savedSlotsByDevice: [String: [NamedDisplaySlot]]
     var customQuickSpecs: [CustomQuickSpec]
+
+    /// 校验 schemaVersion、按名称去重并过滤越界尺寸，防止重复设备名或脏数据导致保存崩溃
+    func sanitized() throws -> PortableProfile {
+        guard schemaVersion == PortableProfile.currentSchemaVersion else {
+            throw PortableProfileError.unsupportedSchemaVersion(schemaVersion)
+        }
+
+        // 1. 设备列表按名称去重（保留靠后的最新项，同时保持首次出现顺序）并规整尺寸
+        var dedupedDevices: [DeviceConfig] = []
+        var indexByName: [String: Int] = [:]
+        for var dev in devices {
+            let trimmedName = dev.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else { continue }
+            dev.name = trimmedName
+            if !(dev.width == 0 && dev.height == 0) && !dev.hasSize {
+                dev.width = 0
+                dev.height = 0
+            }
+            if let existingIdx = indexByName[trimmedName] {
+                dedupedDevices[existingIdx] = dev
+            } else {
+                indexByName[trimmedName] = dedupedDevices.count
+                dedupedDevices.append(dev)
+            }
+        }
+
+        // 2. 按设备记忆过滤空键与非法尺寸
+        var cleanRemembered: [String: RememberedDisplayChoice] = [:]
+        for (rawKey, choice) in lastUsedByDevice {
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            if choice.mode == .noAdjust || choice.hasValidSize {
+                cleanRemembered[key] = choice
+            }
+        }
+
+        // 3. 命名槽位按名称去重并校验合法尺寸
+        var cleanSlots: [String: [NamedDisplaySlot]] = [:]
+        for (rawKey, list) in savedSlotsByDevice {
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            var deduped: [NamedDisplaySlot] = []
+            var slotIndex: [String: Int] = [:]
+            for slot in list {
+                let sName = slot.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !sName.isEmpty,
+                      DeviceConfig.validSize.contains(slot.width),
+                      DeviceConfig.validSize.contains(slot.height) else { continue }
+                let ep = slot.effectivePixels
+                let normalized = NamedDisplaySlot(name: sName, width: ep.width, height: ep.height, hiDPI: slot.hiDPI)
+                if let idx = slotIndex[sName] {
+                    deduped[idx] = normalized
+                } else {
+                    slotIndex[sName] = deduped.count
+                    deduped.append(normalized)
+                }
+            }
+            if !deduped.isEmpty { cleanSlots[key] = deduped }
+        }
+
+        // 4. 快捷规格按标题去重并校验合法尺寸
+        var cleanQuickSpecs: [CustomQuickSpec] = []
+        var quickIndex: [String: Int] = [:]
+        for spec in customQuickSpecs {
+            let title = spec.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty,
+                  DeviceConfig.validSize.contains(spec.width),
+                  DeviceConfig.validSize.contains(spec.height) else { continue }
+            let normalized = CustomQuickSpec(title: title, width: spec.width, height: spec.height, hiDPI: spec.hiDPI)
+            if let idx = quickIndex[title] {
+                cleanQuickSpecs[idx] = normalized
+            } else {
+                quickIndex[title] = cleanQuickSpecs.count
+                cleanQuickSpecs.append(normalized)
+            }
+        }
+
+        return PortableProfile(
+            schemaVersion: PortableProfile.currentSchemaVersion,
+            exportedAt: exportedAt,
+            devices: dedupedDevices,
+            lastUsedByDevice: cleanRemembered,
+            savedSlotsByDevice: cleanSlots,
+            customQuickSpecs: cleanQuickSpecs
+        )
+    }
 }
 
 struct AppConfig: Codable {
@@ -499,13 +598,14 @@ struct AppConfig: Codable {
         )
     }
 
-    /// 仅覆盖设备与记忆类便携配置，绝不改动本机硬件策略与服务开关
-    mutating func applyPortableProfile(_ profile: PortableProfile) {
-        devices = profile.devices
-        lastUsedByDevice = profile.lastUsedByDevice
-        savedSlotsByDevice = profile.savedSlotsByDevice
-        if !profile.customQuickSpecs.isEmpty {
-            customQuickSpecs = profile.customQuickSpecs
+    /// 仅覆盖设备与记忆类便携配置（先经 schemaVersion 校验与去重清洗），绝不改动本机硬件策略与服务开关
+    mutating func applyPortableProfile(_ profile: PortableProfile) throws {
+        let clean = try profile.sanitized()
+        devices = clean.devices
+        lastUsedByDevice = clean.lastUsedByDevice
+        savedSlotsByDevice = clean.savedSlotsByDevice
+        if !clean.customQuickSpecs.isEmpty {
+            customQuickSpecs = clean.customQuickSpecs
         }
     }
 }
@@ -655,17 +755,31 @@ final class ConfigStore {
         return config.devices.first { $0.name == name }
     }
 
-    /// 合并编辑中的设备列表：有效行立即保存；正在半途输入的单行回退保留其上次已保存值，避免互相阻塞
+    /// 合并编辑中的设备列表：有效行立即保存；正在半途输入的单行回退保留其上次已保存值，避免互相阻塞（兼容重复名称防崩溃）
     static func mergeValidDevices(edited: [DeviceConfig], previous: [DeviceConfig]) -> [DeviceConfig] {
-        let prevMap = Dictionary(uniqueKeysWithValues: previous.map { ($0.name, $0) })
-        return edited.map { row in
-            if row.isRowValidForSave { return row }
-            if let old = prevMap[row.name] { return old }
-            var cleared = row
-            cleared.width = 0
-            cleared.height = 0
-            return cleared
+        let prevMap = Dictionary(previous.map { ($0.name, $0) }, uniquingKeysWith: { _, latest in latest })
+        var result: [DeviceConfig] = []
+        var seenIndex: [String: Int] = [:]
+        for row in edited {
+            let resolved: DeviceConfig
+            if row.isRowValidForSave {
+                resolved = row
+            } else if let old = prevMap[row.name] {
+                resolved = old
+            } else {
+                var cleared = row
+                cleared.width = 0
+                cleared.height = 0
+                resolved = cleared
+            }
+            if let existing = seenIndex[resolved.name] {
+                result[existing] = resolved
+            } else {
+                seenIndex[resolved.name] = result.count
+                result.append(resolved)
+            }
         }
+        return result
     }
 
     private func save() {

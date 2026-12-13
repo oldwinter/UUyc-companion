@@ -1,5 +1,8 @@
 // 内建屏隐私暗屏控制：远程虚拟屏激活期间通过 DisplayServices / CoreDisplay / IOKit 将内建屏背光调至 0，
 // 原始亮度持久化到 dimmed-builtin.json；远程结束、手动恢复、退出或看门狗兜底时无损还原，不卸载 Display ID。
+// 健壮性保障：
+//   - 拒绝在屏幕休眠（CGDisplayIsAsleep != 0）或当前读数 <= 0.02 时将 0 存作原亮度
+//   - 仅在记录实际变化时才写盘，合盖离线期间不反复重写 dimmed-builtin.json
 import CoreGraphics
 import Foundation
 import IOKit
@@ -12,11 +15,26 @@ struct DimmedBuiltInRecord: Codable, Equatable, Hashable {
 
 enum BuiltInBrightnessController {
     static let markerURL = ConfigStore.dir.appendingPathComponent("dimmed-builtin.json")
+    /// 低于该阈值的亮度读数视为异常或本已暗屏，拒绝记录为「原亮度」以免恢复后仍黑屏
+    static let minimumValidOriginalBrightness: Float = 0.02
 
     struct Backend {
         let canControl: (CGDirectDisplayID) -> Bool
+        let isAsleep: (CGDirectDisplayID) -> Bool
         let getBrightness: (CGDirectDisplayID) -> Float?
         let setBrightness: (CGDirectDisplayID, Float) -> Bool
+
+        init(
+            canControl: @escaping (CGDirectDisplayID) -> Bool,
+            isAsleep: @escaping (CGDirectDisplayID) -> Bool = { _ in false },
+            getBrightness: @escaping (CGDirectDisplayID) -> Float?,
+            setBrightness: @escaping (CGDirectDisplayID, Float) -> Bool
+        ) {
+            self.canControl = canControl
+            self.isAsleep = isAsleep
+            self.getBrightness = getBrightness
+            self.setBrightness = setBrightness
+        }
     }
 
     // MARK: - 动态加载系统亮度接口（DisplayServices 优先，失败回退 CoreDisplay / IOKit）
@@ -54,6 +72,9 @@ enum BuiltInBrightnessController {
             if let dsCan { return dsCan(id) }
             return isSupportedBySystem
         },
+        isAsleep: { id in
+            CGDisplayIsAsleep(id) != 0
+        },
         getBrightness: { id in
             if let dsGet {
                 var value: Float = 0
@@ -82,7 +103,6 @@ enum BuiltInBrightnessController {
         max(0.0, min(1.0, v))
     }
 
-    /// IOKit 兜底（仅在 DisplayServices 与 CoreDisplay 均不可用时尝试）
     private static func ioKitGetBrightness() -> Float? {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IODisplayConnect"), &iterator) == kIOReturnSuccess else {
@@ -162,7 +182,7 @@ enum BuiltInBrightnessController {
 
     // MARK: - 暗屏与还原状态机
 
-    /// 将指定内建屏背光调至 0（幂等：若已落盘记录则绝不用 0 覆盖原亮度）。
+    /// 将指定内建屏背光调至 0（幂等；拒绝休眠态或读数 <= 0.02 落盘；无变化不重复写盘）。
     @discardableResult
     static func dim(
         displayIDs: [CGDirectDisplayID],
@@ -171,21 +191,36 @@ enum BuiltInBrightnessController {
         now: Date = Date()
     ) -> Bool {
         guard !displayIDs.isEmpty else { return true }
-        var records = pendingRecords(from: markerURL) ?? []
+        let priorRecords = pendingRecords(from: markerURL) ?? []
+        var records = priorRecords
         var existingByID = Dictionary(uniqueKeysWithValues: records.map { ($0.displayID, $0) })
         var anyDimmed = false
         var allOK = true
 
         for id in displayIDs {
-            guard backend.canControl(id) else { continue }
+            guard backend.canControl(id) else {
+                allOK = false
+                continue
+            }
+            if backend.isAsleep(id) {
+                Log.info("⚠️ 内建屏 #\(id) 处于休眠状态，拒绝记录当前亮度并跳过隐私暗屏")
+                allOK = false
+                continue
+            }
             let alreadyRecorded = existingByID[id] != nil
             if !alreadyRecorded {
                 guard let current = backend.getBrightness(id) else {
-                    Log.info("⚠️ 读取内建屏 #\(id) 当前亮度失败，跳过暗屏")
+                    Log.info("⚠️ 读取内建屏 #\(id) 当前亮度失败，跳过隐私暗屏")
                     allOK = false
                     continue
                 }
-                let record = DimmedBuiltInRecord(displayID: id, originalBrightness: clamp(current), dimmedAt: now)
+                let clamped = clamp(current)
+                guard clamped > minimumValidOriginalBrightness else {
+                    Log.info("⚠️ 内建屏 #\(id) 当前亮度读数过低（\(String(format: "%.3f", clamped)) <= \(minimumValidOriginalBrightness)），拒绝将其记为原亮度以防误黑屏")
+                    allOK = false
+                    continue
+                }
+                let record = DimmedBuiltInRecord(displayID: id, originalBrightness: clamped, dimmedAt: now)
                 records.append(record)
                 existingByID[id] = record
                 guard saveRecords(records, to: markerURL) else {
@@ -204,7 +239,9 @@ enum BuiltInBrightnessController {
                 if !alreadyRecorded {
                     records.removeAll { $0.displayID == id }
                     existingByID.removeValue(forKey: id)
-                    _ = saveRecords(records, to: markerURL)
+                    if records != priorRecords {
+                        _ = saveRecords(records, to: markerURL)
+                    }
                 }
                 allOK = false
             }
@@ -213,10 +250,10 @@ enum BuiltInBrightnessController {
         if anyDimmed {
             Log.info("🌙 已将内建屏背光调至 0（隐私暗屏，原亮度已安全落盘）")
         }
-        return allOK
+        return allOK && anyDimmed
     }
 
-    /// 还原落盘的内建屏亮度；全部成功或对应屏幕已不可控制且无需重试后删除 marker。
+    /// 还原落盘的内建屏亮度；仅当记录内容变化时才写盘（避免合盖/离线期间反复重写文件）。
     @discardableResult
     static func restore(
         reason: String,
@@ -231,11 +268,13 @@ enum BuiltInBrightnessController {
 
         for record in records {
             guard online.contains(record.displayID) else {
-                // 内建屏当前不在线（例如合盖中），保留记录以便开盖/唤醒后恢复
                 remaining.append(record)
                 continue
             }
             let target = clamp(record.originalBrightness)
+            if target <= minimumValidOriginalBrightness {
+                Log.info("⚠️ 内建屏 #\(record.displayID) 落盘原亮度异常偏低（\(String(format: "%.3f", target))），按记录还原并提示检查亮度键")
+            }
             if backend.setBrightness(record.displayID, target) {
                 restoredIDs.append(record.displayID)
             } else {
@@ -243,7 +282,9 @@ enum BuiltInBrightnessController {
             }
         }
 
-        _ = saveRecords(remaining, to: markerURL)
+        if remaining != records {
+            _ = saveRecords(remaining, to: markerURL)
+        }
         if remaining.isEmpty {
             Log.info("☀️ 已还原内建屏背光亮度（\(reason)）：\(restoredIDs)")
             return true
@@ -251,7 +292,7 @@ enum BuiltInBrightnessController {
         if !restoredIDs.isEmpty {
             Log.info("☀️ 已还原部分内建屏亮度（\(reason)）：\(restoredIDs)，待恢复 \(remaining.map(\.displayID))")
         } else {
-            Log.info("⚠️ 内建屏暂未在线或亮度还原失败（\(reason)），保留记录待唤醒后重试：\(remaining.map(\.displayID))")
+            Log.info("⚠️ 内建屏暂未在线或亮度还原失败（\(reason)），保留记录等待唤醒/开盖后再试：\(remaining.map(\.displayID))")
         }
         return false
     }

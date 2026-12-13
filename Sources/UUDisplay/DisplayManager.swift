@@ -56,6 +56,8 @@ final class DisplayManager {
     var onExternalModeChange: ((Int, Int, Bool) -> Void)?
     /// 虚拟屏上线/变焦/移除后回调，供窗口校准器同步边界参考框
     var onVirtualDisplayChange: ((CGDirectDisplayID?, DeviceConfig?) -> Void)?
+    /// 后台异步恢复/告警核验完成后回调，通知菜单栏与设置页刷新
+    var onStateRefreshNeeded: (() -> Void)?
     /// 用户手动恢复后，本次连接内不再禁用/调暗物理屏
     private var physicalOverride = false
 
@@ -88,6 +90,9 @@ final class DisplayManager {
     private var stateRestoreGaveUp = false
     private var sleepWaitLogged = false
     private var builtInSkipLogged = false
+    /// 内建屏暗屏/还原失败（如合盖离线、屏休眠、亮度 API 不可用）后暂停重试，等屏幕唤醒或显示拓扑变化再试，彻底杜绝 0.4s 死循环
+    private var dimPausedUntilWake = false
+    private var brightnessRestorePausedUntilWake = false
     private let sleepGuard = DisplaySleepGuard()
     /// 本程序自身执行显示配置的时间窗口，期间忽略重配置回调防止重入
     private var internalReconfigUntil = Date.distantPast
@@ -175,9 +180,21 @@ final class DisplayManager {
     }
 
     private func handleDisplayReconfiguration(display: CGDirectDisplayID, flags: CGDisplayChangeSummaryFlags) {
-        if flags.contains(.beginConfigurationFlag) || flags.contains(.removeFlag) { return }
+        if flags.contains(.beginConfigurationFlag) { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            // 当物理屏重新上线/启用（例如合盖后重新开盖），解除亮度退避并触发一次恢复核验
+            if (flags.contains(.addFlag) || flags.contains(.enabledFlag)),
+               !PhysicalDisplays.isVirtual(display),
+               !PhysicalDisplays.isHeadlessPlaceholder(display) {
+                self.dimPausedUntilWake = false
+                self.brightnessRestorePausedUntilWake = false
+                if self.builtInDimmed || self.builtInRecoveryRequired {
+                    self.pokeAfterWake()
+                }
+            }
+
+            guard !flags.contains(.removeFlag) else { return }
             guard let activeID = self.vd?.displayID, activeID == display else { return }
             guard Date() >= self.internalReconfigUntil else { return }
 
@@ -187,6 +204,7 @@ final class DisplayManager {
                 guard !self.busy,
                       let currentID = self.vd?.displayID, currentID == display,
                       Date() >= self.internalReconfigUntil,
+                      Date().timeIntervalSince(self.bornAt[display] ?? .distantPast) >= 1.5,
                       let mode = CGDisplayCopyDisplayMode(display) else { return }
                 let pw = mode.pixelWidth
                 let ph = mode.pixelHeight
@@ -235,6 +253,8 @@ final class DisplayManager {
         stateRestoreGaveUp = false
         sleepWaitLogged = false
         builtInSkipLogged = false
+        dimPausedUntilWake = false
+        brightnessRestorePausedUntilWake = false
         kick()
     }
 
@@ -251,6 +271,8 @@ final class DisplayManager {
         stateRestoreGaveUp = false
         sleepWaitLogged = false
         builtInSkipLogged = false
+        dimPausedUntilWake = false
+        brightnessRestorePausedUntilWake = false
         if let completion { shutdownCompletion = completion }
         kick()
     }
@@ -261,24 +283,36 @@ final class DisplayManager {
     }
 
     /// 远控会话状态变更时同步触发状态机评估（如 keepWarm/宽限期转入远控会话需设主屏/防休眠/暗屏，断开宽限期需还主屏/恢复亮度）
-    func syncSessionState() { kick() }
+    func syncSessionState() {
+        dimPausedUntilWake = false
+        brightnessRestorePausedUntilWake = false
+        kick()
+    }
 
     /// 立刻还原内建屏亮度（例如断线进入宽限期时先还回亮度，不耽误本地查看）
     func restoreBuiltInBrightnessNow(reason: String) {
         guard builtInDimmed else { return }
-        cgQueue.async {
-            BuiltInBrightnessController.restore(reason: reason)
+        brightnessRestorePausedUntilWake = false
+        cgQueue.async { [weak self] in
+            let ok = BuiltInBrightnessController.restore(reason: reason)
+            DispatchQueue.main.async {
+                if !ok { self?.brightnessRestorePausedUntilWake = true }
+                self?.onStateRefreshNeeded?()
+            }
         }
     }
 
     /// 屏幕唤醒后立即推进一次状态检查（唤醒后尽快完成延迟的分辨率、亮度与物理屏还原，并核验内建屏告警是否已自动解除）
     func pokeAfterWake() {
+        dimPausedUntilWake = false
+        brightnessRestorePausedUntilWake = false
         if builtInRecoveryRequired {
-            cgQueue.async {
+            cgQueue.async { [weak self] in
                 let active = Set(PhysicalDisplays.activeDisplays())
                 let alerts = PhysicalDisplays.builtInRecoveryAlerts
                 if alerts.contains(where: { active.contains($0.id) }) {
                     PhysicalDisplays.restore(reason: "屏幕唤醒自动核验")
+                    DispatchQueue.main.async { self?.onStateRefreshNeeded?() }
                 }
             }
         }
@@ -292,9 +326,14 @@ final class DisplayManager {
     func restorePhysicalNow(override: Bool = true) {
         if override { physicalOverride = true }
         restoreFailCount = 0
+        brightnessRestorePausedUntilWake = false
         if builtInDimmed {
-            cgQueue.async {
-                BuiltInBrightnessController.restore(reason: override ? "手动恢复" : "配置关闭")
+            cgQueue.async { [weak self] in
+                let ok = BuiltInBrightnessController.restore(reason: override ? "手动恢复" : "配置关闭")
+                DispatchQueue.main.async {
+                    if !ok { self?.brightnessRestorePausedUntilWake = true }
+                    self?.onStateRefreshNeeded?()
+                }
             }
         }
         kick()
@@ -309,14 +348,45 @@ final class DisplayManager {
         stateRestoreFailCount = 0
         stateRestoreGaveUp = false
         sleepWaitLogged = false
+        dimPausedUntilWake = false
+        brightnessRestorePausedUntilWake = false
         if physicalOff || builtInDimmed || !savedStates.isEmpty {
             recovering = true
         }
         kick()
     }
 
-    /// 清理本地残留恢复记录（用于诊断页用户手动重置）
-    func clearResidualMarkers() {
+    /// 纯判断：是否允许用户手动清空恢复标记（保护活跃远控会话与正常软关闭/暗屏中的有效恢复记录）
+    static func canClearResidualMarkers(
+        isRemoteSessionActive: Bool,
+        physicalOff: Bool,
+        builtInDimmed: Bool,
+        wedged: Bool,
+        builtInRecoveryRequired: Bool
+    ) -> (allowed: Bool, reason: String) {
+        if isRemoteSessionActive {
+            return (false, "当前处于活跃远控会话中，为防丢失恢复记录已禁止直接清理；请先断开远控或按 ⌃⌥⌘9 恢复所有屏幕。")
+        }
+        if (physicalOff || builtInDimmed) && !wedged && !builtInRecoveryRequired {
+            return (false, "当前存在正常关闭的物理屏或隐私暗屏记录，请先点「立即恢复所有屏幕」(⌃⌥⌘9) 恢复后再清理。")
+        }
+        return (true, "已手动清理残留恢复记录并重置保护状态。")
+    }
+
+    /// 清理本地残留恢复记录（用于诊断页用户手动重置；活跃状态与正常熄屏/暗屏期间受保护不被误删）
+    @discardableResult
+    func clearResidualMarkers() -> (cleared: Bool, message: String) {
+        let check = DisplayManager.canClearResidualMarkers(
+            isRemoteSessionActive: isRemoteSessionActive(),
+            physicalOff: physicalOff,
+            builtInDimmed: builtInDimmed,
+            wedged: wedged,
+            builtInRecoveryRequired: builtInRecoveryRequired
+        )
+        guard check.allowed else {
+            Log.info("🛡️ 拒绝清理恢复标记：\(check.reason)")
+            return (false, check.reason)
+        }
         PhysicalDisplays.clearMarker()
         BuiltInBrightnessController.clearMarker()
         savedStates = [:]
@@ -326,7 +396,10 @@ final class DisplayManager {
         restoreFailCount = 0
         stateRestoreFailCount = 0
         stateRestoreGaveUp = false
+        dimPausedUntilWake = false
+        brightnessRestorePausedUntilWake = false
         Log.info("已手动清理残留恢复记录并重置保护状态")
+        return (true, check.reason)
     }
 
     /// 仅清理内建屏 1001 不可软恢复告警（用户合盖重开或重启确认屏幕恢复后点击）
@@ -335,9 +408,15 @@ final class DisplayManager {
         Log.info("已清理内建屏恢复告警记录")
     }
 
-    /// 启动时：读回上次未收尾的布局记录（兼容旧 [x, y] 与新 SavedDisplayState）；残留物理屏与内建屏亮度由执行器自动恢复
-    func recoverIfNeeded() {
-        startObservingExternalChanges()
+    /// 启动时：读回上次未收尾的布局记录（兼容旧 [x, y] 与新 SavedDisplayState）；
+    /// 所有显示恢复（含内建屏告警核验）均在 cgQueue 异步执行，绝不在主线程同步调 applyDisplayConfig 避免重配置回调死锁。
+    func recoverIfNeeded(
+        physicalMarkerURL: URL = PhysicalDisplays.markerURL,
+        observeExternalChanges: Bool = true
+    ) {
+        if observeExternalChanges {
+            startObservingExternalChanges()
+        }
         if let data = try? Data(contentsOf: DisplayManager.markerURL) {
             if let dict = try? JSONDecoder().decode([String: SavedDisplayState].self, from: data) {
                 for (k, v) in dict {
@@ -353,14 +432,18 @@ final class DisplayManager {
                 }
             }
         }
-        if builtInRecoveryRequired {
-            // 若重启/合盖后内建屏已恢复在线，启动时自动清理告警
-            let active = Set(PhysicalDisplays.activeDisplays())
-            if PhysicalDisplays.builtInRecoveryAlerts.contains(where: { active.contains($0.id) }) {
-                PhysicalDisplays.restore(reason: "启动核验内建屏在线")
+        let alerts = PhysicalDisplays.builtInRecoveryAlerts(from: physicalMarkerURL)
+        if !alerts.isEmpty {
+            // 严禁在主线程同步调用 PhysicalDisplays.restore（会调用 applyDisplayConfig 触发回调死锁）；统一下沉到 cgQueue 异步执行
+            cgQueue.async { [weak self] in
+                let active = Set(PhysicalDisplays.activeDisplays())
+                if alerts.contains(where: { active.contains($0.id) }) {
+                    PhysicalDisplays.restore(reason: "启动核验内建屏在线", markerURL: physicalMarkerURL)
+                    DispatchQueue.main.async { self?.onStateRefreshNeeded?() }
+                }
             }
         }
-        if !savedStates.isEmpty || physicalOff || builtInDimmed {
+        if !savedStates.isEmpty || PhysicalDisplays.hasRetryablePending(from: physicalMarkerURL) || builtInDimmed {
             Log.info("发现上次未收尾的显示记录，先尝试恢复内建屏亮度、物理屏与显示器布局")
             recovering = true
         } else if FileManager.default.fileExists(atPath: DisplayManager.markerURL.path) {
@@ -422,8 +505,12 @@ final class DisplayManager {
         guard !busy else { return }
         if wedged {
             // 保护状态：优先恢复内建屏亮度与物理屏，其余全部停止
-            if builtInDimmed {
-                return runCG(settle: 1.0) { BuiltInBrightnessController.restore(reason: "保护状态") ? .success : .failure }
+            if builtInDimmed && !brightnessRestorePausedUntilWake {
+                return runCG(settle: 1.0, {
+                    BuiltInBrightnessController.restore(reason: "保护状态") ? .success : .failure
+                }, onDone: { err in
+                    if err != .success { self.brightnessRestorePausedUntilWake = true }
+                })
             }
             if physicalOff {
                 return runCG(settle: 3.0) { PhysicalDisplays.restore(reason: "保护状态") ? .success : .failure }
@@ -443,10 +530,12 @@ final class DisplayManager {
 
         guard let want = recovering ? nil : desired else {
             // 目标=无：恢复内建屏亮度 → 恢复物理屏 → 释放虚拟屏 → 还原布局与分辨率
-            if builtInDimmed {
-                return runCG(settle: 0.4) {
+            if builtInDimmed && !brightnessRestorePausedUntilWake {
+                return runCG(settle: 0.4, {
                     BuiltInBrightnessController.restore(reason: "远程结束") ? .success : .failure
-                }
+                }, onDone: { err in
+                    if err != .success { self.brightnessRestorePausedUntilWake = true }
+                })
             }
             if physicalOff && (restoreFailCount < 3 || (vd == nil && retiring.isEmpty)) {
                 return runCG(settle: 1.5, {
@@ -548,6 +637,7 @@ final class DisplayManager {
                     let targetID = activeVD.displayID
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                         guard let self else { return }
+                        self.markInternalReconfig(2.2)
                         if self.verifyMode(displayID: targetID, expected: want) {
                             self.current = want
                             self.inPlaceFailedCfg = nil
@@ -567,6 +657,7 @@ final class DisplayManager {
                     }
                     return
                 } else {
+                    markInternalReconfig(2.2)
                     Log.info("ℹ️ 原地 applySettings 返回 false，自动回退安全重建")
                     inPlaceFailedCfg = want
                     busy = false
@@ -687,22 +778,30 @@ final class DisplayManager {
             return runCG(settle: 1.5) { PhysicalDisplays.restore(reason: "手动恢复") ? .success : .failure }
         }
 
-        // 内建屏隐私暗屏模式（不卸载 Display ID，无损恢复）
+        // 内建屏隐私暗屏模式（不卸载 Display ID，无损恢复；失败或离线后退避至唤醒/开盖再试，绝不 0.4s 死循环）
         let wantDim = shouldDimBuiltInDisplay() && !physicalOverride && isRemoteSessionActive() && !(wantOff && allowBuiltIn)
-        if wantDim, !builtInDimmed {
+        if wantDim, !builtInDimmed, !dimPausedUntilWake {
             let builtInIDs = PhysicalDisplays.currentHostProfile().builtInIDs
             if !builtInIDs.isEmpty {
                 sleepGuard.beginSession()
-                return runCG(settle: 0.4) {
+                return runCG(settle: 0.4, {
                     BuiltInBrightnessController.dim(displayIDs: builtInIDs) ? .success : .failure
-                }
+                }, onDone: { err in
+                    if err != .success {
+                        self.dimPausedUntilWake = true
+                    }
+                })
             }
         }
-        if !wantDim, builtInDimmed {
+        if !wantDim, builtInDimmed, !brightnessRestorePausedUntilWake {
             let reason = isRemoteSessionActive() ? "手动或配置取消暗屏" : "离开远控会话"
-            return runCG(settle: 0.4) {
+            return runCG(settle: 0.4, {
                 BuiltInBrightnessController.restore(reason: reason) ? .success : .failure
-            }
+            }, onDone: { err in
+                if err != .success {
+                    self.brightnessRestorePausedUntilWake = true
+                }
+            })
         }
 
         // 所有显示拓扑步骤已收敛：远控中继续持有防休眠；纯待机 keepWarm 或宽限期立即释放断言让屏幕可正常休眠

@@ -47,6 +47,9 @@ final class Coordinator {
         display.onExternalModeChange = { [weak self] pw, ph, hiDPI in
             self?.handleExternalModeChange(pixelWidth: pw, pixelHeight: ph, hiDPI: hiDPI)
         }
+        display.onStateRefreshNeeded = { [weak self] in
+            self?.onChange?()
+        }
         display.recoverIfNeeded()
         monitor.onConnect = { [weak self] in self?.handleConnect() }
         monitor.onDisconnect = { [weak self] in self?.handleDisconnect() }
@@ -209,6 +212,21 @@ final class Coordinator {
         if manualOverride != nil {
             graceState.cancel()
             display.syncSessionState()
+        } else if graceState.active {
+            // 宽限期内收到连入但尚未读到控制端名：绝不让定时器已取消而 graceState.active 永久悬空。
+            // 设置短兜底窗口（4.5s）等待控制端名识别；若始终未识别且未开启未知设备回退，则自动清理宽限态。
+            display.syncSessionState()
+            let settleGrace = DispatchWorkItem { [weak self] in
+                guard let self, self.graceState.active, self.controllerName == nil, self.manualOverride == nil else { return }
+                self.graceState.cancel()
+                if !self.store.config.shouldFallbackToLastOnUnknown {
+                    Log.info("重连后未识别到控制端名称，结束宽限期保留并清理虚拟屏")
+                    self.display.remove()
+                }
+                self.onChange?()
+            }
+            graceWorkItem = settleGrace
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: settleGrace)
         }
         onChange?()
         guard !store.config.paused else { return }
@@ -340,6 +358,9 @@ final class Coordinator {
                 allowUnknownFallback: true
             )
             if case .useConfig(let cfg, .fallbackMostRecent) = plan {
+                self.graceWorkItem?.cancel()
+                self.graceWorkItem = nil
+                self.graceState.cancel()
                 Log.info("持续未读到控制端名，按容错开关回退最近一次虚拟屏规格：\(cfg.name) (\(cfg.sizeLabel))")
                 self.applyResolved(cfg)
             }
@@ -721,9 +742,11 @@ final class Coordinator {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.onChange?() }
     }
 
-    func clearResidualRecovery() {
-        display.clearResidualMarkers()
+    @discardableResult
+    func clearResidualRecovery() -> (cleared: Bool, message: String) {
+        let res = display.clearResidualMarkers()
         onChange?()
+        return res
     }
 
     func clearBuiltInRecoveryAlert() {

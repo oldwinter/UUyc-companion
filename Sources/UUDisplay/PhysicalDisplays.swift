@@ -13,9 +13,26 @@ import IOKit
 /// 同步执行一次显示器配置事务。GUI 进程中不可在主线程调用（会与自身重配置通知死锁）
 @discardableResult
 func applyDisplayConfig(_ body: (CGDisplayConfigRef?) -> Void) -> CGError {
+    PhysicalDisplays.onApplyDisplayConfig?(Thread.isMainThread)
     var cfg: CGDisplayConfigRef?
     guard CGBeginDisplayConfiguration(&cfg) == .success else { return .failure }
     body(cfg)
+    let err = CGCompleteDisplayConfiguration(cfg, .forSession)
+    if err != .success { CGCancelDisplayConfiguration(cfg) }
+    return err
+}
+
+/// 同步执行显示器配置事务并校验内部每一步的 CGError（任一步返回错误即取消事务并返回该错误码，绝不静默丢弃 1001）
+@discardableResult
+func applyCheckedDisplayConfig(_ body: (CGDisplayConfigRef?) -> CGError) -> CGError {
+    PhysicalDisplays.onApplyDisplayConfig?(Thread.isMainThread)
+    var cfg: CGDisplayConfigRef?
+    guard CGBeginDisplayConfiguration(&cfg) == .success else { return .failure }
+    let bodyErr = body(cfg)
+    if bodyErr != .success {
+        CGCancelDisplayConfiguration(cfg)
+        return bodyErr
+    }
     let err = CGCompleteDisplayConfiguration(cfg, .forSession)
     if err != .success { CGCancelDisplayConfiguration(cfg) }
     return err
@@ -84,13 +101,19 @@ struct DisabledDisplayRecord: Codable, Equatable, Hashable {
     var isBuiltIn: Bool
     var vendor: UInt32
     var model: UInt32
-    /// true 表示内建屏在恢复时遇到 CGError=1001 无法软恢复，已停止重试并等待用户合盖重开或重启
+    /// true 表示内建屏或身份不明的离线旧标记在恢复时遇到 CGError=1001 无法软恢复，已停止重试并等待用户合盖重开或重启
     var recoveryRequired: Bool?
+    /// 旧版 [UInt32] 标记迁移时目标屏已离线，无法可靠通过 CGDisplayIsBuiltin 判定身份，保守按疑似内建屏防护
+    var identityUnknown: Bool?
 
     var isRecoveryRequired: Bool { recoveryRequired ?? false }
+    var isIdentityUnknown: Bool { identityUnknown ?? false }
+    var requiresBuiltInGuard: Bool { isBuiltIn || isIdentityUnknown }
 }
 
 enum PhysicalDisplays {
+    /// 测试钩子：监控 applyDisplayConfig / applyCheckedDisplayConfig 调用所在线程，防主线程回归
+    static var onApplyDisplayConfig: ((Bool) -> Void)?
     static let virtualVendorID: UInt32 = 0x5555
     static let headlessVendorID: UInt32 = 0x756E_6B6E  // 'unkn'
     static let headlessModelID: UInt32 = 0x7669_7274   // 'virt'
@@ -214,20 +237,31 @@ enum PhysicalDisplays {
     static var builtInRecoveryAlerts: [DisabledDisplayRecord] { builtInRecoveryAlerts(from: markerURL) }
     static var hasBuiltInRecoveryAlert: Bool { !builtInRecoveryAlerts.isEmpty }
 
-    static func pendingRecords(from url: URL) -> [DisabledDisplayRecord]? {
+    static func pendingRecords(
+        from url: URL,
+        isOnlineLookup: (CGDirectDisplayID) -> Bool = { CGDisplayIsOnline($0) != 0 },
+        isBuiltInLookup: (CGDirectDisplayID) -> Bool = { isBuiltIn($0) },
+        vendorLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayVendorNumber($0) },
+        modelLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayModelNumber($0) }
+    ) -> [DisabledDisplayRecord]? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         if let records = try? JSONDecoder().decode([DisabledDisplayRecord].self, from: data) {
             return records.isEmpty ? nil : records
         }
-        // 向后兼容旧版 [UInt32] 数组格式
+        // 向后兼容旧版 [UInt32] 数组格式：
+        // 若目标 ID 已离线，CGDisplayIsBuiltin(离线ID) 会返回 false，绝不能误信任其为非内建屏，保守标记 identityUnknown=true
         if let legacyIDs = try? JSONDecoder().decode([CGDirectDisplayID].self, from: data), !legacyIDs.isEmpty {
             return legacyIDs.map { id in
-                DisabledDisplayRecord(
+                let online = isOnlineLookup(id)
+                let builtIn = isBuiltInLookup(id)
+                let unknown = !online && !builtIn
+                return DisabledDisplayRecord(
                     id: id,
-                    isBuiltIn: isBuiltIn(id),
-                    vendor: CGDisplayVendorNumber(id),
-                    model: CGDisplayModelNumber(id),
-                    recoveryRequired: nil
+                    isBuiltIn: builtIn,
+                    vendor: vendorLookup(id),
+                    model: modelLookup(id),
+                    recoveryRequired: nil,
+                    identityUnknown: unknown ? true : nil
                 )
             }
         }
@@ -244,17 +278,17 @@ enum PhysicalDisplays {
     }
 
     static func builtInRecoveryAlerts(from url: URL) -> [DisabledDisplayRecord] {
-        (pendingRecords(from: url) ?? []).filter { $0.isBuiltIn && $0.isRecoveryRequired }
+        (pendingRecords(from: url) ?? []).filter { $0.requiresBuiltInGuard && $0.isRecoveryRequired }
     }
 
     static func clearMarker(at url: URL = markerURL) {
         try? FileManager.default.removeItem(at: url)
     }
 
-    /// 仅清理已确认恢复的内建屏告警（保留仍待恢复的普通物理屏记录）
+    /// 仅清理已确认恢复的内建屏/未知离线屏告警（保留仍待恢复的普通物理屏记录）
     static func clearBuiltInRecoveryAlerts(at url: URL = markerURL) {
         guard let records = pendingRecords(from: url) else { return }
-        let kept = records.filter { !($0.isBuiltIn && $0.isRecoveryRequired) }
+        let kept = records.filter { !($0.requiresBuiltInGuard && $0.isRecoveryRequired) }
         saveRecords(kept, to: url)
     }
 
@@ -296,7 +330,13 @@ enum PhysicalDisplays {
             return .failure
         }
         let targetIDs = targets.map(\.id)
-        let err = applyDisplayConfig { cfg in targetIDs.forEach { _ = setEnabled(cfg, $0, false) } }
+        let err = applyCheckedDisplayConfig { cfg in
+            for id in targetIDs {
+                let e = setEnabled(cfg, id, false)
+                if e != .success { return e }
+            }
+            return .success
+        }
         if err != .success && !hadPrior {
             try? FileManager.default.removeItem(at: markerURL)
         }
@@ -344,17 +384,18 @@ enum PhysicalDisplays {
 
     /// 可测试的结构化恢复状态机：
     /// 1. 已处于 active 的记录视为已恢复（含之前处于 builtInRecoveryRequired 但在合盖/重启后重新亮起的内建屏）；
-    /// 2. 已标记 recoveryRequired 的内建屏停止重复尝试（等待物理合盖重开或重启），除非主动传入 retryAlertedBuiltIn=true；
-    /// 3. 其余待恢复记录先批量启用，失败再逐个启用：
-    ///    - `.illegalArgument` (1001)：非内建屏（占位屏/已拔出外接屏）归入 invalidated 清理；
-    ///      内建屏 (`isBuiltIn == true`) 绝不静默清理，置 `recoveryRequired = true` 归入 `builtInRecoveryRequired`！
+    /// 2. 已标记 recoveryRequired 的内建屏/未知离线旧标记停止重复尝试，除非主动传入 retryAlertedBuiltIn=true；
+    /// 3. 其余待恢复记录先批量启用；若批量失败，或批量成功但二次在线核验发现部分 ID 仍未上线/活跃，则对未确认的 ID 逐个启用：
+    ///    - `.illegalArgument` (1001)：确认非内建屏（占位屏/已拔出外接屏）归入 invalidated 清理；
+    ///      内建屏或身份未知旧标记 (`isBuiltIn || identityUnknown`) 绝不静默清理，置 `recoveryRequired = true` 归入 `builtInRecoveryRequired`！
     ///    - 其他错误保留在 `remaining` 继续重试。
     static func restoreRecords(
         _ records: [DisabledDisplayRecord],
         activeIds: Set<CGDirectDisplayID>,
         retryAlertedBuiltIn: Bool = false,
         enableBatch: ([CGDirectDisplayID]) -> CGError,
-        enableSingle: (CGDirectDisplayID) -> CGError
+        enableSingle: (CGDirectDisplayID) -> CGError,
+        verifyOnlineAfterBatch: (() -> Set<CGDirectDisplayID>)? = nil
     ) -> RecordRestoreResult {
         var alreadyActive: [DisabledDisplayRecord] = []
         var alertedKept: [DisabledDisplayRecord] = []
@@ -363,7 +404,7 @@ enum PhysicalDisplays {
         for record in records {
             if activeIds.contains(record.id) {
                 alreadyActive.append(record)
-            } else if record.isBuiltIn && record.isRecoveryRequired && !retryAlertedBuiltIn {
+            } else if record.requiresBuiltInGuard && record.isRecoveryRequired && !retryAlertedBuiltIn {
                 alertedKept.append(record)
             } else {
                 needEnable.append(record)
@@ -381,31 +422,59 @@ enum PhysicalDisplays {
             )
         }
 
+        var restored: [DisabledDisplayRecord] = []
+        var toVerifyIndividually = needEnable
+        var lastErr: CGError = .success
+
         let batchErr = enableBatch(needEnable.map(\.id))
         if batchErr == .success {
-            return RecordRestoreResult(
-                remaining: [],
-                builtInRecoveryRequired: alertedKept,
-                alreadyActive: alreadyActive,
-                restored: needEnable,
-                invalidated: [],
-                lastError: .success
-            )
+            if let verifyOnlineAfterBatch {
+                let postOnline = verifyOnlineAfterBatch()
+                var stillMissing: [DisabledDisplayRecord] = []
+                for var rec in needEnable {
+                    if postOnline.contains(rec.id) {
+                        rec.recoveryRequired = nil
+                        restored.append(rec)
+                    } else {
+                        stillMissing.append(rec)
+                    }
+                }
+                toVerifyIndividually = stillMissing
+                if toVerifyIndividually.isEmpty {
+                    return RecordRestoreResult(
+                        remaining: [],
+                        builtInRecoveryRequired: alertedKept,
+                        alreadyActive: alreadyActive,
+                        restored: restored,
+                        invalidated: [],
+                        lastError: .success
+                    )
+                }
+            } else {
+                return RecordRestoreResult(
+                    remaining: [],
+                    builtInRecoveryRequired: alertedKept,
+                    alreadyActive: alreadyActive,
+                    restored: needEnable,
+                    invalidated: [],
+                    lastError: .success
+                )
+            }
+        } else {
+            lastErr = batchErr
         }
 
-        var restored: [DisabledDisplayRecord] = []
         var invalidated: [DisabledDisplayRecord] = []
         var remaining: [DisabledDisplayRecord] = []
         var builtInAlert = alertedKept
-        var lastErr = batchErr
 
-        for var record in needEnable {
+        for var record in toVerifyIndividually {
             let err = enableSingle(record.id)
             if err == .success {
                 record.recoveryRequired = nil
                 restored.append(record)
             } else if err == .illegalArgument {
-                if record.isBuiltIn {
+                if record.requiresBuiltInGuard {
                     record.recoveryRequired = true
                     builtInAlert.append(record)
                     lastErr = .illegalArgument
@@ -428,7 +497,7 @@ enum PhysicalDisplays {
         )
     }
 
-    /// 按记录重新启用物理屏；全部解决后删除记录。若内建屏遇到 1001，保留告警记录并停止死循环重试。可在任意进程调用
+    /// 按记录重新启用物理屏；全部解决后删除记录。若内建屏或旧版未知离线标记遇到 1001，保留告警记录并停止死循环重试。须在后台队列或 CLI 进程调用
     @discardableResult
     static func restore(
         reason: String,
@@ -443,10 +512,21 @@ enum PhysicalDisplays {
             activeIds: Set(activeDisplays()),
             retryAlertedBuiltIn: retryAlertedBuiltIn,
             enableBatch: { batch in
-                applyDisplayConfig { cfg in batch.forEach { _ = setEnabled(cfg, $0, true) } }
+                applyCheckedDisplayConfig { cfg in
+                    for id in batch {
+                        let e = setEnabled(cfg, id, true)
+                        if e != .success { return e }
+                    }
+                    return .success
+                }
             },
             enableSingle: { id in
-                applyDisplayConfig { cfg in _ = setEnabled(cfg, id, true) }
+                applyCheckedDisplayConfig { cfg in
+                    setEnabled(cfg, id, true)
+                }
+            },
+            verifyOnlineAfterBatch: {
+                Set(onlineDisplays()).union(activeDisplays())
             }
         )
 

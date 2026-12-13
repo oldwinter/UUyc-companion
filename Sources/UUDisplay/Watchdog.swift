@@ -7,6 +7,7 @@
 //   - 心跳记录单调时钟 systemUptime（兼容旧版 pid:connected 格式），免疫系统时间跳变
 //   - 检测 sleep 期间壁钟跳变（> interval + 4s，系统休眠/DarkWake 唤醒），自动重置超时计数并给予唤醒宽限
 import CoreGraphics
+import Darwin
 import Foundation
 import ServiceManagement
 
@@ -15,21 +16,38 @@ struct HeartbeatReading: Equatable {
     let connected: Bool
     let uptime: TimeInterval?
     let age: TimeInterval
+    let startTime: UInt64?
+
+    init(pid: pid_t, connected: Bool, uptime: TimeInterval?, age: TimeInterval, startTime: UInt64? = nil) {
+        self.pid = pid
+        self.connected = connected
+        self.uptime = uptime
+        self.age = age
+        self.startTime = startTime
+    }
 }
 
 enum Heartbeat {
     static let appURL = ConfigStore.dir.appendingPathComponent("heartbeat-app")
     static let watchdogURL = ConfigStore.dir.appendingPathComponent("heartbeat-watchdog")
 
-    static func format(pid: pid_t = getpid(), connected: Bool = false, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String {
-        String(format: "%d:%d:%.2f", pid, connected ? 1 : 0, uptime)
+    static func format(
+        pid: pid_t = getpid(),
+        connected: Bool = false,
+        uptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        startTime: UInt64? = Watchdog.processStartTime(for: getpid())
+    ) -> String {
+        if let startTime {
+            return String(format: "%d:%d:%.2f:%llu", pid, connected ? 1 : 0, uptime, startTime)
+        }
+        return String(format: "%d:%d:%.2f", pid, connected ? 1 : 0, uptime)
     }
 
     static func beat(_ url: URL, connected: Bool = false, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         try? format(pid: getpid(), connected: connected, uptime: uptime).write(to: url, atomically: true, encoding: .utf8)
     }
 
-    /// 解析心跳文本：兼容旧格式 `pid` / `pid:connected` 与新格式 `pid:connected:uptime`
+    /// 解析心跳文本：兼容旧格式 `pid` / `pid:connected` / `pid:connected:uptime` 与新版 `pid:connected:uptime:startSec`
     static func parse(
         _ raw: String,
         fileMtime: Date,
@@ -42,6 +60,7 @@ enum Heartbeat {
         guard let pidPart = parts.first, let pid = pid_t(pidPart) else { return nil }
         let connected = parts.count > 1 ? (parts[1] == "1") : false
         let uptime: TimeInterval? = parts.count > 2 ? TimeInterval(parts[2]) : nil
+        let startTime: UInt64? = parts.count > 3 ? UInt64(parts[3]) : nil
 
         let mtimeAge = max(0, now.timeIntervalSince(fileMtime))
         let age: TimeInterval
@@ -51,7 +70,7 @@ enum Heartbeat {
         } else {
             age = mtimeAge
         }
-        return HeartbeatReading(pid: pid, connected: connected, uptime: uptime, age: age)
+        return HeartbeatReading(pid: pid, connected: connected, uptime: uptime, age: age, startTime: startTime)
     }
 
     static func read(_ url: URL, now: Date = Date(), currentUptime: TimeInterval? = ProcessInfo.processInfo.systemUptime) -> HeartbeatReading? {
@@ -189,8 +208,98 @@ enum Watchdog {
 
     private static let assumeUU = ProcessInfo.processInfo.environment["UUDISPLAY_WATCHDOG_ASSUME_UU"] == "1"
 
+    /// 通过 proc_pidpath 获取目标 PID 真实可执行路径（防 PID 复用误杀无关进程）
+    static func processPath(for pid: pid_t) -> String? {
+        guard pid > 1 else { return nil }
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard len > 0 else { return nil }
+        return String(cString: buffer)
+    }
+
+    /// 通过 proc_pidinfo(PROC_PIDTBSDINFO) 获取目标 PID 启动时间戳（秒）
+    static func processStartTime(for pid: pid_t) -> UInt64? {
+        guard pid > 1 else { return nil }
+        var info = proc_bsdinfo()
+        let expectedSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expectedSize)
+        guard rc == expectedSize else { return nil }
+        return info.pbi_start_tvsec
+    }
+
+    /// 推算与当前看门狗同 .app 包下的主程序路径（Contents/MacOS/UUDisplay）
+    static func expectedAppExecutablePath(watchdogPath: String? = Bundle.main.executablePath) -> String? {
+        guard let watchdogPath, !watchdogPath.isEmpty else { return nil }
+        let resolved = URL(fileURLWithPath: watchdogPath).standardizedFileURL.resolvingSymlinksInPath()
+        let dir = resolved.deletingLastPathComponent()
+        if dir.lastPathComponent == "MacOS" && dir.deletingLastPathComponent().lastPathComponent == "Contents" {
+            return dir.appendingPathComponent("UUDisplay").standardizedFileURL.path
+        }
+        return nil
+    }
+
+    /// 严格校验目标 PID 是否确为本应用 UUDisplay 主进程（排除自身/init/已退出/PID 复用进程）
+    static func isVerifiedUUDisplayProcess(
+        pid: pid_t,
+        expectedStartTime: UInt64? = nil,
+        currentPid: pid_t = getpid(),
+        expectedExecutablePath: String? = expectedAppExecutablePath(),
+        livenessCheck: (pid_t) -> Bool = { Darwin.kill($0, 0) == 0 },
+        pathLookup: (pid_t) -> String? = processPath,
+        startTimeLookup: (pid_t) -> UInt64? = processStartTime
+    ) -> Bool {
+        guard pid > 1, pid != currentPid else { return false }
+        guard livenessCheck(pid) else { return false }
+        guard let rawPath = pathLookup(pid), !rawPath.isEmpty else { return false }
+
+        let resolvedTarget = URL(fileURLWithPath: rawPath).standardizedFileURL.resolvingSymlinksInPath()
+        if let expectedExecutablePath, !expectedExecutablePath.isEmpty {
+            let resolvedExpected = URL(fileURLWithPath: expectedExecutablePath).standardizedFileURL.resolvingSymlinksInPath()
+            guard resolvedTarget.path == resolvedExpected.path else { return false }
+        } else {
+            // 非 .app 调试运行模式：要求可执行文件名为 UUDisplay（绝不匹配 UUDisplayWatchdog 或其他进程）
+            guard resolvedTarget.lastPathComponent == "UUDisplay" else { return false }
+        }
+
+        if let expectedStartTime {
+            guard let actualStartTime = startTimeLookup(pid) else { return false }
+            let diff = actualStartTime >= expectedStartTime ? (actualStartTime - expectedStartTime) : (expectedStartTime - actualStartTime)
+            guard diff <= 1 else { return false }
+        }
+        return true
+    }
+
+    /// 经进程身份二次校验后再发送 SIGKILL；若 PID 已被复用或非 UUDisplay，拒绝杀进程并返回 false
+    @discardableResult
+    static func safeKillTarget(
+        pid: pid_t,
+        expectedStartTime: UInt64? = nil,
+        currentPid: pid_t = getpid(),
+        expectedExecutablePath: String? = expectedAppExecutablePath(),
+        livenessCheck: (pid_t) -> Bool = { Darwin.kill($0, 0) == 0 },
+        pathLookup: (pid_t) -> String? = processPath,
+        startTimeLookup: (pid_t) -> UInt64? = processStartTime,
+        killFn: (pid_t, Int32) -> Int32 = Darwin.kill
+    ) -> Bool {
+        guard isVerifiedUUDisplayProcess(
+            pid: pid,
+            expectedStartTime: expectedStartTime,
+            currentPid: currentPid,
+            expectedExecutablePath: expectedExecutablePath,
+            livenessCheck: livenessCheck,
+            pathLookup: pathLookup,
+            startTimeLookup: startTimeLookup
+        ) else {
+            Log.info("[看门狗] PID=\(pid) 未通过 UUDisplay 进程身份校验（疑似 PID 复用），拒绝 SIGKILL 并直接走兜底恢复")
+            return false
+        }
+        _ = killFn(pid, SIGKILL)
+        return true
+    }
+
     static func run() -> Never {
         try? FileManager.default.createDirectory(at: ConfigStore.dir, withIntermediateDirectories: true)
+        let expectedAppPath = expectedAppExecutablePath()
         Log.info("[看门狗] 启动 pid=\(getpid())（appMaxAge=\(Int(appMaxAge))s, 连续超时阈值=\(consecutiveTimeoutThreshold)）")
         var evaluator = WatchdogEvaluator()
         while true {
@@ -204,7 +313,14 @@ enum Watchdog {
                 }
 
                 let hb = Heartbeat.read(Heartbeat.appURL, now: now)
-                let appExists = hb.map { kill($0.pid, 0) == 0 } ?? false
+                // 仅当目标 PID 经 proc_pidpath + 启动时间校验确为 UUDisplay 主进程时才视作存活
+                let appExists = hb.map {
+                    isVerifiedUUDisplayProcess(
+                        pid: $0.pid,
+                        expectedStartTime: $0.startTime,
+                        expectedExecutablePath: expectedAppPath
+                    )
+                } ?? false
                 let uuSignal = assumeUU || UUMonitor.overlayPresent() || UUPowerAssertion.uuServerHasDisplayAssertion()
 
                 let action = evaluator.evaluate(
@@ -216,8 +332,12 @@ enum Watchdog {
                 )
 
                 if let pid = action.killPid {
-                    Log.info("[看门狗] 主程序连续心跳超时（age=\(Int(hb?.age ?? 0))s），强制结束 pid=\(pid)")
-                    kill(pid, SIGKILL)
+                    Log.info("[看门狗] 主程序连续心跳超时（age=\(Int(hb?.age ?? 0))s），校验进程身份后结束 pid=\(pid)")
+                    _ = safeKillTarget(
+                        pid: pid,
+                        expectedStartTime: hb?.startTime,
+                        expectedExecutablePath: expectedAppPath
+                    )
                 }
                 if let reason = action.restoreReason {
                     // 先恢复内建屏亮度，再恢复被禁用的物理屏

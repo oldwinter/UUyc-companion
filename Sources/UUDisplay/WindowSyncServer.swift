@@ -1,8 +1,9 @@
 // 局域网 / Tailscale 窗口尺寸同步内置轻量 HTTP 服务（基于 Apple 原生 Network.framework NWListener，零外部依赖）
 // 安全边界：
-//   - 默认关闭；开启后默认仅监听 127.0.0.1:18421，需显式开启 windowSyncBindAll 才监听 0.0.0.0
-//   - 32 字节高熵随机 Bearer Token 独立保存在 ~/Library/Application Support/UUDisplay/window-sync-token（0600），绝不写日志
-//   - 常量时间 Token 校验、请求总大小上限 16KB、连接读超时 3 秒、严格尺寸区间校验与偶数对齐
+//   - 默认关闭；开启后默认仅监听 127.0.0.1:18421，需显式开启 windowSyncBindAll 才监听 0.0.0.0（仅限可信局域网/Tailscale）
+//   - 32 字节高熵随机 Bearer Token 独立保存在 ~/Library/Application Support/UUDisplay/window-sync-token（POSIX O_CREAT|O_EXCL 0600 原子写入，绝不写日志）
+//   - 常量时间 Token 校验、请求总大小上限 16KB、连接读超时 3 秒、并发连接上限 16、严格尺寸区间校验与偶数对齐
+import Darwin
 import Foundation
 import Network
 import Security
@@ -25,23 +26,61 @@ enum WindowSyncTokenStore {
         return trimmed.count >= 32 ? trimmed : nil
     }
 
+    /// 原子 0600 写入：使用 POSIX open(O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, 0o600) 创建同目录临时文件后 rename 替换，
+    /// 彻底消除先 0644 落盘再 chmod 的竞态暴露窗口。
     @discardableResult
     static func save(_ token: String, to url: URL = defaultURL) -> Bool {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard let data = (token + "\n").data(using: .utf8) else { return false }
+        let dir = url.deletingLastPathComponent()
         do {
-            try data.write(to: url, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: url.path)
-            return true
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         } catch {
             return false
         }
+        guard let data = (token + "\n").data(using: .utf8) else { return false }
+
+        let tmpURL = dir.appendingPathComponent(".window-sync-token.\(UUID().uuidString).tmp")
+        let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW
+        let fd = Darwin.open(tmpURL.path, flags, mode_t(0o600))
+        guard fd >= 0 else { return false }
+
+        // 显式 fchmod 兜底（抵御异常 umask）
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+
+        var writeOK = true
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { writeOK = false; return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    writeOK = false
+                    break
+                }
+            }
+        }
+        if writeOK {
+            _ = Darwin.fsync(fd)
+        }
+        let closeRC = Darwin.close(fd)
+        guard writeOK && closeRC == 0 else {
+            _ = Darwin.unlink(tmpURL.path)
+            return false
+        }
+        guard Darwin.rename(tmpURL.path, url.path) == 0 else {
+            _ = Darwin.unlink(tmpURL.path)
+            return false
+        }
+        return true
     }
 
     static func loadOrCreate(at url: URL = defaultURL) -> String {
         if let existing = load(from: url) {
-            // 确保权限收紧为 0600
-            try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: url.path)
+            // 收紧可能残留的旧权限为 0600
+            _ = Darwin.chmod(url.path, mode_t(0o600))
             return existing
         }
         let fresh = generateHexToken()
@@ -49,10 +88,10 @@ enum WindowSyncTokenStore {
         return fresh
     }
 
-    @discardableResult
-    static func reset(at url: URL = defaultURL) -> String {
+    /// 重新生成并原子落盘；写入失败返回 nil（调用方绝不覆盖内存中的旧有效 Token）
+    static func reset(at url: URL = defaultURL) -> String? {
         let fresh = generateHexToken()
-        _ = save(fresh, to: url)
+        guard save(fresh, to: url) else { return nil }
         return fresh
     }
 }
@@ -115,6 +154,7 @@ enum HTTPParseResult: Equatable {
 enum WindowSyncHTTP {
     static let maxRequestBytes = 16 * 1024
     static let readTimeoutSeconds: TimeInterval = 3.0
+    static let maxConcurrentConnections = 16
 
     /// 常量时间字符串比对，防时序侧信道泄露 Bearer Token
     static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
@@ -250,12 +290,18 @@ final class WindowSyncServer {
     private let queue = DispatchQueue(label: "uudisplay.window-sync-server")
     private let tokenURL: URL
     private let tokenLock = NSLock()
-    private var currentToken: String
+    private var cachedToken: String?
+    private let stateLock = NSLock()
     private var listener: NWListener?
-    private(set) var isRunning = false
-    private(set) var boundPort: UInt16?
-    private(set) var boundAllInterfaces = false
-    private(set) var lastError: String?
+    private var _isRunning = false
+    private var _boundPort: UInt16?
+    private var _boundAllInterfaces = false
+    private var _lastError: String?
+    /// 仅在 self.queue 上读写：限制并发连接数防止异常连接耗尽句柄
+    private var activeConnections = 0
+
+    let readTimeoutSeconds: TimeInterval
+    let maxConcurrentConnections: Int
 
     var onStateChange: (() -> Void)?
     /// 主线程回调：读取当前运行状态（绝不包含 token）
@@ -263,44 +309,81 @@ final class WindowSyncServer {
     /// 主线程回调：应用窗口尺寸并返回生效结果
     var fitWindowHandler: ((FitWindowRequest, Int, Int, Bool) -> FitWindowResponse)?
 
-    init(tokenURL: URL = WindowSyncTokenStore.defaultURL) {
+    init(
+        tokenURL: URL = WindowSyncTokenStore.defaultURL,
+        readTimeoutSeconds: TimeInterval = WindowSyncHTTP.readTimeoutSeconds,
+        maxConcurrentConnections: Int = WindowSyncHTTP.maxConcurrentConnections
+    ) {
         self.tokenURL = tokenURL
-        self.currentToken = WindowSyncTokenStore.loadOrCreate(at: tokenURL)
+        self.readTimeoutSeconds = readTimeoutSeconds
+        self.maxConcurrentConnections = max(1, maxConcurrentConnections)
     }
 
+    var isRunning: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _isRunning
+    }
+
+    var boundPort: UInt16? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _boundPort
+    }
+
+    var boundAllInterfaces: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _boundAllInterfaces
+    }
+
+    var lastError: String? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _lastError
+    }
+
+    /// 懒加载 Token（仅在真正读取或启动服务时才创建/访问磁盘文件，避免离线渲染或未启用服务时提前落盘）
     var token: String {
         tokenLock.lock()
         defer { tokenLock.unlock() }
-        return currentToken
+        if let cachedToken { return cachedToken }
+        let loaded = WindowSyncTokenStore.loadOrCreate(at: tokenURL)
+        cachedToken = loaded
+        return loaded
     }
 
+    /// 重置 Token：仅在磁盘原子 0600 写入成功后才更新内存值；写入失败返回 nil 且保留旧有效 Token
     @discardableResult
-    func resetToken() -> String {
-        let fresh = WindowSyncTokenStore.reset(at: tokenURL)
+    func resetToken() -> String? {
+        guard let fresh = WindowSyncTokenStore.reset(at: tokenURL) else {
+            Log.info("⚠️ 重置窗口同步服务 Token 落盘失败，保留原 Token 不变")
+            return nil
+        }
         tokenLock.lock()
-        currentToken = fresh
+        cachedToken = fresh
         tokenLock.unlock()
         Log.info("已重置窗口尺寸同步服务 Bearer Token")
         return fresh
     }
 
     func start(port: UInt16, bindAll: Bool, onReady: ((UInt16?) -> Void)? = nil) {
+        // 确保启动服务前 Token 已就绪
+        _ = token
         stop()
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
             let nwListener: NWListener
+            let nwPort: NWEndpoint.Port = (port == 0) ? .any : (NWEndpoint.Port(rawValue: port) ?? .any)
             if bindAll {
-                let nwPort: NWEndpoint.Port = (port == 0) ? .any : (NWEndpoint.Port(rawValue: port) ?? .any)
                 nwListener = try NWListener(using: params, on: nwPort)
             } else {
-                let nwPort: NWEndpoint.Port = (port == 0) ? .any : (NWEndpoint.Port(rawValue: port) ?? .any)
                 params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
                 nwListener = try NWListener(using: params)
             }
 
-            boundAllInterfaces = bindAll
-            lastError = nil
+            stateLock.lock()
+            _boundAllInterfaces = bindAll
+            _lastError = nil
+            listener = nwListener
+            stateLock.unlock()
 
             var readyFired = false
             nwListener.stateUpdateHandler = { [weak self] state in
@@ -308,9 +391,15 @@ final class WindowSyncServer {
                 switch state {
                 case .ready:
                     let actualPort = nwListener.port?.rawValue
-                    self.isRunning = true
-                    self.boundPort = actualPort
-                    self.lastError = nil
+                    self.stateLock.lock()
+                    let isCurrent = (self.listener === nwListener)
+                    if isCurrent {
+                        self._isRunning = true
+                        self._boundPort = actualPort
+                        self._lastError = nil
+                    }
+                    self.stateLock.unlock()
+                    guard isCurrent else { return }
                     let hostText = bindAll ? "0.0.0.0" : "127.0.0.1"
                     Log.info("✅ 窗口尺寸同步服务已监听 \(hostText):\(actualPort ?? port)")
                     if !readyFired {
@@ -318,20 +407,37 @@ final class WindowSyncServer {
                         onReady?(actualPort)
                     }
                     DispatchQueue.main.async { self.onStateChange?() }
+
                 case .failed(let err):
-                    self.isRunning = false
-                    self.boundPort = nil
-                    self.lastError = err.localizedDescription
+                    nwListener.stateUpdateHandler = nil
+                    nwListener.newConnectionHandler = nil
+                    nwListener.cancel()
+                    self.stateLock.lock()
+                    let isCurrent = (self.listener === nwListener)
+                    if isCurrent {
+                        self.listener = nil
+                        self._isRunning = false
+                        self._boundPort = nil
+                        self._lastError = err.localizedDescription
+                    }
+                    self.stateLock.unlock()
                     Log.info("⚠️ 窗口尺寸同步服务启动失败：\(err.localizedDescription)")
                     if !readyFired {
                         readyFired = true
                         onReady?(nil)
                     }
                     DispatchQueue.main.async { self.onStateChange?() }
+
                 case .cancelled:
-                    self.isRunning = false
-                    self.boundPort = nil
+                    self.stateLock.lock()
+                    if self.listener === nwListener {
+                        self.listener = nil
+                        self._isRunning = false
+                        self._boundPort = nil
+                    }
+                    self.stateLock.unlock()
                     DispatchQueue.main.async { self.onStateChange?() }
+
                 default:
                     break
                 }
@@ -341,12 +447,14 @@ final class WindowSyncServer {
                 self?.handleConnection(conn)
             }
 
-            listener = nwListener
             nwListener.start(queue: queue)
         } catch {
-            isRunning = false
-            boundPort = nil
-            lastError = error.localizedDescription
+            stateLock.lock()
+            listener = nil
+            _isRunning = false
+            _boundPort = nil
+            _lastError = error.localizedDescription
+            stateLock.unlock()
             Log.info("⚠️ 创建窗口尺寸同步服务失败：\(error.localizedDescription)")
             onReady?(nil)
             DispatchQueue.main.async { self.onStateChange?() }
@@ -354,60 +462,96 @@ final class WindowSyncServer {
     }
 
     func stop() {
-        listener?.stateUpdateHandler = nil
-        listener?.newConnectionHandler = nil
-        listener?.cancel()
+        stateLock.lock()
+        let old = listener
         listener = nil
-        isRunning = false
-        boundPort = nil
+        _isRunning = false
+        _boundPort = nil
+        stateLock.unlock()
+
+        old?.stateUpdateHandler = nil
+        old?.newConnectionHandler = nil
+        old?.cancel()
         DispatchQueue.main.async { [weak self] in self?.onStateChange?() }
     }
 
+    /// 必须在 self.queue 上调用（NWListener.newConnectionHandler 运行在 self.queue）
     private func handleConnection(_ connection: NWConnection) {
-        var buffer = Data()
-        var responded = false
+        if activeConnections >= maxConcurrentConnections {
+            connection.start(queue: queue)
+            let busyResp = WindowSyncHTTP.errorResponse(status: 503, reason: "Service Unavailable", code: "too_many_connections")
+            connection.send(content: busyResp, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            return
+        }
 
-        let timeoutItem = DispatchWorkItem { [weak connection] in
+        activeConnections += 1
+        var buffer = Data()
+        // 以下状态全部严格限定在 self.queue 单线程串行访问，彻底消除跨线程数据竞争与双发响应
+        var responded = false
+        var slotReleased = false
+
+        func releaseSlotOnQueue() {
+            if !slotReleased {
+                slotReleased = true
+                activeConnections = max(0, activeConnections - 1)
+            }
+        }
+
+        let timeoutItem = DispatchWorkItem { [weak self, weak connection] in
+            guard let self else { return }
             guard !responded else { return }
             responded = true
             let resp = WindowSyncHTTP.errorResponse(status: 408, reason: "Request Timeout", code: "timeout")
             connection?.send(content: resp, completion: .contentProcessed { _ in
                 connection?.cancel()
+                self.queue.async { releaseSlotOnQueue() }
             })
         }
-        queue.asyncAfter(deadline: .now() + WindowSyncHTTP.readTimeoutSeconds, execute: timeoutItem)
+        queue.asyncAfter(deadline: .now() + readTimeoutSeconds, execute: timeoutItem)
 
-        func finish(with data: Data) {
+        func finishOnQueue(with data: Data) {
             guard !responded else { return }
             responded = true
             timeoutItem.cancel()
-            connection.send(content: data, completion: .contentProcessed { _ in
+            connection.send(content: data, completion: .contentProcessed { [weak self] _ in
                 connection.cancel()
+                self?.queue.async { releaseSlotOnQueue() }
             })
+        }
+
+        /// 线程安全应答闭包：无论调用方位于主线程还是其他线程，一律切回 self.queue 串行校验 responded 与发送
+        let safeReply: (Data) -> Void = { [weak self] data in
+            self?.queue.async {
+                finishOnQueue(with: data)
+            }
         }
 
         func receiveNext() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] chunk, _, isComplete, error in
-                guard let self, !responded else { return }
+                guard let self else { return }
+                guard !responded else { return }
                 if let chunk, !chunk.isEmpty {
                     buffer.append(chunk)
                 }
 
                 switch WindowSyncHTTP.parseRequest(from: buffer) {
                 case .payloadTooLarge:
-                    finish(with: WindowSyncHTTP.errorResponse(status: 413, reason: "Payload Too Large", code: "payload_too_large"))
+                    finishOnQueue(with: WindowSyncHTTP.errorResponse(status: 413, reason: "Payload Too Large", code: "payload_too_large"))
                     return
                 case .badRequest(let detail):
-                    finish(with: WindowSyncHTTP.errorResponse(status: 400, reason: "Bad Request", code: "bad_request", detail: detail))
+                    finishOnQueue(with: WindowSyncHTTP.errorResponse(status: 400, reason: "Bad Request", code: "bad_request", detail: detail))
                     return
                 case .complete(let req):
-                    self.route(req, reply: finish)
+                    self.route(req, reply: safeReply)
                     return
                 case .incomplete:
                     if isComplete || error != nil {
                         responded = true
                         timeoutItem.cancel()
                         connection.cancel()
+                        releaseSlotOnQueue()
                     } else {
                         receiveNext()
                     }

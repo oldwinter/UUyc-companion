@@ -387,7 +387,14 @@ final class WindowCalibratorController {
     private var panel: NSPanel?
     private var overlayWindow: NSWindow?
     private var model: WindowCalibratorModel?
+    private var closeObserver: NSObjectProtocol?
     private weak var coordinator: Coordinator?
+
+    deinit {
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+        }
+    }
 
     var isVisible: Bool { panel != nil }
 
@@ -459,8 +466,10 @@ final class WindowCalibratorController {
         p.setContentSize(hosting.view.fittingSize)
         positionPanel(p, targetDisplayID: coordinator.display.activeDisplayID)
 
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: p, queue: .main) { [weak self] _ in
+        removeCloseObserver()
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: p, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.removeCloseObserver()
                 self?.cleanupOverlayOnly()
                 self?.panel = nil
                 self?.model = nil
@@ -483,10 +492,18 @@ final class WindowCalibratorController {
     }
 
     func close() {
+        removeCloseObserver()
         cleanupOverlayOnly()
         panel?.close()
         panel = nil
         model = nil
+    }
+
+    private func removeCloseObserver() {
+        if let obs = closeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            closeObserver = nil
+        }
     }
 
     private func cleanupOverlayOnly() {

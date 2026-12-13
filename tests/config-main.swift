@@ -210,7 +210,7 @@ import Foundation
         targetMac.windowSyncPort = 18421
 
         let decodedPortable = try! JSONDecoder().decode(PortableProfile.self, from: encodedData)
-        targetMac.applyPortableProfile(decodedPortable)
+        try! targetMac.applyPortableProfile(decodedPortable)
         precondition(targetMac.devices.count == 2)
         precondition(targetMac.rememberedChoice(for: "Desktop PC")?.width == 2560)
         precondition(targetMac.savedSlots(for: "Desktop PC").count == 1)
@@ -224,6 +224,62 @@ import Foundation
         precondition(targetMac.isWindowSyncEnabled == false)
         precondition(targetMac.shouldWindowSyncBindAll == false)
         precondition(targetMac.effectiveWindowSyncPort == 18421)
+
+        // 10b. P1-5 回归测试：PortableProfile 重名设备/重名槽位/越界尺寸清洗 + schemaVersion 校验 + mergeValidDevices 重名防崩溃
+        let badSchema = PortableProfile(schemaVersion: 99, devices: [], lastUsedByDevice: [:], savedSlotsByDevice: [:], customQuickSpecs: [])
+        do {
+            try targetMac.applyPortableProfile(badSchema)
+            preconditionFailure("不支持的 schemaVersion=99 必须抛出错误")
+        } catch let err as PortableProfileError {
+            precondition(err == .unsupportedSchemaVersion(99))
+        } catch {
+            preconditionFailure("应抛出 PortableProfileError，实际 \(error)")
+        }
+
+        let dirtyProfile = PortableProfile(
+            schemaVersion: 1,
+            devices: [
+                DeviceConfig(name: "DupPad", kind: .tablet, width: 100, height: 100, hiDPI: true),
+                DeviceConfig(name: "DupPad", kind: .tablet, width: 2360, height: 1640, hiDPI: true),
+                DeviceConfig(name: "BadSize", kind: .phone, width: 99999, height: 10, hiDPI: true),
+            ],
+            lastUsedByDevice: [
+                "DupPad": .custom(width: 2360, height: 1640, hiDPI: true, label: "OK"),
+                "BadMem": RememberedDisplayChoice(mode: .custom, width: 50, height: 50, hiDPI: true, label: "Invalid", slotName: nil, updatedAt: Date()),
+            ],
+            savedSlotsByDevice: [
+                "DupPad": [
+                    NamedDisplaySlot(name: "半屏", width: 1200, height: 1200, hiDPI: true),
+                    NamedDisplaySlot(name: "半屏", width: 1440, height: 1600, hiDPI: true),
+                    NamedDisplaySlot(name: "越界", width: 10, height: 10, hiDPI: true),
+                ],
+            ],
+            customQuickSpecs: [
+                CustomQuickSpec(title: "1080p", width: 1920, height: 1080, hiDPI: false),
+                CustomQuickSpec(title: "1080p", width: 2560, height: 1440, hiDPI: false),
+                CustomQuickSpec(title: "非法", width: 50, height: 50, hiDPI: false),
+            ]
+        )
+        var sanitizedTarget = AppConfig()
+        try! sanitizedTarget.applyPortableProfile(dirtyProfile)
+        precondition(sanitizedTarget.devices.count == 2, "重名设备应去重为 2 条")
+        precondition(sanitizedTarget.devices.first(where: { $0.name == "DupPad" })?.width == 2360)
+        precondition(sanitizedTarget.devices.first(where: { $0.name == "BadSize" })?.width == 0, "越界非零尺寸应归零清洗")
+        precondition(sanitizedTarget.rememberedChoice(for: "BadMem") == nil, "非法记忆尺寸应过滤")
+        precondition(sanitizedTarget.savedSlots(for: "DupPad").count == 1 && sanitizedTarget.savedSlots(for: "DupPad")[0].width == 1440)
+        precondition(sanitizedTarget.effectiveQuickSpecs.count == 1 && sanitizedTarget.effectiveQuickSpecs[0].width == 2560)
+
+        // mergeValidDevices 在 previous / edited 存在重名设备时绝不崩溃
+        let dupPrev = [
+            DeviceConfig(name: "Same", kind: .tablet, width: 1920, height: 1080, hiDPI: false),
+            DeviceConfig(name: "Same", kind: .tablet, width: 2560, height: 1440, hiDPI: true),
+        ]
+        let dupEdited = [
+            DeviceConfig(name: "Same", kind: .tablet, width: 12, height: 0, hiDPI: true),
+            DeviceConfig(name: "Same", kind: .tablet, width: 2360, height: 1640, hiDPI: true),
+        ]
+        let dedupMerged = ConfigStore.mergeValidDevices(edited: dupEdited, previous: dupPrev)
+        precondition(dedupMerged.count == 1 && dedupMerged[0].width == 2360)
 
         // 11. 断线复用宽限期状态机测试（宽限内同规格复用 vs 不同规格切换 vs 超时销毁）
         var grace = DisconnectGraceState()

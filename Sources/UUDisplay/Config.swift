@@ -208,7 +208,11 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
     }
 
     var isRowValidForSave: Bool {
-        !isCustomModeSelected || hasSize || (width == 0 && height == 0)
+        // 仅当显式切到「不指定」（customEnabled == false）时放行；
+        // 其余（customEnabled == true 或旧记录 customEnabled == nil）仅允许全 0（未指定）或合法像素范围，
+        // 避免旧电脑行（customEnabled == nil）将宽改为 150 / 0 / 20000 时因 isCustomModeSelected 翻转为 false 而绕过校验落盘
+        if customEnabled == false { return true }
+        return hasSize || (width == 0 && height == 0)
     }
 
     var sizeLabel: String {
@@ -1205,7 +1209,45 @@ struct AppConfig: Codable, Equatable {
         return WindowFitSaveOutcome(ok: true, saved: recorded, remembered: recorded, device: devName, slotName: nil, errorCode: nil, errorMessage: nil)
     }
 
-    /// 将编辑后的设备列表合并写入配置，并同步清理已失效的 keepWarmDevice；返回是否发生实际变更
+    /// 按行增量合并 UI 编辑过的脏设备行到最新 `devices` 中（绝不用窗口旧快照整表覆盖 `devices`）：
+    /// 完整保留外部并发写入（如菜单栏一键保存）的其他设备；非法半途尺寸回退保留既有记录，不写入非法值也不误清 `keepWarmDevice`。
+    @discardableResult
+    mutating func mergeEditedDeviceRows(_ dirtyRows: [DeviceConfig]) -> Bool {
+        guard !dirtyRows.isEmpty else { return false }
+        var changed = false
+        for row in dirtyRows {
+            if let idx = devices.firstIndex(where: { $0.name == row.name }) {
+                let resolved = row.isRowValidForSave ? row : devices[idx]
+                if resolved != devices[idx] {
+                    devices[idx] = resolved
+                    changed = true
+                }
+            } else {
+                let resolved: DeviceConfig
+                if row.isRowValidForSave {
+                    resolved = row
+                } else {
+                    var cleared = row
+                    cleared.width = 0
+                    cleared.height = 0
+                    resolved = cleared
+                }
+                devices.append(resolved)
+                changed = true
+            }
+        }
+        if changed, let warm = keepWarmDevice, !warm.isEmpty {
+            let stillValid = devices.contains {
+                $0.name == warm && $0.shouldApplyStaticResolution
+            }
+            if !stillValid {
+                keepWarmDevice = nil
+            }
+        }
+        return changed
+    }
+
+    /// 将完整设备列表（如从 UU「全部设备」刷新）合并写入配置，并同步清理已失效的 keepWarmDevice；返回是否发生实际变更
     @discardableResult
     mutating func applyEditedDevices(_ edited: [DeviceConfig]) -> Bool {
         var changed = false
@@ -1214,13 +1256,12 @@ struct AppConfig: Codable, Equatable {
             devices = merged
             changed = true
         }
-        if let warm = keepWarmDevice, !warm.isEmpty {
+        if changed, let warm = keepWarmDevice, !warm.isEmpty {
             let stillValid = devices.contains {
                 $0.name == warm && $0.shouldApplyStaticResolution
             }
             if !stillValid {
                 keepWarmDevice = nil
-                changed = true
             }
         }
         return changed

@@ -829,34 +829,99 @@ import Foundation
         let roDiskCfg = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: roConfigURL))
         precondition(roDiskCfg.devices.first?.width == 2048, "磁盘文件应仍保持 2048")
 
-        // 20. 编辑设备行（1920→2160）与快捷规格/keepWarm 清理在单次原子 update 中合并提交，绝不丢失未落盘行编辑
+        // 20. 增量脏行合并（mergeEditedDeviceRows）保护并发新增设备 B，且严格拦截 customEnabled == nil 旧电脑行的非法尺寸
         let combinedURL = storeDir.appendingPathComponent("combined-edit-quickspec.json")
         let combinedStore = ConfigStore(url: combinedURL)
         precondition(combinedStore.update { cfg in
-            cfg.devices = [DeviceConfig(name: "WorkPC", kind: .computer, width: 1920, height: 1080, hiDPI: false, customEnabled: true)]
-            cfg.keepWarmDevice = "WorkPC"
+            cfg.devices = [DeviceConfig(name: "DeviceA", kind: .computer, width: 1920, height: 1080, hiDPI: false, customEnabled: true)]
+            cfg.keepWarmDevice = "DeviceA"
+            _ = cfg.recordChoice(.custom(width: 1920, height: 1080, hiDPI: false, label: "DeviceA"), for: "DeviceA")
         })
-        let editedRows = [DeviceConfig(name: "WorkPC", kind: .computer, width: 2160, height: 1440, hiDPI: true, customEnabled: true)]
-        let combinedOK = combinedStore.update { cfg in
-            cfg.applyEditedDevices(editedRows)
-            var list = cfg.effectiveQuickSpecs
-            list.append(CustomQuickSpec(title: "自定义3:2", width: 2160, height: 1440, hiDPI: true))
-            cfg.customQuickSpecs = list
-        }
-        precondition(combinedOK, "合并提交设备行编辑与快捷规格应落盘成功")
-        let combinedDisk = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: combinedURL))
-        precondition(combinedDisk.devices.first?.width == 2160 && combinedDisk.keepWarmDevice == "WorkPC",
-                     "磁盘应同时包含新编辑的 2160 宽度并保留有效 keepWarmDevice，实际 \(combinedDisk.devices)")
-        precondition(combinedDisk.effectiveQuickSpecs.contains(where: { $0.title == "自定义3:2" && $0.width == 2160 }),
-                     "磁盘应同时包含新增快捷规格")
+        // 模拟设置窗仅载入 [DeviceA] 后，后台 Coordinator.saveCurrentSpec 并发写入新设备 DeviceB（磁盘变为 [DeviceA, DeviceB]）
+        precondition(combinedStore.updateIf { cfg in
+            cfg.saveCurrentSpec(width: 2560, height: 1440, hiDPI: true, for: "DeviceB")
+        })
+        precondition(combinedStore.config.devices.map(\.name) == ["DeviceA", "DeviceB"])
 
-        // 将 keepWarmDevice 对应设备改为不指定分辨率时，applyEditedDevices 应在同一次原子写盘内清理失效的 keepWarmDevice
-        let disableWarmRows = [DeviceConfig(name: "WorkPC", kind: .computer, width: 2160, height: 1440, hiDPI: true, customEnabled: false)]
+        // 20a. 场景 1~4：无脏行编辑时执行「增/删/重置快捷规格」与「忘记 DeviceA」，均绝不覆盖并发写入的 DeviceB
+        let addedSpec = CustomQuickSpec(title: "自定义3:2", width: 2160, height: 1440, hiDPI: true)
         precondition(combinedStore.update { cfg in
-            _ = cfg.applyEditedDevices(disableWarmRows)
+            cfg.mergeEditedDeviceRows([])
+            var list = cfg.effectiveQuickSpecs
+            list.append(addedSpec)
+            cfg.customQuickSpecs = list
+        })
+        precondition(combinedStore.config.devices.map(\.name) == ["DeviceA", "DeviceB"], "新增快捷规格绝不能清掉并发设备 DeviceB")
+
+        precondition(combinedStore.update { cfg in
+            cfg.mergeEditedDeviceRows([])
+            var list = cfg.effectiveQuickSpecs
+            list.removeAll { $0.id == addedSpec.id }
+            cfg.customQuickSpecs = list.isEmpty ? nil : list
+        })
+        precondition(combinedStore.config.devices.map(\.name) == ["DeviceA", "DeviceB"], "删除快捷规格绝不能清掉并发设备 DeviceB")
+
+        precondition(combinedStore.update { cfg in
+            cfg.mergeEditedDeviceRows([])
+            cfg.customQuickSpecs = nil
+        })
+        precondition(combinedStore.config.devices.map(\.name) == ["DeviceA", "DeviceB"], "重置快捷规格绝不能清掉并发设备 DeviceB")
+
+        precondition(combinedStore.update { cfg in
+            cfg.mergeEditedDeviceRows([])
+            _ = cfg.forgetRememberedChoice(for: "DeviceA")
+        })
+        precondition(combinedStore.config.devices.map(\.name) == ["DeviceA", "DeviceB"] && combinedStore.config.rememberedChoice(for: "DeviceA") == nil,
+                     "忘记 DeviceA 记忆绝不能清掉并发设备 DeviceB")
+
+        // 20b. 场景 5：编辑 DeviceA 为 2160 后 0.8s 内新增快捷规格 -> 仅增量合并脏行 DeviceA(2160)，同时完整保留 DeviceB
+        let dirtyRowA = DeviceConfig(name: "DeviceA", kind: .computer, width: 2160, height: 1440, hiDPI: true, customEnabled: true)
+        precondition(combinedStore.update { cfg in
+            cfg.mergeEditedDeviceRows([dirtyRowA])
+            var list = cfg.effectiveQuickSpecs
+            list.append(addedSpec)
+            cfg.customQuickSpecs = list
+        })
+        let combinedDisk = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: combinedURL))
+        precondition(combinedDisk.devices.map(\.name) == ["DeviceA", "DeviceB"],
+                     "编辑 DeviceA 并添加快捷规格后必须同时保留 DeviceA 与并发设备 DeviceB，实际 \(combinedDisk.devices.map(\.name))")
+        precondition(combinedDisk.deviceConfig(named: "DeviceA")?.width == 2160 && combinedDisk.deviceConfig(named: "DeviceB")?.width == 2560,
+                     "DeviceA 应落盘为 2160 且 DeviceB 保持 2560")
+        precondition(combinedDisk.keepWarmDevice == "DeviceA")
+        precondition(combinedDisk.effectiveQuickSpecs.contains(where: { $0.title == "自定义3:2" && $0.width == 2160 }))
+
+        // 20c. 将 keepWarmDevice 对应设备改为显式不指定时，mergeEditedDeviceRows 在同一次原子写盘内清理失效的 keepWarmDevice
+        let disableWarmA = DeviceConfig(name: "DeviceA", kind: .computer, width: 2160, height: 1440, hiDPI: true, customEnabled: false)
+        precondition(combinedStore.update { cfg in
+            _ = cfg.mergeEditedDeviceRows([disableWarmA])
         })
         let prunedDisk = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: combinedURL))
-        precondition(prunedDisk.keepWarmDevice == nil, "失效的 keepWarmDevice 必须随设备列表编辑在同一次原子写盘内清空")
+        precondition(prunedDisk.keepWarmDevice == nil && prunedDisk.devices.map(\.name) == ["DeviceA", "DeviceB"],
+                     "失效的 keepWarmDevice 应被原子清空且保留并发设备 DeviceB")
+
+        // 20d. customEnabled == nil 的旧电脑行（1920×1080）改宽为非法值 150 / 0 / 20000 后提交：绝不写入非法宽，绝不清空 keepWarmDevice
+        let legacyRowURL = storeDir.appendingPathComponent("legacy-nil-custom-enabled.json")
+        let legacyRowStore = ConfigStore(url: legacyRowURL)
+        precondition(legacyRowStore.update { cfg in
+            cfg.devices = [DeviceConfig(name: "LegacyPC", kind: .computer, width: 1920, height: 1080, hiDPI: false, customEnabled: nil)]
+            cfg.keepWarmDevice = "LegacyPC"
+        })
+        for illegalWidth in [150, 0, 20000] {
+            let badRow = DeviceConfig(name: "LegacyPC", kind: .computer, width: illegalWidth, height: 1080, hiDPI: false, customEnabled: nil)
+            precondition(!badRow.isRowValidForSave, "customEnabled==nil 旧电脑行非法宽 \(illegalWidth)×1080 必须被 isRowValidForSave 拦截")
+            precondition(legacyRowStore.update { cfg in
+                cfg.mergeEditedDeviceRows([badRow])
+                var list = cfg.effectiveQuickSpecs
+                list.removeAll { $0.title == "Quick-\(illegalWidth)" }
+                list.append(CustomQuickSpec(title: "Quick-\(illegalWidth)", width: 2048, height: 1280, hiDPI: true))
+                cfg.customQuickSpecs = list
+            })
+            let diskAfterBad = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: legacyRowURL))
+            precondition(diskAfterBad.deviceConfig(named: "LegacyPC")?.width == 1920 && diskAfterBad.deviceConfig(named: "LegacyPC")?.height == 1080,
+                         "旧电脑行非法宽 \(illegalWidth) 绝不能写入磁盘，必须保留 1920×1080，实际 \(String(describing: diskAfterBad.deviceConfig(named: "LegacyPC")))")
+            precondition(diskAfterBad.keepWarmDevice == "LegacyPC",
+                         "旧电脑行非法宽 \(illegalWidth) 绝不能清空 keepWarmDevice，实际 \(String(describing: diskAfterBad.keepWarmDevice))")
+        }
 
         print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile strict validation, legacy v1 lossless load, DisconnectGraceState, ConfigStore atomic update/IO rollback, no-truncation prefix guard & slot-17 failure semantics")
     }

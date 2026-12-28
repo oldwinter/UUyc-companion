@@ -620,8 +620,101 @@ import Foundation
         }
         precondition(collidingImportRejected, "含规范化后碰撞键的便携配置导入必须显式拒绝")
         precondition(importStore.config == baselineBeforeImport, "碰撞导入被拒绝后内存与磁盘配置必须 100% 完好")
+
+        // 无效尺寸搭配超长(33字符)或纯控制符 slotName 的便携导入必须先校验拒绝，绝不覆盖清零既有 1/1/1 配置
+        let invalidSizeLongSlotPortable = PortableProfile(
+            schemaVersion: 1,
+            devices: [],
+            lastUsedByDevice: [
+                "BadClient": RememberedDisplayChoice(
+                    mode: .custom,
+                    width: 100,
+                    height: 100,
+                    hiDPI: true,
+                    label: "invalid",
+                    slotName: String(repeating: "槽", count: AppConfig.maxSlotNameLength + 1),
+                    updatedAt: Date()
+                )
+            ],
+            savedSlotsByDevice: [:],
+            customQuickSpecs: []
+        )
+        var badSizeLongSlotRejected = false
+        do {
+            try importStore.tryUpdate { try $0.applyPortableProfile(invalidSizeLongSlotPortable) }
+        } catch let err as PortableProfileError {
+            if case .invalidSlotName(_, _, .tooLong) = err { badSizeLongSlotRejected = true }
+        } catch {
+            preconditionFailure("应抛出 PortableProfileError.invalidSlotName(.tooLong)，实际 \(error)")
+        }
+        precondition(badSizeLongSlotRejected && importStore.config == baselineBeforeImport,
+                     "无效尺寸搭配 33 字符 slotName 导入必须被拒绝且原 1/1/1 配置纹丝不动")
+
+        let invalidSizeControlSlotPortable = PortableProfile(
+            schemaVersion: 1,
+            devices: [],
+            lastUsedByDevice: [
+                "BadClient": RememberedDisplayChoice(
+                    mode: .custom,
+                    width: 100,
+                    height: 100,
+                    hiDPI: true,
+                    label: "invalid",
+                    slotName: "\r\n\u{0007}",
+                    updatedAt: Date()
+                )
+            ],
+            savedSlotsByDevice: [:],
+            customQuickSpecs: []
+        )
+        var badSizeControlSlotRejected = false
+        do {
+            try importStore.tryUpdate { try $0.applyPortableProfile(invalidSizeControlSlotPortable) }
+        } catch let err as PortableProfileError {
+            if case .invalidSlotName(_, _, .empty) = err { badSizeControlSlotRejected = true }
+        } catch {
+            preconditionFailure("应抛出 PortableProfileError.invalidSlotName(.empty)，实际 \(error)")
+        }
+        precondition(badSizeControlSlotRejected && importStore.config == baselineBeforeImport,
+                     "无效尺寸搭配纯控制符 slotName 导入必须被拒绝且原 1/1/1 配置纹丝不动")
+
+        // 含 17 个槽位的便携导入必须显式拒绝报错，绝不静默丢弃第 17 槽
+        let seventeenSlots = (1...(AppConfig.maxSlotsPerDevice + 1)).map {
+            NamedDisplaySlot(name: "槽位\($0)", width: 1920, height: 1080, hiDPI: true)
+        }
+        let seventeenSlotPortable = PortableProfile(
+            schemaVersion: 1,
+            devices: [DeviceConfig(name: "FullPC", kind: .computer, width: 1920, height: 1080, hiDPI: false)],
+            lastUsedByDevice: [:],
+            savedSlotsByDevice: ["FullPC": seventeenSlots],
+            customQuickSpecs: []
+        )
+        var slot17ImportRejected = false
+        do {
+            try importStore.tryUpdate { try $0.applyPortableProfile(seventeenSlotPortable) }
+        } catch let err as PortableProfileError {
+            if case .slotLimitExceeded = err { slot17ImportRejected = true }
+        } catch {
+            preconditionFailure("应抛出 PortableProfileError.slotLimitExceeded，实际 \(error)")
+        }
+        precondition(slot17ImportRejected && importStore.config == baselineBeforeImport,
+                     "17 槽便携导入必须显式拒绝且不覆盖原配置")
+
         let diskAfterRejectedImport = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: importURL))
         precondition(diskAfterRejectedImport == baselineBeforeImport)
+
+        // 旧配置 devices 同时存在 `" PC "` 与 `"PC"` 时，迁移与 mergeValidDevices 保存绝不因改写重名丢行
+        var dualNameDevicesCfg = AppConfig()
+        dualNameDevicesCfg.devices = [
+            DeviceConfig(name: " PC ", kind: .computer, width: 1920, height: 1080, hiDPI: false),
+            DeviceConfig(name: "PC", kind: .computer, width: 2560, height: 1440, hiDPI: true),
+        ]
+        let migratedDual = dualNameDevicesCfg.migratedLegacyKeys()
+        precondition(migratedDual.devices.count == 2 && migratedDual.devices[0].name == " PC " && migratedDual.devices[1].name == "PC",
+                     "devices 同时存在规范化等价的两个不同原始名时不得改写碰撞")
+        let savedDual = ConfigStore.mergeValidDevices(edited: migratedDual.devices, previous: migratedDual.devices)
+        precondition(savedDual.count == 2 && savedDual[0].width == 1920 && savedDual[1].width == 2560,
+                     "后续 mergeValidDevices 保存不得丢失任一设备行")
 
         // 18. 遗留未规范化键 `" PC "` / `"PC"` 读写删统一，且满 16 槽更新含空白的旧槽位不会误触发 16 槽上限
         var splitKeyCfg = AppConfig()
@@ -682,6 +775,16 @@ import Foundation
         precondition(persistThrew, "只读目录落盘失败必须抛出 ConfigStoreError.persistFailed")
         precondition(roStore.config.devices.first?.width == 2048, "落盘失败后内存状态必须回滚为 2048，绝不与磁盘分裂")
         precondition(roStore.lastSaveError != nil)
+        // 非抛出 update / updateIf 在只读目录写盘失败回滚时也必须明确返回 false，绝不误报成功
+        let updateReturnedOK = roStore.update { cfg in cfg.devices[0].width = 2560 }
+        precondition(!updateReturnedOK && roStore.config.devices.first?.width == 2048,
+                     "update 写盘失败回滚时必须返回 false")
+        let updateIfReturnedOK = roStore.updateIf { cfg in
+            cfg.devices[0].width = 2560
+            return true
+        }
+        precondition(!updateIfReturnedOK && roStore.config.devices.first?.width == 2048,
+                     "updateIf 写盘失败回滚时必须返回 false 而绝不返回闭包中的 true")
         let roDiskCfg = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: roConfigURL))
         precondition(roDiskCfg.devices.first?.width == 2048, "磁盘文件应仍保持 2048")
 

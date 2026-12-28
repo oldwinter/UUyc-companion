@@ -465,7 +465,7 @@ final class Coordinator {
     private func rememberIfEnabled(width: Int, height: Int, hiDPI: Bool, label: String, slotName: String? = nil, forDevice explicitDevice: String? = nil) {
         guard let targetName = explicitDevice ?? controllerName, !targetName.isEmpty else { return }
         let choice = RememberedDisplayChoice.custom(width: width, height: height, hiDPI: hiDPI, label: label, slotName: slotName)
-        let saved = store.update { cfg -> Bool in
+        let saved = store.updateIf { cfg in
             guard cfg.shouldRememberLastResolution else { return false }
             return cfg.recordChoice(choice, for: targetName)
         }
@@ -566,7 +566,7 @@ final class Coordinator {
         graceState.cancel()
 
         if remember, let name = controllerName {
-            let saved = store.update { cfg -> Bool in
+            let saved = store.updateIf { cfg in
                 guard cfg.shouldRememberLastResolution else { return false }
                 return cfg.recordChoice(.noAdjust(), for: name)
             }
@@ -580,7 +580,7 @@ final class Coordinator {
 
     func forgetRememberedForCurrentDevice() {
         guard let name = controllerName else { return }
-        store.update { $0.forgetRememberedChoice(for: name) }
+        store.update { _ = $0.forgetRememberedChoice(for: name) }
         manualOverride = nil
         sessionNoAdjust = false
         Log.info("已忘记「\(name)」的上次分辨率记忆")

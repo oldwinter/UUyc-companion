@@ -524,6 +524,131 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
                          "退避后手动 restorePhysicalNow 必须能正常恢复物理屏")
         }
 
+        // 18e. removeFlag 发出瞬间 onlineDisplays 快照短暂滞后时，延迟复核重读最新状态并自动恢复物理与背光 1/1
+        do {
+            let physURL = tempDir.appendingPathComponent("p01e-phys.json")
+            let sessURL = tempDir.appendingPathComponent("p01e-sess.json")
+            let dimURL = tempDir.appendingPathComponent("p01e-dim.json")
+            var onlineIDs: [CGDirectDisplayID] = [9004]
+            var policyEnabled = false
+            var physicalRestoreCalls = 0
+            var brightnessRestoreCalls = 0
+
+            let lagDM = DisplayManager(physicalMarkerURL: physURL, sessionMarkerURL: sessURL, brightnessMarkerURL: dimURL)
+            lagDM.settleTimeScale = 0.02
+            lagDM.shouldDisablePhysical = { policyEnabled }
+            lagDM.shouldDimBuiltInDisplay = { policyEnabled }
+            lagDM.isRemoteSessionActive = { true }
+            lagDM.onlineDisplaysProvider = { onlineIDs }
+            lagDM.isMainDisplayProvider = { $0 == 9004 }
+            lagDM.promoteMainHandler = { _, _ in .success }
+            lagDM.virtualDisplayFactory = { _, _, _, _ in FakeVirtualDisplay(displayID: 9004) }
+            lagDM.physicalRestoreHandler = { _, url in
+                physicalRestoreCalls += 1
+                try? FileManager.default.removeItem(at: url)
+                return true
+            }
+            lagDM.brightnessRestoreHandler = { _, url in
+                brightnessRestoreCalls += 1
+                try? FileManager.default.removeItem(at: url)
+                return true
+            }
+
+            lagDM.create(testCfg)
+            let steadyDeadline = Date().addingTimeInterval(2.0)
+            while (!lagDM.isActive || lagDM.isBusy) && Date() < steadyDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: physURL)
+            try! JSONEncoder().encode([DimmedBuiltInRecord(displayID: 1, originalBrightness: 0.72, dimmedAt: Date())]).write(to: dimURL)
+            policyEnabled = true
+
+            // 模拟快照滞后：先触发 removeFlag，此时 onlineIDs 仍短暂包含 #9004；5ms 后才真正从 onlineIDs 消失
+            lagDM.handleDisplayReconfiguration(display: 9004, flags: [.removeFlag])
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            onlineIDs = []
+
+            let recoverDeadline = Date().addingTimeInterval(3.0)
+            while (lagDM.physicalOff || lagDM.builtInDimmed || lagDM.isActive || lagDM.isBusy) && Date() < recoverDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(brightnessRestoreCalls == 1 && !lagDM.builtInDimmed && physicalRestoreCalls == 1 && !lagDM.physicalOff && !lagDM.isActive && !lagDM.isBusy,
+                         "removeFlag 遇快照滞后时延迟复核必须自动完成 1/1 恢复，实际 bright=\(brightnessRestoreCalls), phys=\(physicalRestoreCalls)")
+        }
+
+        // 18f. remove() 路径与只读 disabled-displays.json 标记清理失败均严格受限于 3 次上限，绝不自旋或累加至 6 次
+        do {
+            let roPhysDir = tempDir.appendingPathComponent("ro-phys-dir")
+            try! FileManager.default.createDirectory(at: roPhysDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: roPhysDir.path) }
+            let roPhysURL = roPhysDir.appendingPathComponent("disabled-displays.json")
+            let sessURL = tempDir.appendingPathComponent("p01f-sess.json")
+            let dimURL = tempDir.appendingPathComponent("p01f-dim.json")
+            // 使用当前已活跃的真实 ID 验证 PhysicalDisplays.restore 在 toPersist.isEmpty 但只读目录 removeItem 失败时必须返回 false
+            let activeIDForRO = PhysicalDisplays.activeDisplays().first ?? 1
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: activeIDForRO, isBuiltIn: false, vendor: 0, model: 0, recoveryRequired: nil)]).write(to: roPhysURL)
+            try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o500)], ofItemAtPath: roPhysDir.path)
+
+            if PhysicalDisplays.available && PhysicalDisplays.activeDisplays().contains(activeIDForRO) {
+                let realRestoreOK = PhysicalDisplays.restore(reason: "只读目录物理标记清理失败测试", markerURL: roPhysURL)
+                precondition(!realRestoreOK, "disabled-displays.json 删除失败时 PhysicalDisplays.restore 必须返回 false")
+                precondition(FileManager.default.fileExists(atPath: roPhysURL.path))
+            }
+
+            // 模拟活跃虚拟屏稳态下存在只读物理标记后调用 remove()：
+            // 即使物理恢复返回 true 但磁盘只读标记未清除，也必须在 3 次内停止、释放虚拟屏、触发完成回调且 busy==false
+            var removeRestoreCalls = 0
+            var removeCompleted = false
+            var removeOnlineIDs: [CGDirectDisplayID] = []
+            let removePhysDir = tempDir.appendingPathComponent("ro-remove-phys-dir")
+            try! FileManager.default.createDirectory(at: removePhysDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: removePhysDir.path) }
+            let removePhysURL = removePhysDir.appendingPathComponent("disabled-displays.json")
+
+            let removeDM = DisplayManager(physicalMarkerURL: removePhysURL, sessionMarkerURL: sessURL, brightnessMarkerURL: dimURL)
+            removeDM.settleTimeScale = 0.005
+            removeDM.shouldDisablePhysical = { false }
+            removeDM.isRemoteSessionActive = { true }
+            removeDM.onlineDisplaysProvider = { removeOnlineIDs }
+            removeDM.isMainDisplayProvider = { $0 == 9003 }
+            removeDM.promoteMainHandler = { _, _ in .success }
+            removeDM.virtualDisplayFactory = { _, _, _, _ in
+                removeOnlineIDs = [9003]
+                return FakeVirtualDisplay(displayID: 9003)
+            }
+            removeDM.onVirtualDisplayChange = { id, _ in
+                if id == nil { removeOnlineIDs = [] }
+            }
+            removeDM.physicalRestoreHandler = { _, _ in
+                removeRestoreCalls += 1
+                // 故意模拟返回 true 但未删除只读标记，验证 DisplayManager 以 !physicalOff 判真并严格封顶 3 次
+                return true
+            }
+
+            removeDM.create(testCfg)
+            let upDeadline = Date().addingTimeInterval(2.0)
+            while (!removeDM.isActive || removeDM.isBusy) && Date() < upDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(removeDM.isActive && !removeDM.isBusy && removeRestoreCalls == 0)
+
+            // 稳态中落盘只读 disabled-displays.json，然后调用 remove()
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: removePhysURL)
+            try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o500)], ofItemAtPath: removePhysDir.path)
+            precondition(removeDM.physicalOff)
+
+            removeDM.remove { removeCompleted = true }
+            let rmDeadline = Date().addingTimeInterval(3.0)
+            while (!removeCompleted || removeDM.isBusy) && Date() < rmDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            precondition(removeCompleted && !removeDM.isActive && !removeDM.isBusy,
+                         "remove() 遇到只读标记清理失败必须释放虚拟屏、触发完成回调并退出 busy=true")
+            precondition(removeRestoreCalls == DisplayManager.maxPhysicalRestoreRetries,
+                         "remove() 路径物理恢复重试必须严格封顶 \(DisplayManager.maxPhysicalRestoreRetries) 次（绝不重置到 6 次或 8→16 自旋），实际 calls=\(removeRestoreCalls)")
+        }
+
         // 19. dimmed-builtin.json 删除/回滚 I/O 失败透传测试：只读目录下清理失败绝不能被静默吞错
         let roDir = tempDir.appendingPathComponent("ro-dim-dir")
         try! FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)

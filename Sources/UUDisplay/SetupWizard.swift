@@ -149,7 +149,7 @@ final class WizardModel: ObservableObject {
     }
 
     func forgetMemory(for deviceName: String) {
-        store.update { $0.forgetRememberedChoice(for: deviceName) }
+        store.update { _ = $0.forgetRememberedChoice(for: deviceName) }
         reloadMetadataFromStore()
         onSaved?()
     }

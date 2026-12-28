@@ -295,14 +295,26 @@ enum PhysicalDisplays {
     @discardableResult
     private static func saveRecords(_ records: [DisabledDisplayRecord], to url: URL) -> Bool {
         if records.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-            return true
+            guard FileManager.default.fileExists(atPath: url.path) else { return true }
+            do {
+                try FileManager.default.removeItem(at: url)
+                return true
+            } catch {
+                Log.info("❌ 清理 disabled-displays.json 失败：\(error.localizedDescription)")
+                return false
+            }
         }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? enc.encode(records) else { return false }
-        return (try? data.write(to: url, options: .atomic)) != nil
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try enc.encode(records)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            Log.info("❌ 写入 disabled-displays.json 失败：\(error.localizedDescription)")
+            return false
+        }
     }
 
     /// 先记账再禁用。自动过滤虚拟屏与无头占位屏；allowBuiltIn=false 时默认跳过内建屏。须在后台队列调用
@@ -532,7 +544,10 @@ enum PhysicalDisplays {
 
         let toPersist = (result.remaining + result.builtInRecoveryRequired).sorted { $0.id < $1.id }
         if toPersist.isEmpty {
-            try? FileManager.default.removeItem(at: markerURL)
+            guard saveRecords([], to: markerURL) else {
+                Log.info("❌ 物理屏已处理完成但清理 disabled-displays.json 失败（\(reason)），保留待恢复状态避免无限清零重试")
+                return false
+            }
             var parts: [String] = []
             if !result.restored.isEmpty { parts.append("已恢复 \(result.restored.map(\.id))") }
             if !result.alreadyActive.isEmpty { parts.append("已在线 \(result.alreadyActive.map(\.id))") }
@@ -543,7 +558,10 @@ enum PhysicalDisplays {
         }
 
         if toPersist != records {
-            _ = saveRecords(toPersist, to: markerURL)
+            guard saveRecords(toPersist, to: markerURL) else {
+                Log.info("❌ 更新 disabled-displays.json 失败（\(reason)），避免误报持久化成功")
+                return false
+            }
         }
 
         if !result.builtInRecoveryRequired.isEmpty {

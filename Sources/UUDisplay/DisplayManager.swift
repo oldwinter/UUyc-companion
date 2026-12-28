@@ -104,6 +104,10 @@ final class DisplayManager {
     /// 内建屏暗屏/还原失败（如合盖离线、屏休眠、亮度 API 不可用）后暂停重试，等屏幕唤醒或显示拓扑变化再试，彻底杜绝 0.4s 死循环
     private var dimPausedUntilWake = false
     private var brightnessRestorePausedUntilWake = false
+    /// 物理屏恢复连续失败达到上限后暂停自动重试并释放执行器，避免无限自旋卡死 busy=true（手动 restorePhysicalNow / 唤醒会重置）
+    private(set) var physicalRestorePausedUntilWake = false
+    private var postReleasePhysicalRetryUsed = false
+    static let maxPhysicalRestoreRetries = 3
     private let sleepGuard = DisplaySleepGuard()
     /// 本程序自身执行显示配置的时间窗口，期间忽略重配置回调防止重入
     private var internalReconfigUntil = Date.distantPast
@@ -121,6 +125,8 @@ final class DisplayManager {
 
     /// 内部可注入依赖（默认全走真实 CoreGraphics / DisplayServices，供状态机单测无副作用验证）
     var onlineDisplaysProvider: () -> [CGDirectDisplayID] = { PhysicalDisplays.onlineDisplays() }
+    var isMainDisplayProvider: (CGDirectDisplayID) -> Bool = { CGDisplayIsMain($0) != 0 }
+    var promoteMainHandler: ((CGDirectDisplayID, [CGDirectDisplayID]) -> CGError)?
     var virtualDisplayFactory: ((DeviceConfig, Int, Int, UInt32) -> (any VirtualDisplayHandle)?)?
     var physicalDisableHandler: ([CGDirectDisplayID], Bool, URL) -> CGError = { ids, allowBuiltIn, url in
         PhysicalDisplays.disable(ids, allowBuiltIn: allowBuiltIn, markerURL: url)
@@ -147,6 +153,7 @@ final class DisplayManager {
     }
 
     var isActive: Bool { vd != nil }
+    var isBusy: Bool { busy }
     var activeDisplayID: CGDirectDisplayID? { vd?.displayID }
     var physicalOff: Bool { PhysicalDisplays.hasRetryablePending(from: physicalMarkerURL) }
     var builtInRecoveryRequired: Bool { !PhysicalDisplays.builtInRecoveryAlerts(from: physicalMarkerURL).isEmpty }
@@ -226,22 +233,54 @@ final class DisplayManager {
         reconfigRegistered = false
     }
 
-    private func handleDisplayReconfiguration(display: CGDirectDisplayID, flags: CGDisplayChangeSummaryFlags) {
+    func handleDisplayReconfiguration(display: CGDirectDisplayID, flags: CGDisplayChangeSummaryFlags) {
         if flags.contains(.beginConfigurationFlag) { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            // 当物理屏重新上线/启用（例如合盖后重新开盖），解除亮度退避并触发一次恢复核验
+            // 当物理屏重新上线/启用（例如合盖后重新开盖），解除亮度与物理屏恢复退避并触发一次恢复核验
             if (flags.contains(.addFlag) || flags.contains(.enabledFlag)),
                !PhysicalDisplays.isVirtual(display),
                !PhysicalDisplays.isHeadlessPlaceholder(display) {
                 self.dimPausedUntilWake = false
                 self.brightnessRestorePausedUntilWake = false
-                if self.builtInDimmed || self.builtInRecoveryRequired {
+                self.physicalRestorePausedUntilWake = false
+                self.restoreFailCount = 0
+                if self.builtInDimmed || self.physicalOff || self.builtInRecoveryRequired {
                     self.pokeAfterWake()
                 }
             }
 
-            guard !flags.contains(.removeFlag) else { return }
+            // 稳态中已追踪的活跃虚拟屏被外部移除/掉线：立即放弃该实例并触发防黑屏自动恢复，绝不依赖后续 AX 轮询
+            if flags.contains(.removeFlag) || flags.contains(.disabledFlag) {
+                if let activeID = self.vd?.displayID, activeID == display {
+                    self.externalModeWorkItem?.cancel()
+                    self.externalModeWorkItem = nil
+                    let online = self.onlineDisplaysProvider()
+                    if !online.contains(display) {
+                        Log.info("⚠️ 检测到活跃虚拟屏 #\(display) 被移除/掉线，立即放弃该实例并触发防黑屏恢复")
+                        if let dropped = self.vd {
+                            self.broken.append(dropped)
+                        }
+                        self.vd = nil
+                        self.current = nil
+                        self.vdMaxSize = (0, 0)
+                        self.mainSet = false
+                        self.waitOnlineTries = 0
+                        self.failedCfg = self.desired
+                        self.physicalRestorePausedUntilWake = false
+                        self.restoreFailCount = 0
+                        self.brightnessRestorePausedUntilWake = false
+                        self.onVirtualDisplayChange?(nil, nil)
+                        self.kick()
+                    } else if self.physicalOff || self.builtInDimmed {
+                        self.kick()
+                    }
+                } else if (self.physicalOff || self.builtInDimmed) && self.vd == nil {
+                    self.kick()
+                }
+                return
+            }
+
             guard let activeID = self.vd?.displayID, activeID == display else { return }
             guard Date() >= self.internalReconfigUntil else { return }
 
@@ -302,6 +341,8 @@ final class DisplayManager {
         builtInSkipLogged = false
         dimPausedUntilWake = false
         brightnessRestorePausedUntilWake = false
+        physicalRestorePausedUntilWake = false
+        postReleasePhysicalRetryUsed = false
         kick()
     }
 
@@ -320,6 +361,8 @@ final class DisplayManager {
         builtInSkipLogged = false
         dimPausedUntilWake = false
         brightnessRestorePausedUntilWake = false
+        physicalRestorePausedUntilWake = false
+        postReleasePhysicalRetryUsed = false
         if let completion { shutdownCompletion = completion }
         kick()
     }
@@ -333,6 +376,7 @@ final class DisplayManager {
     func syncSessionState() {
         dimPausedUntilWake = false
         brightnessRestorePausedUntilWake = false
+        physicalRestorePausedUntilWake = false
         kick()
     }
 
@@ -355,6 +399,8 @@ final class DisplayManager {
     func pokeAfterWake() {
         dimPausedUntilWake = false
         brightnessRestorePausedUntilWake = false
+        physicalRestorePausedUntilWake = false
+        restoreFailCount = 0
         if builtInRecoveryRequired {
             let physicalURL = physicalMarkerURL
             let restorePhysical = physicalRestoreHandler
@@ -373,11 +419,13 @@ final class DisplayManager {
         }
     }
 
-    /// 快捷键 / 菜单 / 关闭开关：立即恢复物理屏与内建屏亮度，虚拟屏保留（无条件穿透 failedCfg 保护）
+    /// 快捷键 / 菜单 / 关闭开关：立即恢复物理屏与内建屏亮度，虚拟屏保留（无条件穿透 failedCfg 与退避保护）
     func restorePhysicalNow(override: Bool = true) {
         if override { physicalOverride = true }
         restoreFailCount = 0
         brightnessRestorePausedUntilWake = false
+        physicalRestorePausedUntilWake = false
+        postReleasePhysicalRetryUsed = false
         if busy {
             if builtInDimmed {
                 let brightnessURL = brightnessMarkerURL
@@ -406,6 +454,8 @@ final class DisplayManager {
         sleepWaitLogged = false
         dimPausedUntilWake = false
         brightnessRestorePausedUntilWake = false
+        physicalRestorePausedUntilWake = false
+        postReleasePhysicalRetryUsed = false
         if physicalOff || builtInDimmed || !savedStates.isEmpty {
             recovering = true
         }
@@ -454,6 +504,8 @@ final class DisplayManager {
         stateRestoreGaveUp = false
         dimPausedUntilWake = false
         brightnessRestorePausedUntilWake = false
+        physicalRestorePausedUntilWake = false
+        postReleasePhysicalRetryUsed = false
         Log.info("已手动清理残留恢复记录并重置保护状态")
         return (true, check.reason)
     }
@@ -573,9 +625,10 @@ final class DisplayManager {
         let disablePhysical = physicalDisableHandler
         let dimBrightness = brightnessDimHandler
         let getOnlineDisplays = onlineDisplaysProvider
+        let promoteMain = promoteMainHandler
 
         if wedged {
-            // 保护状态：优先恢复内建屏亮度与物理屏，其余全部停止
+            // 保护状态：优先恢复内建屏亮度与物理屏，其余全部停止（均受有界重试保护，绝不无限自旋）
             if builtInDimmed && !brightnessRestorePausedUntilWake {
                 return runCG(settle: 1.0, {
                     restoreBrightness("保护状态", brightnessURL) ? .success : .failure
@@ -584,10 +637,20 @@ final class DisplayManager {
                     self.onStateRefreshNeeded?()
                 })
             }
-            if physicalOff {
+            if physicalOff && !physicalRestorePausedUntilWake && restoreFailCount < DisplayManager.maxPhysicalRestoreRetries {
                 return runCG(settle: 3.0, {
                     restorePhysical("保护状态", physicalURL) ? .success : .failure
-                }, onDone: { _ in
+                }, onDone: { err in
+                    if err == .success {
+                        self.restoreFailCount = 0
+                        self.physicalRestorePausedUntilWake = false
+                    } else {
+                        self.restoreFailCount += 1
+                        if self.restoreFailCount >= DisplayManager.maxPhysicalRestoreRetries {
+                            self.physicalRestorePausedUntilWake = true
+                            Log.info("⚠️ 保护状态下恢复物理屏连续失败 \(self.restoreFailCount) 次，暂停自动重试并释放执行器")
+                        }
+                    }
                     self.onStateRefreshNeeded?()
                 })
             }
@@ -598,7 +661,7 @@ final class DisplayManager {
 
         // 防黑屏安全不变量（优先级高于 broken 释放等待、waitOnlineTries 与 failedCfg 提前返回）：
         // 只要存在已调暗的内建屏或已关闭的物理屏，且当前不应继续关闭/暗屏（含手动 restorePhysicalNow、远程结束或开关关闭）
-        // 或当前已无活跃虚拟屏（vd == nil，如虚拟屏 5 秒未上线移入 broken / failedCfg 命中 / 建屏失败），立即优先恢复！
+        // 或当前已无活跃虚拟屏（vd == nil，如虚拟屏 5 秒未上线移入 broken / 外部移除 / failedCfg 命中 / 建屏失败），立即优先恢复！
         let hasTarget = (desired != nil && !recovering)
         let wantOffNow = hasTarget && shouldDisablePhysical() && !physicalOverride
         let allowBuiltInNow = shouldAllowDisableBuiltIn()
@@ -625,9 +688,8 @@ final class DisplayManager {
             })
         }
 
-        if physicalOff && (!wantOffNow || !hasActiveVirtual) {
-            let allowPhysicalRetry = hasTarget || restoreFailCount < 3 || (vd == nil && retiring.isEmpty)
-            if allowPhysicalRetry {
+        if physicalOff && !physicalRestorePausedUntilWake && (!wantOffNow || !hasActiveVirtual) {
+            if restoreFailCount < DisplayManager.maxPhysicalRestoreRetries {
                 let reason: String
                 if !hasActiveVirtual && hasTarget {
                     reason = "虚拟屏不可用自动防黑屏恢复"
@@ -644,11 +706,18 @@ final class DisplayManager {
                 }, onDone: { err in
                     if err == .success {
                         self.restoreFailCount = 0
+                        self.physicalRestorePausedUntilWake = false
                     } else {
                         self.restoreFailCount += 1
+                        if self.restoreFailCount >= DisplayManager.maxPhysicalRestoreRetries {
+                            self.physicalRestorePausedUntilWake = true
+                            Log.info("⚠️ 恢复物理屏连续失败 \(self.restoreFailCount) 次，暂停自动重试并退出忙态（可按 ⌃⌥⌘9 手动恢复或唤醒后自动重试）")
+                        }
                     }
                     self.onStateRefreshNeeded?()
                 })
+            } else {
+                physicalRestorePausedUntilWake = true
             }
         }
 
@@ -673,8 +742,12 @@ final class DisplayManager {
                 mainSet = false
                 release(&all)
                 onVirtualDisplayChange?(nil, nil)
-                // 释放虚拟屏后重置一次物理屏失败计数，允许补试一次物理恢复
-                if physicalOff { restoreFailCount = 0 }
+                // 释放虚拟屏后最多允许重置一次物理恢复计数（防止无限自旋）
+                if physicalOff && !postReleasePhysicalRetryUsed {
+                    postReleasePhysicalRetryUsed = true
+                    restoreFailCount = 0
+                    physicalRestorePausedUntilWake = false
+                }
                 return finish(settle: 1.5)
             }
             if !savedStates.isEmpty && !stateRestoreGaveUp {
@@ -835,16 +908,21 @@ final class DisplayManager {
                     hasRealPhysicalDisplay: hasRealPhysical
                 )
 
-                if shouldBeMain && (!mainSet || CGDisplayIsMain(id) == 0) {
+                if shouldBeMain && (!mainSet || !isMainDisplayProvider(id)) {
                     sleepGuard.beginSession()
                     mainSet = true
                     // 设为主屏后等待 1.0s，留出窗口让 UURemoteServer 的 ScreenCaptureKit / AudioTap 平滑迁移
                     return runCG(settle: 1.0) {
-                        let err = applyDisplayConfig { cfg in
-                            let t = CGDisplayBounds(id).origin
-                            for d in online {
-                                let o = CGDisplayBounds(d).origin
-                                CGConfigureDisplayOrigin(cfg, d, Int32(o.x - t.x), Int32(o.y - t.y))
+                        let err: CGError
+                        if let promoteMain {
+                            err = promoteMain(id, online)
+                        } else {
+                            err = applyDisplayConfig { cfg in
+                                let t = CGDisplayBounds(id).origin
+                                for d in online {
+                                    let o = CGDisplayBounds(d).origin
+                                    CGConfigureDisplayOrigin(cfg, d, Int32(o.x - t.x), Int32(o.y - t.y))
+                                }
                             }
                         }
                         Log.info(err == .success ? "✅ 虚拟屏已设为主屏" : "⚠️ 设主屏失败 CGError=\(err.rawValue)")
@@ -852,7 +930,7 @@ final class DisplayManager {
                     } onDone: { [weak self] _ in
                         self?.onVirtualDisplayChange?(id, self?.current)
                     }
-                } else if !shouldBeMain && (mainSet || CGDisplayIsMain(id) != 0) {
+                } else if !shouldBeMain && (mainSet || isMainDisplayProvider(id)) {
                     // 非远控状态（待机 keepWarm 或断线宽限期）且存在真实物理屏：将主屏交还物理屏，不干扰本机使用
                     mainSet = false
                     if let physMain = preferredPhysicalMain(in: online) {

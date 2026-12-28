@@ -141,6 +141,8 @@ struct FitWindowResponse: Codable, Equatable {
     var httpStatusCode: Int {
         if ok { return 200 }
         switch error {
+        case WindowFitErrorCode.persistFailed.rawValue:
+            return 500
         case WindowFitErrorCode.shuttingDown.rawValue, "unavailable":
             return 503
         case WindowFitErrorCode.slotLimitReached.rawValue,
@@ -156,6 +158,7 @@ struct FitWindowResponse: Codable, Equatable {
         case 200: return "OK"
         case 400: return "Bad Request"
         case 409: return "Conflict"
+        case 500: return "Internal Server Error"
         case 503: return "Service Unavailable"
         default: return "Bad Request"
         }

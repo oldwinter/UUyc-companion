@@ -328,7 +328,7 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
         let afterPartialRollback = BuiltInBrightnessController.pendingRecords(from: partialRollbackMarker)
         precondition(afterPartialRollback?.map(\.displayID) == [99], "部分失败回滚应移除失败新记录并完整保留既有记录 #99")
 
-        // 18. Codex R1 P0-1 回归测试：DisplayManager 完整状态机（虚拟屏 5 秒未上线/掉线 & failedCfg 命中时绝不阻断自动与手动物理屏/背光恢复）
+        // 18. DisplayManager 完整状态机防黑屏回归测试（建屏超时、稳态掉线自动恢复、failedCfg 手动恢复与物理恢复有界退避）
         let testCfg = DeviceConfig(name: "TestTablet", kind: .tablet, width: 2360, height: 1640, hiDPI: true, customEnabled: true)
 
         // 18a. 首次建屏后 5 秒未上线 -> 移入 broken、置 failedCfg、绝不触发关物理屏或暗屏
@@ -351,32 +351,35 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
 
             stallDM.create(testCfg)
             let deadline = Date().addingTimeInterval(3.0)
-            while stallDM.isActive && Date() < deadline {
+            while (stallDM.isActive || stallDM.isBusy) && Date() < deadline {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-            precondition(!stallDM.isActive, "虚拟屏 5 秒未上线后应放弃并移入 broken")
+            precondition(!stallDM.isActive && !stallDM.isBusy, "虚拟屏 5 秒未上线后应放弃并退出忙态")
             precondition(disableCalls == 0 && dimCalls == 0, "虚拟屏未上线绝不能穿透调用关物理屏或暗屏")
         }
 
-        // 18b. 物理屏已关 + 内建已暗 -> 虚拟屏掉线/5 秒未上线且 desired 不变 -> 自动防黑屏恢复物理屏与背光（100% 恢复）
+        // 18b. 真实稳态虚拟屏掉线测试：虚拟屏已在线收敛 + 物理屏已关 + 内建屏已暗 + 会话无新 AX 更新 -> 仅触发 removeFlag -> 自动恢复物理与背光 1/1
         do {
             let physURL = tempDir.appendingPathComponent("p01b-phys.json")
             let sessURL = tempDir.appendingPathComponent("p01b-sess.json")
             let dimURL = tempDir.appendingPathComponent("p01b-dim.json")
-            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: physURL)
-            try! JSONEncoder().encode([DimmedBuiltInRecord(displayID: 1, originalBrightness: 0.75, dimmedAt: Date())]).write(to: dimURL)
 
+            var onlineIDs: [CGDirectDisplayID] = [9002]
+            var policyEnabled = false
             var physicalRestoreCalls = 0
             var brightnessRestoreCalls = 0
 
             let dropDM = DisplayManager(physicalMarkerURL: physURL, sessionMarkerURL: sessURL, brightnessMarkerURL: dimURL)
             dropDM.settleTimeScale = 0.005
-            dropDM.shouldDisablePhysical = { true }
-            dropDM.shouldDimBuiltInDisplay = { true }
+            dropDM.shouldDisablePhysical = { policyEnabled }
+            dropDM.shouldDimBuiltInDisplay = { policyEnabled }
             dropDM.isRemoteSessionActive = { true }
-            dropDM.onlineDisplaysProvider = { [] }
+            dropDM.onlineDisplaysProvider = { onlineIDs }
+            dropDM.isMainDisplayProvider = { $0 == 9002 }
+            dropDM.promoteMainHandler = { _, _ in .success }
             dropDM.virtualDisplayFactory = { _, _, _, _ in FakeVirtualDisplay(displayID: 9002) }
+            dropDM.physicalDisableHandler = { _, _, _ in .success }
+            dropDM.brightnessDimHandler = { _, _ in true }
             dropDM.physicalRestoreHandler = { _, url in
                 physicalRestoreCalls += 1
                 try? FileManager.default.removeItem(at: url)
@@ -388,16 +391,36 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
                 return true
             }
 
+            // 第一步：让虚拟屏 #9002 在线并收敛至稳态（isActive == true 且 isBusy == false）
             dropDM.create(testCfg)
-            let deadline = Date().addingTimeInterval(3.0)
-            while (dropDM.physicalOff || dropDM.builtInDimmed || dropDM.isActive) && Date() < deadline {
+            let steadyDeadline = Date().addingTimeInterval(2.0)
+            while (!dropDM.isActive || dropDM.isBusy) && Date() < steadyDeadline {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
-            precondition(brightnessRestoreCalls >= 1 && !dropDM.builtInDimmed,
-                         "虚拟屏掉线置 failedCfg 后必须自动恢复内建屏亮度，实际 calls=\(brightnessRestoreCalls)")
-            precondition(physicalRestoreCalls >= 1 && !dropDM.physicalOff,
-                         "虚拟屏掉线置 failedCfg 后必须自动恢复外接物理屏，实际 calls=\(physicalRestoreCalls)")
-            precondition(!dropDM.isActive)
+            precondition(dropDM.isActive && dropDM.activeDisplayID == 9002 && !dropDM.isBusy,
+                         "虚拟屏应先进入在线稳态")
+            precondition(physicalRestoreCalls == 0 && brightnessRestoreCalls == 0,
+                         "稳态期间不应提前触发恢复")
+
+            // 第二步：模拟稳态中物理屏已关、内建屏已暗，且策略开关保持开启、会话维持连接无任何新 AX 更新
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: physURL)
+            try! JSONEncoder().encode([DimmedBuiltInRecord(displayID: 1, originalBrightness: 0.75, dimmedAt: Date())]).write(to: dimURL)
+            policyEnabled = true
+            precondition(dropDM.physicalOff && dropDM.builtInDimmed && !dropDM.isBusy)
+
+            // 第三步：仅模拟 CoreGraphics 发出 removeFlag 移除虚拟屏 #9002
+            onlineIDs = []
+            dropDM.handleDisplayReconfiguration(display: 9002, flags: [.removeFlag])
+
+            let recoverDeadline = Date().addingTimeInterval(3.0)
+            while (dropDM.physicalOff || dropDM.builtInDimmed || dropDM.isActive || dropDM.isBusy) && Date() < recoverDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(brightnessRestoreCalls == 1 && !dropDM.builtInDimmed,
+                         "稳态虚拟屏收到 removeFlag 后必须自动恢复内建屏亮度 1/1，实际 calls=\(brightnessRestoreCalls)")
+            precondition(physicalRestoreCalls == 1 && !dropDM.physicalOff,
+                         "稳态虚拟屏收到 removeFlag 后必须自动恢复外接物理屏 1/1，实际 calls=\(physicalRestoreCalls)")
+            precondition(!dropDM.isActive && !dropDM.isBusy, "稳态掉线自动恢复后应干净退出忙态")
         }
 
         // 18c. failedCfg 已命中且 desired 不变 -> 手动 restorePhysicalNow 必须无条件 100% 恢复物理屏与内建屏亮度
@@ -428,7 +451,10 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
             }
 
             manualDM.create(testCfg)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            let failSettleDeadline = Date().addingTimeInterval(2.0)
+            while manualDM.isBusy && Date() < failSettleDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
 
             // 此时 desired == testCfg 且 failedCfg == testCfg；写入物理屏已关与内建已暗标记，再触发手动紧急恢复
             try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: physURL)
@@ -437,16 +463,68 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
 
             manualDM.restorePhysicalNow(override: true)
             let deadline = Date().addingTimeInterval(2.0)
-            while (manualDM.physicalOff || manualDM.builtInDimmed) && Date() < deadline {
+            while (manualDM.physicalOff || manualDM.builtInDimmed || manualDM.isBusy) && Date() < deadline {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
             precondition(brightnessRestoreCalls == 1 && !manualDM.builtInDimmed,
                          "failedCfg 命中时手动 restorePhysicalNow 必须恢复内建屏亮度，实际 calls=\(brightnessRestoreCalls)")
             precondition(physicalRestoreCalls == 1 && !manualDM.physicalOff,
                          "failedCfg 命中时手动 restorePhysicalNow 必须恢复外接物理屏，实际 calls=\(physicalRestoreCalls)")
+            precondition(!manualDM.isBusy)
         }
 
-        // 19. Codex R1 P1-2 回归测试：dimmed-builtin.json 删除/回滚 I/O 失败绝不能被静默吞错误判磁盘已清干净
+        // 18d. 物理恢复持续失败有界重试：达到上限后停止无界自旋并释放 busy=false，且不阻断后续手动 restorePhysicalNow
+        do {
+            let physURL = tempDir.appendingPathComponent("p01d-phys.json")
+            let sessURL = tempDir.appendingPathComponent("p01d-sess.json")
+            let dimURL = tempDir.appendingPathComponent("p01d-dim.json")
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: physURL)
+
+            var physicalRestoreCalls = 0
+            var shouldSucceed = false
+
+            let retryDM = DisplayManager(physicalMarkerURL: physURL, sessionMarkerURL: sessURL, brightnessMarkerURL: dimURL)
+            retryDM.settleTimeScale = 0.005
+            retryDM.shouldDisablePhysical = { true }
+            retryDM.isRemoteSessionActive = { true }
+            retryDM.onlineDisplaysProvider = { [] }
+            retryDM.virtualDisplayFactory = { _, _, _, _ in nil }
+            retryDM.physicalRestoreHandler = { _, url in
+                physicalRestoreCalls += 1
+                if shouldSucceed {
+                    try? FileManager.default.removeItem(at: url)
+                    return true
+                }
+                return false
+            }
+
+            retryDM.create(testCfg)
+            let capDeadline = Date().addingTimeInterval(2.0)
+            while (!retryDM.physicalRestorePausedUntilWake || retryDM.isBusy) && Date() < capDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(retryDM.physicalRestorePausedUntilWake && !retryDM.isBusy,
+                         "物理恢复连续失败达上限后必须暂停自动重试并退出 busy=true")
+            precondition(physicalRestoreCalls == DisplayManager.maxPhysicalRestoreRetries,
+                         "物理恢复自动重试必须受限于上限 \(DisplayManager.maxPhysicalRestoreRetries)，实际 calls=\(physicalRestoreCalls)")
+
+            // 额外等待一段时间确认不会继续无界增长
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            precondition(physicalRestoreCalls == DisplayManager.maxPhysicalRestoreRetries && !retryDM.isBusy,
+                         "退避期间绝不能继续自旋重试，实际 calls=\(physicalRestoreCalls)")
+
+            // 后续手动触发 restorePhysicalNow 必须重置退避并成功恢复
+            shouldSucceed = true
+            retryDM.restorePhysicalNow(override: true)
+            let manualDeadline = Date().addingTimeInterval(2.0)
+            while (retryDM.physicalOff || retryDM.isBusy) && Date() < manualDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(!retryDM.physicalOff && !retryDM.isBusy && physicalRestoreCalls == DisplayManager.maxPhysicalRestoreRetries + 1,
+                         "退避后手动 restorePhysicalNow 必须能正常恢复物理屏")
+        }
+
+        // 19. dimmed-builtin.json 删除/回滚 I/O 失败透传测试：只读目录下清理失败绝不能被静默吞错
         let roDir = tempDir.appendingPathComponent("ro-dim-dir")
         try! FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: roDir.path) }
@@ -458,6 +536,6 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
         precondition(!roRestoreOK, "清理 dimmed-builtin.json 发生 I/O 失败时 restore() 必须返回 false 避免误判已清干净")
         precondition(FileManager.default.fileExists(atPath: roMarker.path), "只读目录下标记文件应仍存在以供后续重试")
 
-        print("PASS: PhysicalDisplays host-mode, built-in protection, legacy offline 1001 guard, batch verify, async recoverIfNeeded, BuiltInBrightness guards/rollback/IO-check, DisplayManager anti-blackout auto+manual recovery & clearResidualMarkers protection")
+        print("PASS: PhysicalDisplays host-mode, built-in protection, legacy offline 1001 guard, batch verify, async recoverIfNeeded, BuiltInBrightness guards/rollback/IO-check, DisplayManager steady-drop/bounded-retry/manual recovery & clearResidualMarkers protection")
     }
 }

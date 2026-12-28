@@ -640,7 +640,7 @@ final class Coordinator {
     }
 
     /// 校准器保存或 HTTP `POST /v1/fit-window` 调用：校验输入、原子持久化并应用分辨率；
-    /// 命名槽位超限、超长或关机态明确返回 ok=false / saved=false，绝不静默截断或误报已保存。
+    /// 命名槽位超限、超长、关机态或配置落盘失败明确返回 ok=false / saved=false，绝不静默截断、分裂内存与磁盘或误报已保存。
     @discardableResult
     func applyWindowFit(
         device: String?,
@@ -649,7 +649,7 @@ final class Coordinator {
         hiDPI: Bool,
         save: Bool,
         slotName: String?
-    ) -> (ok: Bool, width: Int, height: Int, logicalWidth: Int, logicalHeight: Int, hiDPI: Bool, saved: Bool, device: String?, slotName: String?, errorCode: WindowFitErrorCode?, errorMessage: String?) {
+    ) -> (ok: Bool, width: Int, height: Int, logicalWidth: Int, logicalHeight: Int, hiDPI: Bool, saved: Bool, remembered: Bool, device: String?, slotName: String?, errorCode: WindowFitErrorCode?, errorMessage: String?) {
         let alignedW = width & ~1
         let alignedH = height & ~1
         let fallbackLogicalW = hiDPI ? alignedW / 2 : alignedW
@@ -657,7 +657,7 @@ final class Coordinator {
 
         guard !shuttingDown else {
             return (
-                false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false,
+                false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false, false,
                 AppConfig.sanitizeDeviceName(device) ?? AppConfig.sanitizeDeviceName(controllerName),
                 AppConfig.sanitizeSlotName(slotName),
                 .shuttingDown,
@@ -666,22 +666,34 @@ final class Coordinator {
         }
 
         let currentController = controllerName
-        let outcome = store.update { appCfg in
-            appCfg.applyWindowFitPersistence(
-                device: device,
-                fallbackController: currentController,
-                width: alignedW,
-                height: alignedH,
-                hiDPI: hiDPI,
-                save: save,
-                slotName: slotName
+        let outcome: WindowFitSaveOutcome
+        do {
+            outcome = try store.tryUpdate { appCfg in
+                appCfg.applyWindowFitPersistence(
+                    device: device,
+                    fallbackController: currentController,
+                    width: alignedW,
+                    height: alignedH,
+                    hiDPI: hiDPI,
+                    save: save,
+                    slotName: slotName
+                )
+            }
+        } catch {
+            Log.info("❌ 窗口适配配置落盘失败（已回滚内存状态）：\(error.localizedDescription)")
+            return (
+                false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false, false,
+                AppConfig.sanitizeDeviceName(device) ?? AppConfig.sanitizeDeviceName(currentController),
+                AppConfig.sanitizeSlotName(slotName),
+                .persistFailed,
+                error.localizedDescription
             )
         }
 
         guard outcome.ok else {
             Log.info("⚠️ 拒绝窗口适配请求：\(outcome.errorMessage ?? outcome.errorCode?.rawValue ?? "invalid_request")")
             return (
-                false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false,
+                false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false, false,
                 outcome.device, outcome.slotName, outcome.errorCode, outcome.errorMessage
             )
         }
@@ -701,7 +713,7 @@ final class Coordinator {
         Log.info("窗口适配应用：\(displayName) → \(cfg.sizeLabel)\(outcome.slotName.map { " [\($0)]" } ?? "")\(outcome.saved ? "（已保存）" : "")")
         onChange?()
         return (
-            true, alignedW, alignedH, ls.width, ls.height, hiDPI, outcome.saved,
+            true, alignedW, alignedH, ls.width, ls.height, hiDPI, outcome.saved, outcome.remembered,
             outcome.device, outcome.slotName, nil, outcome.errorMessage
         )
     }

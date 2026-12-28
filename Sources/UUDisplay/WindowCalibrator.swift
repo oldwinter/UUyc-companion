@@ -129,7 +129,7 @@ final class WindowCalibratorModel: ObservableObject {
             savedHint = true
             statusNote = res.message ?? (rawSlot.isEmpty
                 ? "已保存为「\(deviceName ?? "当前设备")」默认记忆"
-                : "已保存到槽位「\(rawSlot)」并设为当前记忆")
+                : "已保存到槽位「\(rawSlot)」")
         } else {
             savedHint = false
             statusNote = res.message ?? "未能保存当前尺寸（请检查设备名与槽位数量/长度限制）"
@@ -448,7 +448,9 @@ final class WindowCalibratorController {
             if result.ok && result.saved {
                 let note: String
                 if let savedSlot = result.slotName {
-                    note = "已保存到槽位「\(savedSlot)」并设为当前记忆"
+                    note = result.remembered
+                        ? "已保存到槽位「\(savedSlot)」并设为当前记忆"
+                        : "已保存到槽位「\(savedSlot)」（未开启自动记忆）"
                 } else {
                     note = "已保存为「\(result.device ?? "当前设备")」默认记忆"
                 }

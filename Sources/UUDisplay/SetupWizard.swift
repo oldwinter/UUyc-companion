@@ -185,7 +185,7 @@ final class WizardModel: ObservableObject {
         do {
             let data = try Data(contentsOf: url)
             let profile = try JSONDecoder().decode(PortableProfile.self, from: data)
-            let cfg: AppConfig = try store.update { current in
+            let cfg: AppConfig = try store.tryUpdate { current in
                 try current.applyPortableProfile(profile)
                 return current
             }

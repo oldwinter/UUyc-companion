@@ -168,6 +168,12 @@ enum WindowSyncClient {
         return URL(string: "\(cleaned)/v1/fit-window")
     }
 
+    private struct FitResponseStatusEnvelope: Decodable {
+        let ok: Bool?
+        let error: String?
+        let detail: String?
+    }
+
     private final class SendFitState: @unchecked Sendable {
         private let lock = NSLock()
         private var result: (ok: Bool, statusCode: Int, message: String) = (false, 0, "request timed out")
@@ -223,13 +229,17 @@ enum WindowSyncClient {
             } else {
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                let payloadOK: Bool
-                if let data, let parsed = try? JSONDecoder().decode(FitWindowResponse.self, from: data) {
-                    payloadOK = parsed.ok
+                let envelope = data.flatMap { try? JSONDecoder().decode(FitResponseStatusEnvelope.self, from: $0) }
+                let payloadOK = (envelope?.ok == true)
+                let succeeded = (200..<300).contains(code) && payloadOK
+                let message: String
+                if !succeeded, let errCode = envelope?.error, !errCode.isEmpty {
+                    let suffix = envelope?.detail.flatMap { $0.isEmpty ? nil : " (\($0))" } ?? ""
+                    message = "\(errCode)\(suffix) | \(body)"
                 } else {
-                    payloadOK = true
+                    message = body
                 }
-                computed = ((200..<300).contains(code) && payloadOK, code, body)
+                computed = (succeeded, code, message)
             }
             state.complete(with: computed)
         }

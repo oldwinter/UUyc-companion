@@ -50,7 +50,7 @@ final class SettingsModel: ObservableObject {
     var setDimBuiltInDisplay: ((Bool) -> Void)?
     var setPaused: ((Bool) -> Void)?
     var restorePhysical: (() -> Void)?
-    var clearBuiltInAlert: (() -> Void)?
+    var clearBuiltInAlert: (() -> Bool)?
     var openPermissions: (() -> Void)?
     var openDiagnostics: (() -> Void)?
     var openTour: (() -> Void)?
@@ -355,8 +355,10 @@ final class SettingsModel: ObservableObject {
     }
 
     func clearBuiltInRecoveryAlertAction() {
-        clearBuiltInAlert?()
-        builtInRecoveryRequired = false
+        let ok = clearBuiltInAlert?() ?? false
+        if ok {
+            builtInRecoveryRequired = false
+        }
         refresh()
     }
 
@@ -1007,7 +1009,7 @@ final class SettingsWindowController {
     var setDimBuiltInDisplay: ((Bool) -> Void)?
     var setPaused: ((Bool) -> Void)?
     var restorePhysical: (() -> Void)?
-    var clearBuiltInAlert: (() -> Void)?
+    var clearBuiltInAlert: (() -> Bool)?
     weak var windowSyncServer: WindowSyncServer?
     var onWindowSyncConfigChanged: (() -> Void)?
 

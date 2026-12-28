@@ -316,7 +316,7 @@ final class DiagnosticsModel: ObservableObject {
     @Published var actionMessage: String?
 
     var onClearMarkers: (() -> (cleared: Bool, message: String))?
-    var onClearBuiltInAlert: (() -> Void)?
+    var onClearBuiltInAlert: (() -> Bool)?
     private var refreshGeneration = 0
 
     func refresh() {
@@ -405,8 +405,10 @@ final class DiagnosticsModel: ObservableObject {
     }
 
     func clearBuiltInAlert() {
-        onClearBuiltInAlert?()
-        actionMessage = "已清理内建屏恢复告警。"
+        let ok = onClearBuiltInAlert?() ?? false
+        actionMessage = ok
+            ? "已清理内建屏恢复告警。"
+            : "清理内建屏恢复告警失败，请检查配置目录写入权限。"
         refresh()
     }
 }
@@ -514,7 +516,7 @@ final class DiagnosticsWindowController {
     private var window: NSWindow?
     private var model: DiagnosticsModel?
     var onClearMarkers: (() -> (cleared: Bool, message: String))?
-    var onClearBuiltInAlert: (() -> Void)?
+    var onClearBuiltInAlert: (() -> Bool)?
 
     func show() {
         if let window {

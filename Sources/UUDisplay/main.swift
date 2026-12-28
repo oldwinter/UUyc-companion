@@ -146,7 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         diagnostics.onClearMarkers = { [weak self] in
             self?.coordinator.clearResidualRecovery() ?? (false, "当前状态不可用")
         }
-        diagnostics.onClearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() }
+        diagnostics.onClearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() ?? false }
 
         coordinator.display.onVirtualDisplayChange = { [weak self] displayID, _ in
             MainActor.assumeIsolated {
@@ -175,7 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.setDimBuiltInDisplay = { [weak self] in self?.coordinator.setDimBuiltInDisplay($0) }
         settings.setPaused = { [weak self] in self?.coordinator.setPaused($0) }
         settings.restorePhysical = { [weak self] in self?.coordinator.restorePhysical() }
-        settings.clearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() }
+        settings.clearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() ?? false }
         settings.openTour = { [weak self] in self?.tour.show() }
         settings.windowSyncServer = windowSyncServer
         settings.onWindowSyncConfigChanged = { [weak self] in self?.syncWindowSyncServerState() }

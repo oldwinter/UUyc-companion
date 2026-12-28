@@ -137,7 +137,7 @@ enum Log { static func info(_ message: String) {} }
         precondition(trustEvents == [true, false, true], "权限状态变化应实时回调 onTrustChange，实际 \(trustEvents)")
         adaptiveMonitor.stop()
 
-        // 用例 4：P2-3 回归测试：stop() 递增代际计数，彻底丢弃停止后才回到主线程的在途 AX 回调
+        // 用例 4：回归测试：stop() 递增代际计数，彻底丢弃停止后才回到主线程的在途 AX 回调
         var ghostUpdates: [[String]?] = []
         var ghostConnects = 0
         let genMonitor = UUMonitor(

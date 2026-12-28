@@ -281,15 +281,31 @@ enum PhysicalDisplays {
         (pendingRecords(from: url) ?? []).filter { $0.requiresBuiltInGuard && $0.isRecoveryRequired }
     }
 
-    static func clearMarker(at url: URL = markerURL) {
-        try? FileManager.default.removeItem(at: url)
+    @discardableResult
+    static func clearMarker(at url: URL = markerURL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return true }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {
+            return true
+        } catch {
+            Log.info("❌ 清理 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
+            return false
+        }
     }
 
     /// 仅清理已确认恢复的内建屏/未知离线屏告警（保留仍待恢复的普通物理屏记录）
-    static func clearBuiltInRecoveryAlerts(at url: URL = markerURL) {
-        guard let records = pendingRecords(from: url) else { return }
+    @discardableResult
+    static func clearBuiltInRecoveryAlerts(at url: URL = markerURL) -> Bool {
+        guard let records = pendingRecords(from: url) else {
+            return clearMarker(at: url)
+        }
         let kept = records.filter { !($0.requiresBuiltInGuard && $0.isRecoveryRequired) }
-        saveRecords(kept, to: url)
+        if kept == records {
+            return true
+        }
+        return saveRecords(kept, to: url)
     }
 
     @discardableResult

@@ -783,6 +783,19 @@ struct AppConfig: Codable, Equatable {
         return copy
     }
 
+    /// 查找静态设备配置：一律优先匹配精确原始键，仅在精确键不存在时回退匹配规范化别名
+    func deviceConfig(named deviceName: String) -> DeviceConfig? {
+        if let exact = devices.first(where: { $0.name == deviceName }) {
+            return exact
+        }
+        let norm = AppConfig.normalizeKey(deviceName)
+        guard !norm.isEmpty else { return nil }
+        if let normalized = devices.first(where: { $0.name == norm }) {
+            return normalized
+        }
+        return devices.first(where: { AppConfig.normalizeKey($0.name) == norm })
+    }
+
     func rememberedChoice(for deviceName: String) -> RememberedDisplayChoice? {
         guard let map = lastUsedByDevice else { return nil }
         if let exact = map[deviceName] { return exact }
@@ -799,11 +812,14 @@ struct AppConfig: Codable, Equatable {
         guard let map = savedSlotsByDevice else { return [] }
         let norm = AppConfig.normalizeKey(deviceName)
         guard !norm.isEmpty else { return map[deviceName] ?? [] }
-        // 统一合并精确键、规范键与所有规范化等价的遗留键，杜绝 `" PC "` 与 `"PC"` 读路径分裂
+        // 优先匹配精确原始键，再按规范化键与遗留别名依次补齐并按规范化槽位名去重
         var merged: [NamedDisplaySlot] = []
         let matchedKeys = map.keys
             .filter { $0 == deviceName || $0 == norm || AppConfig.normalizeKey($0) == norm }
             .sorted { a, b in
+                let aExact = (a == deviceName)
+                let bExact = (b == deviceName)
+                if aExact != bExact { return aExact }
                 let aClean = (a == norm)
                 let bClean = (b == norm)
                 if aClean != bClean { return aClean }
@@ -970,8 +986,9 @@ struct AppConfig: Codable, Equatable {
             return .failure(.deviceLimitReached(max: AppConfig.maxTrackedDevices))
         }
 
-        // 按规范化槽位名匹配已有项：满 16 槽更新既有遗留未规范化槽位（如 `" 槽位1 "` -> `"槽位1"`）原地覆盖，绝不误判为第 17 槽
-        if let idx = list.firstIndex(where: { $0.name == cleanSlot || AppConfig.normalizeKey($0.name) == cleanSlot }) {
+        // 按规范化槽位名匹配已有项（优先精确键）：满 16 槽更新既有遗留未规范化槽位（如 `" 槽位1 "` -> `"槽位1"`）原地覆盖，绝不误判为第 17 槽
+        if let idx = list.firstIndex(where: { $0.name == cleanSlot })
+            ?? list.firstIndex(where: { AppConfig.normalizeKey($0.name) == cleanSlot }) {
             list[idx] = normalized
         } else {
             guard list.count < AppConfig.maxSlotsPerDevice else {
@@ -1188,6 +1205,48 @@ struct AppConfig: Codable, Equatable {
         return WindowFitSaveOutcome(ok: true, saved: recorded, remembered: recorded, device: devName, slotName: nil, errorCode: nil, errorMessage: nil)
     }
 
+    /// 将指定设备的当前活跃虚拟屏规格写入静态设备列表并按设置同步记忆（优先精确匹配已有设备键）
+    mutating func saveCurrentSpec(width: Int, height: Int, hiDPI: Bool, for deviceName: String) -> Bool {
+        guard DeviceConfig.validSize.contains(width),
+              DeviceConfig.validSize.contains(height) else {
+            return false
+        }
+        let targetName: String
+        if let idx = devices.firstIndex(where: { $0.name == deviceName }) {
+            devices[idx].width = width
+            devices[idx].height = height
+            devices[idx].hiDPI = hiDPI
+            devices[idx].customEnabled = true
+            targetName = deviceName
+        } else {
+            guard case .success(let clean) = AppConfig.validateDeviceName(deviceName) else {
+                return false
+            }
+            if let idx = devices.firstIndex(where: { $0.name == clean }) {
+                devices[idx].width = width
+                devices[idx].height = height
+                devices[idx].hiDPI = hiDPI
+                devices[idx].customEnabled = true
+            } else {
+                guard devices.count < AppConfig.maxTrackedDevices else { return false }
+                let guessedKind = Presets.guessKind(name: clean, isComputerGroup: false)
+                devices.append(DeviceConfig(
+                    name: clean,
+                    kind: guessedKind,
+                    width: width,
+                    height: height,
+                    hiDPI: hiDPI,
+                    customEnabled: true
+                ))
+            }
+            targetName = clean
+        }
+        if shouldRememberLastResolution {
+            _ = recordChoice(.custom(width: width, height: height, hiDPI: hiDPI, label: targetName), for: targetName)
+        }
+        return true
+    }
+
     func exportPortableProfile(now: Date = Date()) -> PortableProfile {
         PortableProfile(
             schemaVersion: 1,
@@ -1242,24 +1301,19 @@ enum DisplayResolutionResolver {
         }
 
         if let name = controllerName {
-            let normName = AppConfig.normalizeKey(name)
             if config.shouldRememberLastResolution, let remembered = config.rememberedChoice(for: name) {
                 switch remembered.mode {
                 case .noAdjust:
                     return .noAdjust(reason: "已记住「\(name)」使用本机屏幕（不调整）")
                 case .custom:
-                    let existingKind = config.devices.first(where: {
-                        $0.name == name || (!normName.isEmpty && AppConfig.normalizeKey($0.name) == normName)
-                    })?.kind ?? .tablet
+                    let existingKind = config.deviceConfig(named: name)?.kind ?? .tablet
                     if let cfg = remembered.toDeviceConfig(deviceName: name, kind: existingKind) {
                         return .useConfig(cfg, source: .rememberedLastUsed)
                     }
                 }
             }
 
-            if let staticCfg = config.devices.first(where: {
-                $0.name == name || (!normName.isEmpty && AppConfig.normalizeKey($0.name) == normName)
-            }) {
+            if let staticCfg = config.deviceConfig(named: name) {
                 if staticCfg.shouldApplyStaticResolution {
                     return .useConfig(staticCfg, source: .staticDeviceConfig)
                 }
@@ -1459,10 +1513,7 @@ final class ConfigStore {
 
     func device(named name: String?) -> DeviceConfig? {
         guard let name else { return nil }
-        let norm = AppConfig.normalizeKey(name)
-        return config.devices.first {
-            $0.name == name || (!norm.isEmpty && AppConfig.normalizeKey($0.name) == norm)
-        }
+        return config.deviceConfig(named: name)
     }
 
     /// 合并编辑中的设备列表：有效行立即保存；正在半途输入的单行回退保留其上次已保存值，避免互相阻塞（兼容重复名称防崩溃）

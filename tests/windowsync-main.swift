@@ -274,7 +274,7 @@ private func httpRequest(
             let rNotFound = httpRequest(port: boundPort, method: "GET", path: "/v1/nope", token: token)
             if rNotFound.status != 404 { testFailure = "未知路由应返回 404，实际 \(rNotFound)"; return }
 
-            // 2g. P0-1 回归测试：未认证超大 Content-Length: Int.max 绝不触发整数溢出崩溃，返回 HTTP 413 且服务保持存活
+            // 2g. 回归测试：未认证超大 Content-Length: Int.max 绝不触发整数溢出崩溃，返回 HTTP 413 且服务保持存活
             let overflowTCP = rawTCPExchange(
                 port: boundPort,
                 requestText: "POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9223372036854775807\r\n\r\n"
@@ -361,7 +361,7 @@ private func httpRequest(
         }
         precondition(fitCallCount == 2 && lastFitWidth == 1920 && lastFitHeight == 1080 && !lastFitHiDPI && lastFitSlot == nil)
 
-        // 3. P1-1 回归测试：原子 0600 落盘 + 不可写路径 resetToken 失败时不覆盖内存旧 Token
+        // 3. 回归测试：原子 0600 落盘 + 不可写路径 resetToken 失败时不覆盖内存旧 Token
         let blockedDir = tempDir.appendingPathComponent("readonly-parent")
         try! FileManager.default.createDirectory(at: blockedDir, withIntermediateDirectories: true)
         let lockedTokenURL = blockedDir.appendingPathComponent("window-sync-token")
@@ -375,7 +375,7 @@ private func httpRequest(
         precondition(resetResult == nil, "父目录只读时 resetToken 必须返回 nil")
         precondition(lockedServer.token == origToken, "落盘失败时绝不能覆盖内存中的旧有效 Token")
 
-        // 4. P1-2 回归测试：主线程慢处理 + 短超时并发竞态（绝不数据竞争或双发响应，超时后返回 408 且后续请求仍正常）
+        // 4. 回归测试：主线程慢处理 + 短超时并发竞态（绝不数据竞争或双发响应，超时后返回 408 且后续请求仍正常）
         let raceTokenURL = tempDir.appendingPathComponent("race-token")
         let slowServer = WindowSyncServer(tokenURL: raceTokenURL, readTimeoutSeconds: 0.25)
         let slowToken = slowServer.token
@@ -479,7 +479,7 @@ private func httpRequest(
         )
         precondition(pxFull?.width == 2880 && pxFull?.height == 1800 && pxFull?.hiDPI == true)
 
-        // 7. P2-3 回归测试：WindowSyncClient.sendFit 超时返回时取消在途 task 并锁保护 result，绝不挂死或数据竞争
+        // 7. 回归测试：WindowSyncClient.sendFit 超时返回时取消在途 task 并锁保护 result，绝不挂死或数据竞争
         let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         precondition(listenFD >= 0)
         defer { _ = Darwin.close(listenFD) }

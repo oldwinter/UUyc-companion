@@ -225,7 +225,7 @@ import Foundation
         precondition(targetMac.shouldWindowSyncBindAll == false)
         precondition(targetMac.effectiveWindowSyncPort == 18421)
 
-        // 10b. P1-5 回归测试：PortableProfile 重名设备/重名槽位/越界尺寸清洗 + schemaVersion 校验 + mergeValidDevices 重名防崩溃
+        // 10b. 回归测试：PortableProfile 重名设备/重名槽位/越界尺寸清洗 + schemaVersion 校验 + mergeValidDevices 重名防崩溃
         let badSchema = PortableProfile(schemaVersion: 99, devices: [], lastUsedByDevice: [:], savedSlotsByDevice: [:], customQuickSpecs: [])
         do {
             try targetMac.applyPortableProfile(badSchema)
@@ -703,7 +703,8 @@ import Foundation
         let diskAfterRejectedImport = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: importURL))
         precondition(diskAfterRejectedImport == baselineBeforeImport)
 
-        // 旧配置 devices 同时存在 `" PC "` 与 `"PC"` 时，迁移与 mergeValidDevices 保存绝不因改写重名丢行
+        // 旧配置 devices 同时存在 `" PC "` 与 `"PC"` 时，迁移与 mergeValidDevices 保存绝不因改写重名丢行，
+        // 且所有查表路径（deviceConfig / ConfigStore.device / DisplayResolutionResolver / rememberedChoice / savedSlots）一律优先精确原始键
         var dualNameDevicesCfg = AppConfig()
         dualNameDevicesCfg.devices = [
             DeviceConfig(name: " PC ", kind: .computer, width: 1920, height: 1080, hiDPI: false),
@@ -715,6 +716,40 @@ import Foundation
         let savedDual = ConfigStore.mergeValidDevices(edited: migratedDual.devices, previous: migratedDual.devices)
         precondition(savedDual.count == 2 && savedDual[0].width == 1920 && savedDual[1].width == 2560,
                      "后续 mergeValidDevices 保存不得丢失任一设备行")
+        // 精确键优先：查 `"PC"` 必须命中精确键的 2560，绝不能先命中排在前面的规范化别名 `" PC "` (1920)
+        precondition(migratedDual.deviceConfig(named: "PC")?.width == 2560,
+                     "deviceConfig(named: \"PC\") 必须优先精确键返回 2560")
+        precondition(migratedDual.deviceConfig(named: " PC ")?.width == 1920,
+                     "deviceConfig(named: \" PC \") 必须优先精确键返回 1920")
+        let resolvedExactPC = DisplayResolutionResolver.resolve(
+            controllerName: "PC",
+            config: migratedDual,
+            sessionOverride: nil,
+            sessionNoAdjust: false
+        )
+        if case .useConfig(let resolvedCfg, .staticDeviceConfig) = resolvedExactPC {
+            precondition(resolvedCfg.width == 2560 && resolvedCfg.name == "PC",
+                         "DisplayResolutionResolver 查 \"PC\" 必须命中精确键 2560，实际 \(resolvedCfg)")
+        } else {
+            preconditionFailure("DisplayResolutionResolver 应命中精确静态配置 2560，实际 \(resolvedExactPC)")
+        }
+        let dualStoreURL = storeDir.appendingPathComponent("dual-exact-lookup.json")
+        let dualStore = ConfigStore(url: dualStoreURL)
+        precondition(dualStore.update { $0.devices = migratedDual.devices })
+        precondition(dualStore.device(named: "PC")?.width == 2560,
+                     "ConfigStore.device(named: \"PC\") 必须优先精确键返回 2560")
+        precondition(dualStore.device(named: " PC ")?.width == 1920,
+                     "ConfigStore.device(named: \" PC \") 必须优先精确键返回 1920")
+        // 槽位查表精确键优先：`" PC "` 与 `"PC"` 同名槽位并存时查 `"PC"` 返回 `"PC"` 的 2560，查 `" PC "` 返回 `" PC "` 的 1920
+        var dualSlotsCfg = AppConfig()
+        dualSlotsCfg.savedSlotsByDevice = [
+            " PC ": [NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: false)],
+            "PC": [NamedDisplaySlot(name: "半屏", width: 2560, height: 1440, hiDPI: true)],
+        ]
+        precondition(dualSlotsCfg.savedSlots(for: "PC").first?.width == 2560,
+                     "savedSlots(for: \"PC\") 必须优先精确键返回 2560")
+        precondition(dualSlotsCfg.savedSlots(for: " PC ").first?.width == 1920,
+                     "savedSlots(for: \" PC \") 必须优先精确键返回 1920")
 
         // 18. 遗留未规范化键 `" PC "` / `"PC"` 读写删统一，且满 16 槽更新含空白的旧槽位不会误触发 16 槽上限
         var splitKeyCfg = AppConfig()
@@ -785,6 +820,12 @@ import Foundation
         }
         precondition(!updateIfReturnedOK && roStore.config.devices.first?.width == 2048,
                      "updateIf 写盘失败回滚时必须返回 false 而绝不返回闭包中的 true")
+        // saveCurrentSpec 在只读目录写盘失败回滚时同样返回 false，且不污染内存设备列表与记忆
+        let saveSpecReturnedOK = roStore.updateIf { cfg in
+            cfg.saveCurrentSpec(width: 2880, height: 1800, hiDPI: true, for: "PersistTest")
+        }
+        precondition(!saveSpecReturnedOK && roStore.config.devices.first?.width == 2048 && roStore.config.rememberedChoice(for: "PersistTest") == nil,
+                     "saveCurrentSpec 写盘失败回滚时必须返回 false 且保持内存与磁盘一致")
         let roDiskCfg = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: roConfigURL))
         precondition(roDiskCfg.devices.first?.width == 2048, "磁盘文件应仍保持 2048")
 

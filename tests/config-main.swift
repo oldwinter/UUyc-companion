@@ -307,6 +307,106 @@ import Foundation
         // graceSeconds=0 时不进入宽限期
         precondition(grace.begin(deviceName: "Desktop PC", config: activeCfg, graceSeconds: 0, now: t0) == false)
 
-        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile isolation & DisconnectGraceState")
+        // === Wave 3 安全与边界加固回归测试 ===
+        // 12. P1-3 回归测试：ConfigStore 跨线程并发读写压测（无 CoW 数据竞争崩溃，落盘 JSON 可正常解码）
+        let storeDir = FileManager.default.temporaryDirectory.appendingPathComponent("uuyc-config-race-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: storeDir) }
+        let storeURL = storeDir.appendingPathComponent("config.json")
+        let concurrentStore = ConfigStore(url: storeURL)
+        let stressGroup = DispatchGroup()
+        let errLock = NSLock()
+        var stressError: String?
+
+        for writerID in 0..<2 {
+            stressGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { stressGroup.leave() }
+                for i in 0..<60 {
+                    var cfg = concurrentStore.config
+                    let devName = "Dev-\(writerID)-\(i % 8)"
+                    cfg.paused = (i % 2 == 0)
+                    cfg.devices = [
+                        DeviceConfig(name: devName, kind: .tablet, width: 1920 + (i % 4) * 2, height: 1080, hiDPI: true, customEnabled: true)
+                    ]
+                    cfg.recordChoice(
+                        .custom(width: 1920, height: 1080, hiDPI: true, label: "压测-\(i)", slotName: "半屏", updatedAt: Date(timeIntervalSince1970: Double(1000 + i))),
+                        for: devName
+                    )
+                    cfg.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: true), for: devName)
+                    concurrentStore.config = cfg
+                }
+            }
+        }
+        for _ in 0..<6 {
+            stressGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                defer { stressGroup.leave() }
+                for _ in 0..<200 {
+                    let snap = concurrentStore.config
+                    let _ = snap.devices.count
+                    let _ = snap.lastUsedByDevice?.count ?? 0
+                    let _ = snap.savedSlotsByDevice?.values.reduce(0) { $0 + $1.count } ?? 0
+                    if let first = snap.devices.first, !DeviceConfig.validSize.contains(first.width) {
+                        errLock.lock()
+                        stressError = "并发读取到非法设备宽度：\(first.width)"
+                        errLock.unlock()
+                        return
+                    }
+                }
+            }
+        }
+        precondition(stressGroup.wait(timeout: .now() + 20.0) == .success, "ConfigStore 并发读写压测超时")
+        if let stressError { preconditionFailure(stressError) }
+        let persistedData = try! Data(contentsOf: storeURL)
+        let persistedConfig = try! JSONDecoder().decode(AppConfig.self, from: persistedData)
+        precondition(!persistedConfig.devices.isEmpty, "并发写入完成后落盘 config.json 必须完整可解码")
+
+        // 13. P2-2 回归测试：device / slotName 清洗（裁剪空白、剥离 \r/\n/控制字符、长度截断）与槽位/设备映射上限
+        precondition(AppConfig.sanitizeDeviceName("  Windows PC\r\n\t ") == "Windows PC")
+        precondition(AppConfig.sanitizeDeviceName("A\u{0000}B\nC\u{001B}D") == "ABCD")
+        precondition(AppConfig.sanitizeDeviceName("   \r\n\t  ") == nil)
+        precondition(AppConfig.sanitizeDeviceName(String(repeating: "中", count: 80))?.count == AppConfig.maxDeviceNameLength)
+
+        precondition(AppConfig.sanitizeSlotName("  半屏\r\n ") == "半屏")
+        precondition(AppConfig.sanitizeSlotName("\u{0007}\r\n   ") == nil)
+        precondition(AppConfig.sanitizeSlotName(String(repeating: "槽", count: 50))?.count == AppConfig.maxSlotNameLength)
+
+        var boundedCfg = AppConfig()
+        for i in 1...AppConfig.maxSlotsPerDevice {
+            let ok = boundedCfg.upsertSlot(NamedDisplaySlot(name: "槽位\(i)", width: 1920, height: 1080, hiDPI: true), for: "  MyPC\r\n ")
+            precondition(ok, "第 \(i) 个槽位在上限内应允许写入")
+        }
+        precondition(boundedCfg.savedSlots(for: "MyPC").count == AppConfig.maxSlotsPerDevice)
+        // 超过每设备槽位上限的新槽位被拒绝，但更新既有槽位仍放行
+        precondition(!boundedCfg.upsertSlot(NamedDisplaySlot(name: "超限槽位", width: 1920, height: 1080, hiDPI: true), for: "MyPC"),
+                     "超过 maxSlotsPerDevice 的新槽位必须拒绝")
+        precondition(boundedCfg.upsertSlot(NamedDisplaySlot(name: "槽位1", width: 2560, height: 1440, hiDPI: false), for: "MyPC"),
+                     "更新已有槽位应允许成功")
+        precondition(boundedCfg.savedSlots(for: "MyPC").first(where: { $0.name == "槽位1" })?.width == 2560)
+
+        // 设备槽位映射总数上限 maxTrackedDevices
+        var manySlotDevices = AppConfig()
+        for i in 1...AppConfig.maxTrackedDevices {
+            precondition(manySlotDevices.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: true), for: "Dev-\(i)"))
+        }
+        precondition((manySlotDevices.savedSlotsByDevice?.count ?? 0) == AppConfig.maxTrackedDevices)
+        precondition(!manySlotDevices.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: true), for: "Dev-Overflow"),
+                     "超过 maxTrackedDevices 的新设备槽位必须拒绝")
+
+        // lastUsedByDevice 总数上限 maxTrackedDevices（按最旧 updatedAt 淘汰）
+        var manyRemembered = AppConfig()
+        for i in 1...(AppConfig.maxTrackedDevices + 5) {
+            manyRemembered.recordChoice(
+                .custom(width: 1920, height: 1080, hiDPI: true, label: "L\(i)", slotName: "  半屏\n", updatedAt: Date(timeIntervalSince1970: Double(10_000 + i))),
+                for: "  Host-\(i)\r\n "
+            )
+        }
+        precondition((manyRemembered.lastUsedByDevice?.count ?? 0) == AppConfig.maxTrackedDevices,
+                     "lastUsedByDevice 必须严格受限于 maxTrackedDevices")
+        precondition(manyRemembered.rememberedChoice(for: "Host-1") == nil, "最旧记录应被淘汰")
+        precondition(manyRemembered.rememberedChoice(for: "Host-\(AppConfig.maxTrackedDevices + 5)")?.slotName == "半屏",
+                     "最新记录应保留且清洗 slotName 与 device key")
+
+        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile isolation, DisconnectGraceState, ConfigStore concurrency & input bounds")
     }
 }

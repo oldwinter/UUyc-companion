@@ -267,7 +267,7 @@ function Send-FitWindow {
     }
 
     try {
-        $resp = Invoke-RestMethod -Uri $endpoint -Method Post -Headers $headers -ContentType "application/json; charset=utf-8" -Body $json -TimeoutSec 5
+        $resp = Invoke-RestMethod -Uri $endpoint -Method Post -Headers $headers -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 5
         Write-Host ("[{0}] 已同步 {1}x{2} (scale={3}, hiDPI={4}) -> ok={5} saved={6}" -f (Get-Date -Format "HH:mm:ss"), $Size.Width, $Size.Height, $Size.Scale, $Size.HiDPI, $resp.ok, $resp.saved) -ForegroundColor Green
         return $true
     }

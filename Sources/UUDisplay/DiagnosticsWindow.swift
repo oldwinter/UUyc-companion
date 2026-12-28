@@ -169,12 +169,11 @@ enum Diagnostics {
         return Array(text.split(separator: "\n", omittingEmptySubsequences: false).suffix(maxLines).map(String.init))
     }
 
-    static func collectSnapshot() -> DiagnosticSnapshot {
+    static func collectSnapshot(config: AppConfig = ConfigStore.shared.config) -> DiagnosticSnapshot {
         var lines: [String] = []
         let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.5.0"
         let buildPath = Bundle.main.bundlePath
         let os = ProcessInfo.processInfo.operatingSystemVersionString
-        let config = ConfigStore.shared.config
         let hostProfile = PhysicalDisplays.currentHostProfile()
         let builtInAlerts = PhysicalDisplays.builtInRecoveryAlerts
 
@@ -324,8 +323,9 @@ final class DiagnosticsModel: ObservableObject {
         refreshGeneration += 1
         let gen = refreshGeneration
         isRefreshing = true
+        let configSnapshot = ConfigStore.shared.config
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let snap = Diagnostics.collectSnapshot()
+            let snap = Diagnostics.collectSnapshot(config: configSnapshot)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.refreshGeneration == gen else { return }
                 self.isRefreshing = false

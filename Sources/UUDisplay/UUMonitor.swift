@@ -19,6 +19,7 @@ final class UUMonitor {
     private var controllers: [String]?
     private var controllersReadAt = Date.distantPast
     private var lastOverlay = false
+    private var generation: UInt64 = 0
 
     private let trusted: () -> Bool
     private let readControllers: () -> [String]?
@@ -65,6 +66,7 @@ final class UUMonitor {
     }
 
     func stop() {
+        generation &+= 1
         timer?.invalidate()
         timer = nil
         controllers = nil
@@ -140,13 +142,14 @@ final class UUMonitor {
         guard shouldReadAX else { return }
 
         readInFlight = true
+        let gen = generation
         let started = Date()
         let read = readControllers
         readerQueue.async { [weak self] in
             let result = read()
             let elapsed = Date().timeIntervalSince(started)
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.generation == gen else { return }
                 self.readInFlight = false
                 // 丢弃延迟过久的界面快照，避免断线后旧快照误触发重连。
                 guard elapsed <= self.staleReadLimit else { return }

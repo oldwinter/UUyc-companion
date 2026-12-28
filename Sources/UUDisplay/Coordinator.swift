@@ -645,10 +645,21 @@ final class Coordinator {
         hiDPI: Bool,
         save: Bool,
         slotName: String?
-    ) -> (width: Int, height: Int, logicalWidth: Int, logicalHeight: Int, hiDPI: Bool, saved: Bool, device: String?) {
+    ) -> (ok: Bool, width: Int, height: Int, logicalWidth: Int, logicalHeight: Int, hiDPI: Bool, saved: Bool, device: String?, slotName: String?) {
         let alignedW = width & ~1
         let alignedH = height & ~1
-        let targetDevice = (device?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? device : nil) ?? controllerName
+        let targetDevice = AppConfig.sanitizeDeviceName(device) ?? AppConfig.sanitizeDeviceName(controllerName)
+        let effectiveSlot = AppConfig.sanitizeSlotName(slotName)
+        let fallbackLogicalW = hiDPI ? alignedW / 2 : alignedW
+        let fallbackLogicalH = hiDPI ? alignedH / 2 : alignedH
+
+        guard !shuttingDown else {
+            return (false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false, targetDevice, effectiveSlot)
+        }
+        guard DeviceConfig.validSize.contains(alignedW), DeviceConfig.validSize.contains(alignedH) else {
+            return (false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false, targetDevice, effectiveSlot)
+        }
+
         let displayName = targetDevice ?? "窗口适配"
         let cfg = DeviceConfig(name: displayName, kind: .tablet, width: alignedW, height: alignedH, hiDPI: hiDPI, customEnabled: true)
 
@@ -661,8 +672,6 @@ final class Coordinator {
         display.create(cfg)
 
         var didSave = false
-        let cleanSlot = slotName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveSlot = (cleanSlot?.isEmpty == false) ? cleanSlot : nil
 
         if save, let devName = targetDevice {
             var appCfg = store.config
@@ -674,8 +683,9 @@ final class Coordinator {
                 didSave = true
             }
             if let sName = effectiveSlot {
-                appCfg.upsertSlot(NamedDisplaySlot(name: sName, width: alignedW, height: alignedH, hiDPI: hiDPI), for: devName)
-                didSave = true
+                if appCfg.upsertSlot(NamedDisplaySlot(name: sName, width: alignedW, height: alignedH, hiDPI: hiDPI), for: devName) {
+                    didSave = true
+                }
             }
             if didSave {
                 store.config = appCfg
@@ -685,7 +695,7 @@ final class Coordinator {
         let ls = cfg.logicalSize
         Log.info("窗口适配应用：\(displayName) → \(cfg.sizeLabel)\(effectiveSlot.map { " [\($0)]" } ?? "")\(didSave ? "（已保存）" : "")")
         onChange?()
-        return (alignedW, alignedH, ls.width, ls.height, hiDPI, didSave, targetDevice)
+        return (true, alignedW, alignedH, ls.width, ls.height, hiDPI, didSave, targetDevice, effectiveSlot)
     }
 
     /// 配置变更后，若正在被控则按新配置重新应用；否则刷新待机保活

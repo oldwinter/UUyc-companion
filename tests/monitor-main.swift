@@ -137,6 +137,57 @@ enum Log { static func info(_ message: String) {} }
         precondition(trustEvents == [true, false, true], "权限状态变化应实时回调 onTrustChange，实际 \(trustEvents)")
         adaptiveMonitor.stop()
 
-        print("PASS: blocked AX responsive + stale rejected + 1.6s slow-AX no-flap + adaptive polling & trust change")
+        // 用例 4：P2-3 回归测试：stop() 递增代际计数，彻底丢弃停止后才回到主线程的在途 AX 回调
+        var ghostUpdates: [[String]?] = []
+        var ghostConnects = 0
+        let genMonitor = UUMonitor(
+            trusted: { true },
+            readControllers: {
+                Thread.sleep(forTimeInterval: 0.30)
+                return ["Ghost Device"]
+            },
+            hasOverlay: { false }
+        )
+        genMonitor.onControllersUpdate = { ghostUpdates.append($0) }
+        genMonitor.onConnect = { ghostConnects += 1 }
+        genMonitor.start()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+        genMonitor.stop()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+        precondition(ghostUpdates.isEmpty, "stop() 后返回的在途 AX 回调必须被代际计数丢弃，实际 \(ghostUpdates)")
+        precondition(ghostConnects == 0 && !genMonitor.connected && genMonitor.currentController == nil,
+                     "stop() 后迟到的 AX 回调绝不能触发连接或污染状态")
+
+        // stop() 后立即重启：旧代际在途读取结果被丢弃，新代际读取结果正常生效
+        var phase = 0
+        var restartUpdates: [[String]?] = []
+        let restartMonitor = UUMonitor(
+            trusted: { true },
+            readControllers: {
+                lock.lock()
+                phase += 1
+                let currentPhase = phase
+                lock.unlock()
+                if currentPhase == 1 {
+                    Thread.sleep(forTimeInterval: 0.25)
+                    return ["Old Ghost"]
+                }
+                return ["Fresh Device"]
+            },
+            hasOverlay: { false }
+        )
+        restartMonitor.onControllersUpdate = { restartUpdates.append($0) }
+        restartMonitor.start()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        restartMonitor.stop()
+        restartMonitor.start()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        precondition(!restartUpdates.contains(where: { $0 == ["Old Ghost"] }),
+                     "重启前的旧代际回调必须被丢弃，实际 \(restartUpdates)")
+        precondition(restartMonitor.currentController == "Fresh Device",
+                     "重启后的新代际读取结果应正常生效，实际 \(String(describing: restartMonitor.currentController))")
+        restartMonitor.stop()
+
+        print("PASS: blocked AX responsive + stale rejected + 1.6s slow-AX no-flap + adaptive polling, trust change & stop generation guard")
     }
 }

@@ -168,28 +168,75 @@ enum WindowSyncClient {
         return URL(string: "\(cleaned)/v1/fit-window")
     }
 
-    private static func sendFit(url: URL, token: String, payload: FitWindowRequest) -> (ok: Bool, statusCode: Int, message: String) {
-        var req = URLRequest(url: url, timeoutInterval: 5.0)
+    private final class SendFitState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: (ok: Bool, statusCode: Int, message: String) = (false, 0, "request timed out")
+        private var completed = false
+        private var timedOut = false
+
+        func complete(with value: (ok: Bool, statusCode: Int, message: String)) {
+            lock.lock()
+            if !timedOut {
+                result = value
+                completed = true
+            }
+            lock.unlock()
+        }
+
+        func markTimedOut() -> (ok: Bool, statusCode: Int, message: String) {
+            lock.lock()
+            timedOut = true
+            let out = completed ? result : (false, 0, "request timed out")
+            lock.unlock()
+            return out
+        }
+
+        func readResult() -> (ok: Bool, statusCode: Int, message: String) {
+            lock.lock()
+            let out = result
+            lock.unlock()
+            return out
+        }
+    }
+
+    static func sendFit(
+        url: URL,
+        token: String,
+        payload: FitWindowRequest,
+        requestTimeout: TimeInterval = 5.0,
+        waitTimeout: TimeInterval = 6.0
+    ) -> (ok: Bool, statusCode: Int, message: String) {
+        var req = URLRequest(url: url, timeoutInterval: max(0.1, requestTimeout))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.httpBody = try? JSONEncoder().encode(payload)
 
         let sema = DispatchSemaphore(value: 0)
-        var result: (Bool, Int, String) = (false, 0, "request failed")
+        let state = SendFitState()
+
         let task = URLSession.shared.dataTask(with: req) { data, resp, err in
             defer { sema.signal() }
+            let computed: (ok: Bool, statusCode: Int, message: String)
             if let err {
-                result = (false, 0, err.localizedDescription)
-                return
+                computed = (false, 0, err.localizedDescription)
+            } else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                computed = ((200..<300).contains(code), code, body)
             }
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-            result = ((200..<300).contains(code), code, body)
+            state.complete(with: computed)
         }
         task.resume()
-        _ = sema.wait(timeout: .now() + 6.0)
-        return result
+
+        let waitResult = sema.wait(timeout: .now() + max(0.05, waitTimeout))
+        if waitResult == .timedOut {
+            let out = state.markTimedOut()
+            task.cancel()
+            return out
+        }
+
+        return state.readResult()
     }
 
     static func runCLI(args: [String]) -> Int32 {

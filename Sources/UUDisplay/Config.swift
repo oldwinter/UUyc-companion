@@ -417,38 +417,53 @@ struct PortableProfile: Codable, Equatable {
             }
         }
 
-        // 2. 按设备记忆过滤空键与非法尺寸
+        // 2. 按设备记忆过滤空键与非法尺寸（同时做控制字符/长度清洗与上限截断）
         var cleanRemembered: [String: RememberedDisplayChoice] = [:]
         for (rawKey, choice) in lastUsedByDevice {
-            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty else { continue }
+            guard let key = AppConfig.sanitizeDeviceName(rawKey) else { continue }
             if choice.mode == .noAdjust || choice.hasValidSize {
-                cleanRemembered[key] = choice
+                var cleanChoice = choice
+                cleanChoice.slotName = AppConfig.sanitizeSlotName(choice.slotName)
+                if let cleanLabel = AppConfig.sanitizeDeviceName(choice.label) {
+                    cleanChoice.label = cleanLabel
+                }
+                cleanRemembered[key] = cleanChoice
             }
         }
+        if cleanRemembered.count > AppConfig.maxTrackedDevices {
+            let kept = cleanRemembered.sorted {
+                if $0.value.updatedAt != $1.value.updatedAt {
+                    return $0.value.updatedAt > $1.value.updatedAt
+                }
+                return $0.key < $1.key
+            }.prefix(AppConfig.maxTrackedDevices)
+            cleanRemembered = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
 
-        // 3. 命名槽位按名称去重并校验合法尺寸
+        // 3. 命名槽位按名称去重、清洗并校验合法尺寸与数量上限
         var cleanSlots: [String: [NamedDisplaySlot]] = [:]
         for (rawKey, list) in savedSlotsByDevice {
-            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty else { continue }
+            guard let key = AppConfig.sanitizeDeviceName(rawKey) else { continue }
             var deduped: [NamedDisplaySlot] = []
             var slotIndex: [String: Int] = [:]
             for slot in list {
-                let sName = slot.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !sName.isEmpty,
+                guard let sName = AppConfig.sanitizeSlotName(slot.name),
                       DeviceConfig.validSize.contains(slot.width),
                       DeviceConfig.validSize.contains(slot.height) else { continue }
                 let ep = slot.effectivePixels
                 let normalized = NamedDisplaySlot(name: sName, width: ep.width, height: ep.height, hiDPI: slot.hiDPI)
                 if let idx = slotIndex[sName] {
                     deduped[idx] = normalized
-                } else {
+                } else if deduped.count < AppConfig.maxSlotsPerDevice {
                     slotIndex[sName] = deduped.count
                     deduped.append(normalized)
                 }
             }
-            if !deduped.isEmpty { cleanSlots[key] = deduped }
+            if !deduped.isEmpty {
+                if cleanSlots[key] != nil || cleanSlots.count < AppConfig.maxTrackedDevices {
+                    cleanSlots[key] = deduped
+                }
+            }
         }
 
         // 4. 快捷规格按标题去重并校验合法尺寸
@@ -545,9 +560,54 @@ struct AppConfig: Codable {
             .map { ($0.key, $0.value) }
     }
 
+    static let maxDeviceNameLength = 64
+    static let maxSlotNameLength = 32
+    static let maxSlotsPerDevice = 16
+    static let maxTrackedDevices = 64
+
+    /// 清洗外部输入的设备名/槽位名：移除控制字符与换行符、裁剪首尾空白并限制最大长度
+    static func sanitizeLabel(_ raw: String?, maxLength: Int) -> String? {
+        guard let raw, maxLength > 0 else { return nil }
+        let strippedScalars = raw.unicodeScalars.filter { scalar in
+            !CharacterSet.controlCharacters.contains(scalar) && !CharacterSet.newlines.contains(scalar)
+        }
+        let cleaned = String(String.UnicodeScalarView(strippedScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let limited = cleaned.count > maxLength
+            ? String(cleaned.prefix(maxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+            : cleaned
+        return limited.isEmpty ? nil : limited
+    }
+
+    static func sanitizeDeviceName(_ raw: String?) -> String? {
+        sanitizeLabel(raw, maxLength: maxDeviceNameLength)
+    }
+
+    static func sanitizeSlotName(_ raw: String?) -> String? {
+        sanitizeLabel(raw, maxLength: maxSlotNameLength)
+    }
+
     mutating func recordChoice(_ choice: RememberedDisplayChoice, for deviceName: String) {
+        guard let cleanDevice = AppConfig.sanitizeDeviceName(deviceName) else { return }
+        var cleanChoice = choice
+        cleanChoice.slotName = AppConfig.sanitizeSlotName(choice.slotName)
+        if let cleanLabel = AppConfig.sanitizeDeviceName(choice.label) {
+            cleanChoice.label = cleanLabel
+        }
         var map = lastUsedByDevice ?? [:]
-        map[deviceName] = choice
+        if map[cleanDevice] == nil && map.count >= AppConfig.maxTrackedDevices {
+            while map.count >= AppConfig.maxTrackedDevices {
+                guard let oldestKey = map.min(by: {
+                    if $0.value.updatedAt != $1.value.updatedAt {
+                        return $0.value.updatedAt < $1.value.updatedAt
+                    }
+                    return $0.key < $1.key
+                })?.key else { break }
+                map.removeValue(forKey: oldestKey)
+            }
+        }
+        map[cleanDevice] = cleanChoice
         lastUsedByDevice = map
     }
 
@@ -555,11 +615,12 @@ struct AppConfig: Codable {
         lastUsedByDevice?.removeValue(forKey: deviceName)
     }
 
-    mutating func upsertSlot(_ slot: NamedDisplaySlot, for deviceName: String) {
-        let trimmed = slot.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
+    @discardableResult
+    mutating func upsertSlot(_ slot: NamedDisplaySlot, for deviceName: String) -> Bool {
+        guard let cleanDevice = AppConfig.sanitizeDeviceName(deviceName),
+              let trimmed = AppConfig.sanitizeSlotName(slot.name),
               DeviceConfig.validSize.contains(slot.width),
-              DeviceConfig.validSize.contains(slot.height) else { return }
+              DeviceConfig.validSize.contains(slot.height) else { return false }
         let normalized = NamedDisplaySlot(
             name: trimmed,
             width: slot.effectivePixels.width,
@@ -567,14 +628,19 @@ struct AppConfig: Codable {
             hiDPI: slot.hiDPI
         )
         var map = savedSlotsByDevice ?? [:]
-        var list = map[deviceName] ?? []
+        if map[cleanDevice] == nil && map.count >= AppConfig.maxTrackedDevices {
+            return false
+        }
+        var list = map[cleanDevice] ?? []
         if let idx = list.firstIndex(where: { $0.name == trimmed }) {
             list[idx] = normalized
         } else {
+            guard list.count < AppConfig.maxSlotsPerDevice else { return false }
             list.append(normalized)
         }
-        map[deviceName] = list
+        map[cleanDevice] = list
         savedSlotsByDevice = map
+        return true
     }
 
     mutating func removeSlot(named slotName: String, for deviceName: String) {
@@ -737,17 +803,30 @@ final class ConfigStore {
 
     static let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("UUDisplay", isDirectory: true)
-    private let url = ConfigStore.dir.appendingPathComponent("config.json")
+    private let url: URL
+    private let lock = NSLock()
+    private var _config: AppConfig
 
     var config: AppConfig {
-        didSet { save() }
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _config
+        }
+        set {
+            lock.lock()
+            _config = newValue
+            saveLocked(_config)
+            lock.unlock()
+        }
     }
 
     var isConfigured: Bool { !config.devices.isEmpty }
 
-    private init() {
-        try? FileManager.default.createDirectory(at: ConfigStore.dir, withIntermediateDirectories: true)
-        config = (try? JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: url))) ?? AppConfig()
+    init(url: URL = ConfigStore.dir.appendingPathComponent("config.json")) {
+        self.url = url
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        self._config = (try? JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: url))) ?? AppConfig()
     }
 
     func device(named name: String?) -> DeviceConfig? {
@@ -782,9 +861,9 @@ final class ConfigStore {
         return result
     }
 
-    private func save() {
+    private func saveLocked(_ snapshot: AppConfig) {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? enc.encode(config).write(to: url, options: .atomic)
+        try? enc.encode(snapshot).write(to: url, options: .atomic)
     }
 }

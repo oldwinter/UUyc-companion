@@ -297,7 +297,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         windowSyncServer.fitWindowHandler = { [weak self] req, width, height, hiDPI in
             guard let self else {
-                return FitWindowResponse(ok: false, device: req.device, width: width, height: height, logicalWidth: width, logicalHeight: height, hiDPI: hiDPI, saved: false, slotName: req.slotName)
+                return FitWindowResponse(
+                    ok: false,
+                    device: AppConfig.sanitizeDeviceName(req.device),
+                    width: width,
+                    height: height,
+                    logicalWidth: hiDPI ? width / 2 : width,
+                    logicalHeight: hiDPI ? height / 2 : height,
+                    hiDPI: hiDPI,
+                    saved: false,
+                    slotName: AppConfig.sanitizeSlotName(req.slotName)
+                )
             }
             let applied = self.coordinator.applyWindowFit(
                 device: req.device,
@@ -308,7 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 slotName: req.slotName
             )
             return FitWindowResponse(
-                ok: true,
+                ok: applied.ok,
                 device: applied.device,
                 width: applied.width,
                 height: applied.height,
@@ -316,7 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 logicalHeight: applied.logicalHeight,
                 hiDPI: applied.hiDPI,
                 saved: applied.saved,
-                slotName: req.slotName
+                slotName: applied.slotName
             )
         }
     }

@@ -660,22 +660,35 @@ final class DisplayManager {
         if observeExternalChanges {
             startObservingExternalChanges()
         }
-        if let data = try? Data(contentsOf: sessionMarkerURL) {
+        var sessionConfirmedEmpty = false
+        do {
+            let data = try Data(contentsOf: sessionMarkerURL)
             if let dict = try? JSONDecoder().decode([String: SavedDisplayState].self, from: data) {
                 for (k, v) in dict {
                     if let id = UInt32(k), !PhysicalDisplays.isVirtual(id), !PhysicalDisplays.isHeadlessPlaceholder(id) {
                         savedStates[id] = v
                     }
                 }
+                sessionConfirmedEmpty = savedStates.isEmpty
             } else if let legacy = try? JSONSerialization.jsonObject(with: data) as? [String: [Double]] {
                 for (k, v) in legacy where v.count == 2 {
                     if let id = UInt32(k), !PhysicalDisplays.isVirtual(id), !PhysicalDisplays.isHeadlessPlaceholder(id) {
                         savedStates[id] = SavedDisplayState(x: v[0], y: v[1])
                     }
                 }
+                sessionConfirmedEmpty = savedStates.isEmpty
+            } else {
+                Log.info("⚠️ 解析 \(sessionMarkerURL.lastPathComponent) 失败，保留原文件以防丢失布局恢复记录")
             }
+        } catch where PhysicalDisplays.isNoSuchFileError(error) {
+            // 无残留 session.json，属正常状态
+        } catch {
+            Log.info("⚠️ 读取 \(sessionMarkerURL.lastPathComponent) 失败（保留原文件以防丢失有效布局记录）：\(error.localizedDescription)")
         }
-        if savedStates.isEmpty && FileManager.default.fileExists(atPath: sessionMarkerURL.path) {
+
+        // 仅当外屏与暗屏均无待恢复任务且已明确解码确认 session.json 为空时才清理，
+        // 严禁在读取报 EACCES/I/O 错或外屏仍待恢复时误删有效的 session.json
+        if sessionConfirmedEmpty && !physicalOff && !builtInDimmed {
             try? FileManager.default.removeItem(at: sessionMarkerURL)
         }
         // 所有启动恢复（含已重新在线的内建屏告警核验与可重试外接物理屏）统一归入 step() / runCG 的 3 轮有界重试计数，

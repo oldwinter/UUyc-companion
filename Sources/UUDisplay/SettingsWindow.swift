@@ -40,6 +40,7 @@ final class SettingsModel: ObservableObject {
     @Published var windowSyncRunning = false
     @Published var windowSyncError: String?
     @Published var syncActionHint: String?
+    @Published var syncActionHintIsError = false
 
     let devices: WizardModel
     var onConfigChanged: (() -> Void)?
@@ -210,24 +211,38 @@ final class SettingsModel: ObservableObject {
         onPaneChanged?(expanded)
     }
 
-    func devicesSaved() {
+    private func clearSavedHint() {
         savedHintWorkItem?.cancel()
         savedHintWorkItem = nil
-        if !keepWarmDevice.isEmpty {
-            let stillValid = store.config.devices.contains {
-                $0.name == keepWarmDevice && $0.shouldApplyStaticResolution
-            }
-            if !stillValid {
-                let clearedOK = store.update { $0.keepWarmDevice = nil }
-                keepWarmDevice = store.config.keepWarmDevice ?? ""
-                if !clearedOK {
-                    savedHint = false
-                    showSyncHint("⚠️ 保存配置失败，已恢复原设置")
-                    return
-                }
-            }
+        savedHint = false
+    }
+
+    private func clearSyncErrorHintIfNeeded() {
+        if syncActionHintIsError {
+            syncHintWorkItem?.cancel()
+            syncHintWorkItem = nil
+            syncActionHint = nil
+            syncActionHintIsError = false
         }
+    }
+
+    func devicesSaved() {
+        clearSavedHint()
+        let stillValid = keepWarmDevice.isEmpty || store.config.devices.contains {
+            $0.name == keepWarmDevice && $0.shouldApplyStaticResolution
+        }
+        var keepWarmUpdateOK = true
+        if !stillValid && store.config.keepWarmDevice != nil {
+            keepWarmUpdateOK = store.update { $0.keepWarmDevice = nil }
+        }
+        keepWarmDevice = store.config.keepWarmDevice ?? ""
+        // 设备变更已持久化提交，无论附属 keepWarm 清理是否成功都必须立即发出变更通知
         onConfigChanged?()
+        guard keepWarmUpdateOK else {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+            return
+        }
+        clearSyncErrorHintIfNeeded()
         savedHint = true
         let work = DispatchWorkItem { [weak self] in
             self?.savedHint = false
@@ -238,9 +253,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func devicesSaveFailed() {
-        savedHintWorkItem?.cancel()
-        savedHintWorkItem = nil
-        savedHint = false
+        clearSavedHint()
     }
 
     func setKeepWarmDevice(_ name: String) {
@@ -248,11 +261,12 @@ final class SettingsModel: ObservableObject {
         let ok = store.update { $0.keepWarmDevice = target }
         keepWarmDevice = store.config.keepWarmDevice ?? ""
         if ok {
+            clearSyncErrorHintIfNeeded()
             Log.info("设置：空闲时保持虚拟屏就绪 → \(name.isEmpty ? "关" : name)")
             onConfigChanged?()
         } else {
             Log.info("❌ 保存空闲保活设备设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
         }
     }
 
@@ -271,9 +285,10 @@ final class SettingsModel: ObservableObject {
         let ok = setPaused?(!on) ?? false
         autoVirtual = !store.config.paused
         if ok {
+            clearSyncErrorHintIfNeeded()
             Log.info("设置：自动启动虚拟屏 → \(on ? "开" : "关")")
         } else {
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
         }
         if !fallbackAvailable && expanded == .fallback {
             withAnimation { expanded = nil }
@@ -285,11 +300,12 @@ final class SettingsModel: ObservableObject {
         let ok = store.update { $0.rememberLastResolution = on }
         rememberLastResolution = store.config.shouldRememberLastResolution
         if ok {
+            clearSyncErrorHintIfNeeded()
             Log.info("设置：自动记住各设备上次分辨率 → \(on ? "开" : "关")")
             onConfigChanged?()
         } else {
             Log.info("❌ 保存自动记住分辨率设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
         }
     }
 
@@ -297,10 +313,11 @@ final class SettingsModel: ObservableObject {
         let ok = store.update { $0.disconnectGraceSeconds = seconds }
         disconnectGraceSeconds = store.config.effectiveDisconnectGraceSeconds
         if ok {
+            clearSyncErrorHintIfNeeded()
             Log.info("设置：断线虚拟屏复用宽限期 → \(seconds) 秒")
         } else {
             Log.info("❌ 保存断线宽限期设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
         }
     }
 
@@ -308,18 +325,21 @@ final class SettingsModel: ObservableObject {
         let ok = store.update { $0.fallbackToLastOnUnknown = on }
         fallbackToLastOnUnknown = store.config.shouldFallbackToLastOnUnknown
         if ok {
+            clearSyncErrorHintIfNeeded()
             Log.info("设置：未读到控制端名时回退最近一次规格 → \(on ? "开" : "关")")
         } else {
             Log.info("❌ 保存未知设备容错回退设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
         }
     }
 
     func toggleDimBuiltInDisplay(_ on: Bool) {
         let ok = setDimBuiltInDisplay?(on) ?? false
         dimBuiltInDisplay = store.config.shouldDimBuiltInDisplay
-        if !ok {
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        if ok {
+            clearSyncErrorHintIfNeeded()
+        } else {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
         }
         if !fallbackAvailable && expanded == .fallback {
             withAnimation { expanded = nil }
@@ -331,9 +351,10 @@ final class SettingsModel: ObservableObject {
         let ok = setDisablePhysical?(on) ?? false
         disablePhysical = store.config.shouldDisablePhysical
         if ok {
+            clearSyncErrorHintIfNeeded()
             Log.info("设置：自动软关闭物理屏 → \(on ? "开" : "关")")
         } else {
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
         }
         if !fallbackAvailable && expanded == .fallback {
             withAnimation { expanded = nil }
@@ -344,8 +365,10 @@ final class SettingsModel: ObservableObject {
     func toggleAllowDisableBuiltIn(_ on: Bool) {
         let ok = setAllowDisableBuiltIn?(on) ?? false
         allowDisableBuiltIn = store.config.shouldAllowDisableBuiltIn
-        if !ok {
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        if ok {
+            clearSyncErrorHintIfNeeded()
+        } else {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
         }
     }
 
@@ -353,11 +376,12 @@ final class SettingsModel: ObservableObject {
         let ok = store.update { $0.windowSyncEnabled = on }
         windowSyncEnabled = store.config.isWindowSyncEnabled
         if ok {
+            clearSyncErrorHintIfNeeded()
             Log.info("设置：窗口尺寸同步服务 → \(on ? "开" : "关")")
             onWindowSyncConfigChanged?()
         } else {
             Log.info("❌ 保存窗口同步服务开关失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh() }
     }
@@ -366,11 +390,12 @@ final class SettingsModel: ObservableObject {
         let ok = store.update { $0.windowSyncBindAll = on }
         windowSyncBindAll = store.config.shouldWindowSyncBindAll
         if ok {
+            clearSyncErrorHintIfNeeded()
             Log.info("设置：允许局域网/Tailscale 访问窗口同步服务 → \(on ? "开 (0.0.0.0)" : "关 (仅 127.0.0.1)")")
             onWindowSyncConfigChanged?()
         } else {
             Log.info("❌ 保存窗口同步监听地址设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh() }
     }
@@ -392,7 +417,7 @@ final class SettingsModel: ObservableObject {
         if updated != nil {
             showSyncHint("已重新生成 Bearer Token，旧客户端需更新 Token")
         } else {
-            showSyncHint("⚠️ 重置 Token 落盘失败，已保留原 Token 不变")
+            showSyncHint("⚠️ 重置 Token 落盘失败，已保留原 Token 不变", isError: true)
         }
     }
 
@@ -410,11 +435,18 @@ final class SettingsModel: ObservableObject {
         showSyncHint("已复制 Windows / macOS 控制端同步命令模板")
     }
 
-    private func showSyncHint(_ text: String) {
+    private func showSyncHint(_ text: String, isError: Bool = false) {
+        if isError {
+            clearSavedHint()
+        }
         syncHintWorkItem?.cancel()
+        syncActionHintIsError = isError
         syncActionHint = text
         let work = DispatchWorkItem { [weak self] in
-            if self?.syncActionHint == text { self?.syncActionHint = nil }
+            if self?.syncActionHint == text {
+                self?.syncActionHint = nil
+                self?.syncActionHintIsError = false
+            }
             self?.syncHintWorkItem = nil
         }
         syncHintWorkItem = work
@@ -426,9 +458,10 @@ final class SettingsModel: ObservableObject {
         watchdogEnabled = store.config.shouldRunWatchdog
         guard ok else {
             Log.info("❌ 保存看门狗开关失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
             return
         }
+        clearSyncErrorHintIfNeeded()
         Log.info("设置：看门狗 → \(on ? "开" : "关")")
         if on {
             onWatchdogEnabled?()
@@ -442,7 +475,10 @@ final class SettingsModel: ObservableObject {
     func clearBuiltInRecoveryAlertAction() {
         let ok = clearBuiltInAlert?() ?? false
         if ok {
+            clearSyncErrorHintIfNeeded()
             builtInRecoveryRequired = false
+        } else {
+            showSyncHint("⚠️ 清理内建屏恢复告警失败，请检查目录写入权限", isError: true)
         }
         refresh()
     }
@@ -813,7 +849,7 @@ struct ControlledPanel: View {
                     .controlSize(.small)
 
                     if let hint = model.syncActionHint {
-                        Text(hint).font(.caption).foregroundStyle(.green)
+                        Text(hint).font(.caption).foregroundStyle(model.syncActionHintIsError ? .red : .green)
                     }
                 }
             }

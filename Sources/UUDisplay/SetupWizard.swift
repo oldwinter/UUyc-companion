@@ -79,12 +79,18 @@ final class WizardModel: ObservableObject {
         }
     }
 
+    private func cancelPendingDebouncedSave() {
+        saveWork?.cancel()
+        saveWork = nil
+    }
+
     private func setStatusMessage(_ text: String?) {
         hasErrorMessage = false
         message = text
     }
 
     private func setErrorMessage(_ text: String) {
+        cancelPendingDebouncedSave()
         hasErrorMessage = true
         message = text
         onSaveFailed?()
@@ -104,6 +110,7 @@ final class WizardModel: ObservableObject {
     }
 
     func addCustomQuickSpec() {
+        cancelPendingDebouncedSave()
         let title = newSpecTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty,
               let w = newSpecWidth, let h = newSpecHeight,
@@ -134,6 +141,7 @@ final class WizardModel: ObservableObject {
     }
 
     func removeCustomQuickSpec(_ spec: CustomQuickSpec) {
+        cancelPendingDebouncedSave()
         onSaveFailed?()
         let saved = store.update { cfg in
             var list = cfg.effectiveQuickSpecs
@@ -152,6 +160,7 @@ final class WizardModel: ObservableObject {
     }
 
     func resetQuickSpecsToDefaults() {
+        cancelPendingDebouncedSave()
         onSaveFailed?()
         let saved = store.update { $0.customQuickSpecs = nil }
         quickSpecs = store.config.effectiveQuickSpecs
@@ -200,6 +209,7 @@ final class WizardModel: ObservableObject {
     }
 
     func forgetMemory(for deviceName: String) {
+        cancelPendingDebouncedSave()
         onSaveFailed?()
         let saved = store.update { _ = $0.forgetRememberedChoice(for: deviceName) }
         reloadMetadataFromStore()
@@ -226,10 +236,10 @@ final class WizardModel: ObservableObject {
         do {
             let data = try enc.encode(profile)
             try data.write(to: url, options: .atomic)
-            message = "已导出 \(profile.devices.count) 台设备、\(profile.lastUsedByDevice.count) 条记忆与 \(profile.savedSlotsByDevice.values.reduce(0) { $0 + $1.count }) 个槽位。"
+            setStatusMessage("已导出 \(profile.devices.count) 台设备、\(profile.lastUsedByDevice.count) 条记忆与 \(profile.savedSlotsByDevice.values.reduce(0) { $0 + $1.count }) 个槽位。")
             Log.info("导出便携配置成功：\(profile.devices.count) 台设备")
         } catch {
-            message = "导出失败：\(error.localizedDescription)"
+            setErrorMessage("导出失败：\(error.localizedDescription)")
         }
     }
 
@@ -241,11 +251,22 @@ final class WizardModel: ObservableObject {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        cancelPendingDebouncedSave()
+        onSaveFailed?()
         do {
             let data = try Data(contentsOf: url)
             let profile = try JSONDecoder().decode(PortableProfile.self, from: data)
             let cfg: AppConfig = try store.tryUpdate { current in
                 try current.applyPortableProfile(profile)
+                // 单次原子更新内同步清理已失效的 keepWarmDevice，避免拆分二次写盘导致部分提交
+                if let warm = current.keepWarmDevice, !warm.isEmpty {
+                    let stillValid = current.devices.contains {
+                        $0.name == warm && $0.shouldApplyStaticResolution
+                    }
+                    if !stillValid {
+                        current.keepWarmDevice = nil
+                    }
+                }
                 return current
             }
             loading = true
@@ -297,6 +318,7 @@ final class WizardModel: ObservableObject {
                     cfg.platform = d.platform
                     return cfg
                 }
+                self.cancelPendingDebouncedSave()
                 self.loading = true
                 self.rows = merged
                 self.loading = false
@@ -309,25 +331,43 @@ final class WizardModel: ObservableObject {
     }
 
     private func scheduleSave() {
-        saveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.save() }
+        cancelPendingDebouncedSave()
+        let work = DispatchWorkItem { [weak self] in
+            self?.saveWork = nil
+            _ = self?.saveInternal(isDebounced: true)
+        }
         saveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
     }
 
     @discardableResult
     func save() -> Bool {
-        saveWork?.cancel()
-        onSaveFailed?()
+        saveInternal(isDebounced: false)
+    }
+
+    @discardableResult
+    private func saveInternal(isDebounced: Bool) -> Bool {
+        cancelPendingDebouncedSave()
         let editedRows = rows
+        var didChange = false
         let saved = store.update { cfg in
-            cfg.devices = ConfigStore.mergeValidDevices(edited: editedRows, previous: cfg.devices)
+            let merged = ConfigStore.mergeValidDevices(edited: editedRows, previous: cfg.devices)
+            if merged != cfg.devices {
+                didChange = true
+                cfg.devices = merged
+            }
+            // 在同一次原子写盘中同步清理失效的 keepWarmDevice，杜绝设备列表与 keepWarm 拆成两次写盘引发部分提交或漏发通知
+            if let warm = cfg.keepWarmDevice, !warm.isEmpty {
+                let stillValid = cfg.devices.contains {
+                    $0.name == warm && $0.shouldApplyStaticResolution
+                }
+                if !stillValid {
+                    didChange = true
+                    cfg.keepWarmDevice = nil
+                }
+            }
         }
-        if saved {
-            clearErrorMessageIfNeeded()
-            onSaved?()
-            return true
-        } else {
+        guard saved else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
             Log.info("❌ 保存设备配置失败（已回滚）：\(detail)")
             loading = true
@@ -337,6 +377,13 @@ final class WizardModel: ObservableObject {
             setErrorMessage("保存设备配置失败（已恢复原配置）：\(detail)")
             return false
         }
+        // 无实际写入的空防抖回调绝不覆盖已有失败提示，也不虚闪「已自动保存」
+        if isDebounced && !didChange {
+            return true
+        }
+        clearErrorMessageIfNeeded()
+        onSaved?()
+        return true
     }
 }
 

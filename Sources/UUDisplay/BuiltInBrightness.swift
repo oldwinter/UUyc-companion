@@ -153,15 +153,35 @@ enum BuiltInBrightnessController {
         pendingRecords(from: markerURL)
     }
 
-    static func pendingRecords(from url: URL = markerURL) -> [DimmedBuiltInRecord]? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        if let list = try? JSONDecoder().decode([DimmedBuiltInRecord].self, from: data), !list.isEmpty {
-            return list
+    private enum StrictMarkerLoadResult {
+        case missing
+        case loaded([DimmedBuiltInRecord])
+        case failed(String)
+    }
+
+    private static func loadRecordsStrict(from url: URL) -> StrictMarkerLoadResult {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch where PhysicalDisplays.isNoSuchFileError(error) {
+            return .missing
+        } catch {
+            return .failed("读取 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
+        }
+        if let list = try? JSONDecoder().decode([DimmedBuiltInRecord].self, from: data) {
+            return .loaded(list)
         }
         if let single = try? JSONDecoder().decode(DimmedBuiltInRecord.self, from: data) {
-            return [single]
+            return .loaded([single])
         }
-        return nil
+        return .failed("解析 \(url.lastPathComponent) 失败（文件内容异常）")
+    }
+
+    static func pendingRecords(from url: URL = markerURL) -> [DimmedBuiltInRecord]? {
+        guard case .loaded(let list) = loadRecordsStrict(from: url), !list.isEmpty else {
+            return nil
+        }
+        return list
     }
 
     @discardableResult
@@ -283,7 +303,19 @@ enum BuiltInBrightnessController {
         markerURL: URL = BuiltInBrightnessController.markerURL,
         backend: Backend = liveBackend
     ) -> Bool {
-        guard let records = pendingRecords(from: markerURL), !records.isEmpty else { return true }
+        let records: [DimmedBuiltInRecord]
+        switch loadRecordsStrict(from: markerURL) {
+        case .missing:
+            return true
+        case .failed(let detail):
+            Log.info("❌ 无法读取内建屏亮度恢复标记（\(reason)）：\(detail)")
+            return false
+        case .loaded(let loaded):
+            if loaded.isEmpty {
+                return saveRecords([], to: markerURL)
+            }
+            records = loaded
+        }
         let online = onlineDisplayIDs ?? Set(PhysicalDisplays.onlineDisplays())
         var remaining: [DimmedBuiltInRecord] = []
         var restoredIDs: [CGDirectDisplayID] = []

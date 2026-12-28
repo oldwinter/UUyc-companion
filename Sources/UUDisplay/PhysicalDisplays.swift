@@ -237,21 +237,34 @@ enum PhysicalDisplays {
     static var builtInRecoveryAlerts: [DisabledDisplayRecord] { builtInRecoveryAlerts(from: markerURL) }
     static var hasBuiltInRecoveryAlert: Bool { !builtInRecoveryAlerts.isEmpty }
 
-    static func pendingRecords(
+    private enum StrictMarkerLoadResult {
+        case missing
+        case loaded([DisabledDisplayRecord])
+        case failed(String)
+    }
+
+    private static func loadRecordsStrict(
         from url: URL,
         isOnlineLookup: (CGDirectDisplayID) -> Bool = { CGDisplayIsOnline($0) != 0 },
         isBuiltInLookup: (CGDirectDisplayID) -> Bool = { isBuiltIn($0) },
         vendorLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayVendorNumber($0) },
         modelLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayModelNumber($0) }
-    ) -> [DisabledDisplayRecord]? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+    ) -> StrictMarkerLoadResult {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch where isNoSuchFileError(error) {
+            return .missing
+        } catch {
+            return .failed("读取 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
+        }
         if let records = try? JSONDecoder().decode([DisabledDisplayRecord].self, from: data) {
-            return records.isEmpty ? nil : records
+            return .loaded(records)
         }
         // 向后兼容旧版 [UInt32] 数组格式：
         // 若目标 ID 已离线，CGDisplayIsBuiltin(离线ID) 会返回 false，绝不能误信任其为非内建屏，保守标记 identityUnknown=true
-        if let legacyIDs = try? JSONDecoder().decode([CGDirectDisplayID].self, from: data), !legacyIDs.isEmpty {
-            return legacyIDs.map { id in
+        if let legacyIDs = try? JSONDecoder().decode([CGDirectDisplayID].self, from: data) {
+            let migrated = legacyIDs.map { id in
                 let online = isOnlineLookup(id)
                 let builtIn = isBuiltInLookup(id)
                 let unknown = !online && !builtIn
@@ -264,8 +277,28 @@ enum PhysicalDisplays {
                     identityUnknown: unknown ? true : nil
                 )
             }
+            return .loaded(migrated)
         }
-        return nil
+        return .failed("解析 \(url.lastPathComponent) 失败（文件内容异常）")
+    }
+
+    static func pendingRecords(
+        from url: URL,
+        isOnlineLookup: (CGDirectDisplayID) -> Bool = { CGDisplayIsOnline($0) != 0 },
+        isBuiltInLookup: (CGDirectDisplayID) -> Bool = { isBuiltIn($0) },
+        vendorLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayVendorNumber($0) },
+        modelLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayModelNumber($0) }
+    ) -> [DisabledDisplayRecord]? {
+        guard case .loaded(let records) = loadRecordsStrict(
+            from: url,
+            isOnlineLookup: isOnlineLookup,
+            isBuiltInLookup: isBuiltInLookup,
+            vendorLookup: vendorLookup,
+            modelLookup: modelLookup
+        ), !records.isEmpty else {
+            return nil
+        }
+        return records
     }
 
     static func pending(from url: URL) -> [CGDirectDisplayID]? {
@@ -567,7 +600,19 @@ enum PhysicalDisplays {
         retryAlertedBuiltIn: Bool = false,
         markerURL: URL = PhysicalDisplays.markerURL
     ) -> Bool {
-        guard let records = pendingRecords(from: markerURL), !records.isEmpty else { return true }
+        let records: [DisabledDisplayRecord]
+        switch loadRecordsStrict(from: markerURL) {
+        case .missing:
+            return true
+        case .failed(let detail):
+            Log.info("❌ 无法读取物理屏恢复标记（\(reason)）：\(detail)")
+            return false
+        case .loaded(let loaded):
+            if loaded.isEmpty {
+                return saveRecords([], to: markerURL)
+            }
+            records = loaded
+        }
         guard let setEnabled else { return false }
 
         let result = restoreRecords(

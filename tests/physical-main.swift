@@ -948,6 +948,10 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
                          "父目录 0000（EACCES）时 PhysicalDisplays.clearMarker 绝不能返回 true")
             precondition(!BuiltInBrightnessController.clearMarker(at: lockedDimFile),
                          "父目录 0000（EACCES）时 BuiltInBrightnessController.clearMarker 绝不能返回 true")
+            precondition(!PhysicalDisplays.restore(reason: "父目录无权限测试", markerURL: lockedPhysFile),
+                         "父目录 0000（EACCES）时 PhysicalDisplays.restore 必须返回 false 而非误判无标记返回 true")
+            precondition(!BuiltInBrightnessController.restore(reason: "父目录无权限测试", onlineDisplayIDs: [1], markerURL: lockedDimFile, backend: mockBackend),
+                         "父目录 0000（EACCES）时 BuiltInBrightnessController.restore 必须返回 false 而非误判无标记返回 true")
 
             let missingFile = tempDir.appendingPathComponent("truly-missing-marker.json")
             precondition(PhysicalDisplays.clearBuiltInRecoveryAlerts(at: missingFile),
@@ -956,6 +960,41 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
                          "文件真实不存在（ENOENT）时 PhysicalDisplays.clearMarker 应返回 true")
             precondition(BuiltInBrightnessController.clearMarker(at: missingFile),
                          "文件真实不存在（ENOENT）时 BuiltInBrightnessController.clearMarker 应返回 true")
+            precondition(PhysicalDisplays.restore(reason: "真实缺失标记测试", markerURL: missingFile),
+                         "文件真实不存在（ENOENT）时 PhysicalDisplays.restore 应返回 true")
+            precondition(BuiltInBrightnessController.restore(reason: "真实缺失标记测试", onlineDisplayIDs: [1], markerURL: missingFile, backend: mockBackend),
+                         "文件真实不存在（ENOENT）时 BuiltInBrightnessController.restore 应返回 true")
+
+            // 18m. 外屏待恢复时权限为 0000 的有效 session.json 必须完整保留（绝不因读取报 EACCES 而误删有效布局文件）
+            let permSessDir = tempDir.appendingPathComponent("perm-session-preserve-dir")
+            try! FileManager.default.createDirectory(at: permSessDir, withIntermediateDirectories: true)
+            let permPhysURL = permSessDir.appendingPathComponent("disabled-displays.json")
+            let permSessURL = permSessDir.appendingPathComponent("session.json")
+            let permDimURL = permSessDir.appendingPathComponent("dimmed-builtin.json")
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: permPhysURL)
+            try! JSONEncoder().encode(["2": SavedDisplayState(x: 0, y: 0, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60)]).write(to: permSessURL)
+            try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o000)], ofItemAtPath: permSessURL.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: permSessURL.path) }
+
+            let permSessDM = DisplayManager(physicalMarkerURL: permPhysURL, sessionMarkerURL: permSessURL, brightnessMarkerURL: permDimURL)
+            permSessDM.settleTimeScale = 0.005
+            permSessDM.onlineDisplaysProvider = { [] }
+            permSessDM.physicalRestoreHandler = { _, _ in false }
+            permSessDM.recoverIfNeeded(
+                physicalMarkerURL: permPhysURL,
+                sessionMarkerURL: permSessURL,
+                brightnessMarkerURL: permDimURL,
+                observeExternalChanges: false
+            )
+            let permSessDeadline = Date().addingTimeInterval(2.0)
+            while (!permSessDM.physicalRestorePausedUntilWake || permSessDM.isBusy) && Date() < permSessDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(FileManager.default.fileExists(atPath: permSessURL.path),
+                         "外屏待恢复且 session.json 为 0000 不可读时绝不能误删有效的 session.json")
+            try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: permSessURL.path)
+            let preservedSession = try! JSONDecoder().decode([String: SavedDisplayState].self, from: Data(contentsOf: permSessURL))
+            precondition(preservedSession["2"]?.width == 2560, "保留的 session.json 内容必须 100% 完好")
         }
 
         // 19. dimmed-builtin.json 删除/回滚 I/O 失败透传测试：只读目录下清理失败绝不能被静默吞错

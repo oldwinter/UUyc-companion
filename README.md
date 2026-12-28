@@ -266,12 +266,14 @@ cd UUyc-companion && scripts/build-app.sh
 <details>
 <summary><b>工作原理</b></summary>
 
-- **检测连接**：UU远程 被操控时，会在每块屏幕上铺一层透明窗口，本软件据此判断有没有设备连上
+- **检测连接**：综合 UU远程 的覆盖窗口、防止屏幕休眠的系统断言和本机被控表格，判断有没有设备连上
 - **识别设备**：通过 macOS 辅助功能接口读取 UU远程 窗口里「本机被控中」显示的设备名称
 - **虚拟屏幕**：用 CoreGraphics 未公开的 `CGVirtualDisplay` 创建一块指定分辨率的高清屏幕，并设为主屏幕
 - **关闭其他屏幕**：用未公开的 `CGSConfigureDisplayEnabled` 暂时停用其他显示器；停用前会把要恢复的屏幕记下来
 - **守护助手**：一个独立的 LaunchAgent 进程，每 5 秒检查一次，发现主程序退出、卡住或 UU远程 已断开时，按记录恢复屏幕
 </details>
+
+有关连接判定、虚拟屏切换、异常恢复和构建依赖的设计取舍，见[架构决策记录（ADR）](docs/adr/README.md)。
 
 ## 致谢
 

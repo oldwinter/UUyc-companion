@@ -399,6 +399,9 @@ final class DisplayManager {
 
     func remove(completion: (() -> Void)? = nil) {
         let hadTarget = (desired != nil)
+        // 会话结束/断开路径一律清除本次会话的手动恢复覆盖标志，避免 noAdjust 手动恢复后遗留到下一会话导致禁屏失效；
+        // 同时绝不顺带清零未清除磁盘标记的 restoreFailCount 或退避标志
+        physicalOverride = false
         if let completion {
             if let existing = shutdownCompletion {
                 shutdownCompletion = {
@@ -443,7 +446,6 @@ final class DisplayManager {
         desired = nil
         failedCfg = nil
         inPlaceFailedCfg = nil
-        physicalOverride = false
         stateRestoreFailCount = 0
         stateRestoreGaveUp = false
         sleepWaitLogged = false
@@ -455,6 +457,11 @@ final class DisplayManager {
         virtualDropRecheckWorkItem = nil
         virtualDropRecheckDisplayID = nil
         kick()
+    }
+
+    /// 清除当前会话的手动恢复覆盖标志（供断线转入 keepWarm / 宽限期调用，绝不触碰重试计数）
+    func clearPhysicalOverride() {
+        physicalOverride = false
     }
 
     func disablePhysicalIfNeeded() {
@@ -1253,10 +1260,15 @@ final class DisplayManager {
         virtualDropRecheckWorkItem?.cancel()
         virtualDropRecheckWorkItem = nil
         virtualDropRecheckDisplayID = nil
-        // 虚拟屏成功新建切换了非空配置：重置此前可能遗留的物理屏/亮度恢复退避计数
-        restoreFailCount = 0
-        physicalRestorePausedUntilWake = false
-        brightnessRestorePausedUntilWake = false
+        // 仅当磁盘恢复标记已实际清零时重置退避计数；若仍存在未清除的只读/待恢复标记（例如 keepWarm 启动路径），
+        // 绝不无条件清零导致 3+3=6 次自动恢复
+        if !physicalOff {
+            restoreFailCount = 0
+            physicalRestorePausedUntilWake = false
+        }
+        if !builtInDimmed {
+            brightnessRestorePausedUntilWake = false
+        }
         dimPausedUntilWake = false
         Log.info("✅ 已创建虚拟屏 #\(display.displayID) \(cfg.name) \(cfg.sizeLabel)（上限 \(maxW)×\(maxH)）")
         onVirtualDisplayChange?(display.displayID, cfg)

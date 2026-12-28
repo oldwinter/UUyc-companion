@@ -295,17 +295,36 @@ enum PhysicalDisplays {
         }
     }
 
-    /// 仅清理已确认恢复的内建屏/未知离线屏告警（保留仍待恢复的普通物理屏记录）
+    /// 仅清理已确认恢复的内建屏/未知离线屏告警（保留仍待恢复的普通物理屏记录）。
+    /// 读取或解析标记文件失败时绝不删文件，避免丢失可能共存的其他物理屏待恢复记录。
     @discardableResult
     static func clearBuiltInRecoveryAlerts(at url: URL = markerURL) -> Bool {
-        guard let records = pendingRecords(from: url) else {
-            return clearMarker(at: url)
+        guard FileManager.default.fileExists(atPath: url.path) else { return true }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let err as NSError where err.domain == NSCocoaErrorDomain && (err.code == NSFileReadNoSuchFileError || err.code == NSFileNoSuchFileError) {
+            return true
+        } catch {
+            Log.info("❌ 读取 \(url.lastPathComponent) 失败，拒绝删除以防丢失其他待恢复记录：\(error.localizedDescription)")
+            return false
         }
-        let kept = records.filter { !($0.requiresBuiltInGuard && $0.isRecoveryRequired) }
-        if kept == records {
+        if let records = try? JSONDecoder().decode([DisabledDisplayRecord].self, from: data) {
+            if records.isEmpty {
+                return saveRecords([], to: url)
+            }
+            let kept = records.filter { !($0.requiresBuiltInGuard && $0.isRecoveryRequired) }
+            if kept == records {
+                return true
+            }
+            return saveRecords(kept, to: url)
+        }
+        // 旧版 [UInt32] 数组格式不含内建屏告警标记，保留原文件供物理屏恢复流程处理
+        if (try? JSONDecoder().decode([CGDirectDisplayID].self, from: data)) != nil {
             return true
         }
-        return saveRecords(kept, to: url)
+        Log.info("⚠️ 解析 \(url.lastPathComponent) 失败，无法确认内容为空或无混合待恢复记录，拒绝删除该文件")
+        return false
     }
 
     @discardableResult

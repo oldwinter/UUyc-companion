@@ -25,11 +25,12 @@ final class WizardModel: ObservableObject {
     /// 自动保存或导入配置后回调
     var onSaved: (() -> Void)?
 
-    private var store: ConfigStore { ConfigStore.shared }
+    private let store: ConfigStore
     private var loading = false
     private var saveWork: DispatchWorkItem?
 
-    init(forRenderSample: Bool = false) {
+    init(forRenderSample: Bool = false, store: ConfigStore = .shared) {
+        self.store = store
         if forRenderSample {
             loading = true
             trusted = true
@@ -87,31 +88,53 @@ final class WizardModel: ObservableObject {
             return
         }
         let spec = CustomQuickSpec(title: title, width: w, height: h, hiDPI: newSpecHiDPI)
-        var list = store.config.effectiveQuickSpecs
-        list.removeAll { $0.title == title }
-        list.append(spec)
-        store.config.customQuickSpecs = list
-        quickSpecs = list
-        newSpecTitle = ""
-        newSpecWidth = nil
-        newSpecHeight = nil
-        message = "已添加快捷规格「\(title)」。"
-        onSaved?()
+        let saved = store.update { cfg in
+            var list = cfg.effectiveQuickSpecs
+            list.removeAll { $0.title == title }
+            list.append(spec)
+            cfg.customQuickSpecs = list
+        }
+        quickSpecs = store.config.effectiveQuickSpecs
+        if saved {
+            newSpecTitle = ""
+            newSpecWidth = nil
+            newSpecHeight = nil
+            message = "已添加快捷规格「\(title)」。"
+            onSaved?()
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 添加快捷规格保存失败（已回滚）：\(detail)")
+            message = "保存快捷规格失败（已恢复原配置）：\(detail)"
+        }
     }
 
     func removeCustomQuickSpec(_ spec: CustomQuickSpec) {
-        var list = store.config.effectiveQuickSpecs
-        list.removeAll { $0.id == spec.id }
-        store.config.customQuickSpecs = list.isEmpty ? nil : list
+        let saved = store.update { cfg in
+            var list = cfg.effectiveQuickSpecs
+            list.removeAll { $0.id == spec.id }
+            cfg.customQuickSpecs = list.isEmpty ? nil : list
+        }
         quickSpecs = store.config.effectiveQuickSpecs
-        onSaved?()
+        if saved {
+            onSaved?()
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 删除快捷规格保存失败（已回滚）：\(detail)")
+            message = "删除快捷规格失败（已恢复原配置）：\(detail)"
+        }
     }
 
     func resetQuickSpecsToDefaults() {
-        store.config.customQuickSpecs = nil
-        quickSpecs = CustomQuickSpec.defaults
-        message = "已恢复默认 4 项常用快捷规格。"
-        onSaved?()
+        let saved = store.update { $0.customQuickSpecs = nil }
+        quickSpecs = store.config.effectiveQuickSpecs
+        if saved {
+            message = "已恢复默认 4 项常用快捷规格。"
+            onSaved?()
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 重置快捷规格保存失败（已回滚）：\(detail)")
+            message = "重置快捷规格失败（已恢复原配置）：\(detail)"
+        }
     }
 
     /// 存在手机/平板且所有电脑端均未开启自定义且无历史记忆时，默认折叠电脑分组以突出移动设备
@@ -149,9 +172,15 @@ final class WizardModel: ObservableObject {
     }
 
     func forgetMemory(for deviceName: String) {
-        store.update { _ = $0.forgetRememberedChoice(for: deviceName) }
+        let saved = store.update { _ = $0.forgetRememberedChoice(for: deviceName) }
         reloadMetadataFromStore()
-        onSaved?()
+        if saved {
+            onSaved?()
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 忘记「\(deviceName)」设备记忆写盘失败（已回滚）：\(detail)")
+            message = "忘记设备记忆失败（已恢复原配置）：\(detail)"
+        }
     }
 
     /// 导出多机共享便携配置（严格排除单机硬件策略与同步服务开关）
@@ -242,8 +271,9 @@ final class WizardModel: ObservableObject {
                 self.rows = merged
                 self.loading = false
                 self.updateDefaultCollapse()
-                self.message = "已从 UU远程 同步 \(found.count) 台设备（不含这台 Mac），并已自动保存。"
-                self.save()
+                if self.save() {
+                    self.message = "已从 UU远程 同步 \(found.count) 台设备（不含这台 Mac），并已自动保存。"
+                }
             }
         }
     }
@@ -255,11 +285,26 @@ final class WizardModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
     }
 
-    func save() {
+    @discardableResult
+    func save() -> Bool {
         saveWork?.cancel()
-        let validMerged = ConfigStore.mergeValidDevices(edited: rows, previous: store.config.devices)
-        store.config.devices = validMerged
-        onSaved?()
+        let editedRows = rows
+        let saved = store.update { cfg in
+            cfg.devices = ConfigStore.mergeValidDevices(edited: editedRows, previous: cfg.devices)
+        }
+        if saved {
+            onSaved?()
+            return true
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 保存设备配置失败（已回滚）：\(detail)")
+            message = "保存设备配置失败（已恢复原配置）：\(detail)"
+            loading = true
+            rows = store.config.devices
+            loading = false
+            reloadMetadataFromStore()
+            return false
+        }
     }
 }
 

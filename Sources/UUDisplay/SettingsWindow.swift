@@ -45,10 +45,10 @@ final class SettingsModel: ObservableObject {
     var onConfigChanged: (() -> Void)?
     var onPaneChanged: ((SettingsPane?) -> Void)?
     var onWatchdogEnabled: (() -> Void)?
-    var setDisablePhysical: ((Bool) -> Void)?
-    var setAllowDisableBuiltIn: ((Bool) -> Void)?
-    var setDimBuiltInDisplay: ((Bool) -> Void)?
-    var setPaused: ((Bool) -> Void)?
+    var setDisablePhysical: ((Bool) -> Bool)?
+    var setAllowDisableBuiltIn: ((Bool) -> Bool)?
+    var setDimBuiltInDisplay: ((Bool) -> Bool)?
+    var setPaused: ((Bool) -> Bool)?
     var restorePhysical: (() -> Void)?
     var clearBuiltInAlert: (() -> Bool)?
     var openPermissions: (() -> Void)?
@@ -57,9 +57,10 @@ final class SettingsModel: ObservableObject {
     weak var windowSyncServer: WindowSyncServer?
     var onWindowSyncConfigChanged: (() -> Void)?
     private var timer: Timer?
-    private var store: ConfigStore { ConfigStore.shared }
+    private let store: ConfigStore
 
-    init(forRenderSample: Bool = false) {
+    init(forRenderSample: Bool = false, store: ConfigStore = .shared) {
+        self.store = store
         if forRenderSample {
             autoVirtual = true
             disablePhysical = true
@@ -93,7 +94,7 @@ final class SettingsModel: ObservableObject {
             return
         }
 
-        let cfg = ConfigStore.shared.config
+        let cfg = store.config
         autoVirtual = !cfg.paused
         disablePhysical = cfg.shouldDisablePhysical
         allowDisableBuiltIn = cfg.shouldAllowDisableBuiltIn
@@ -113,7 +114,7 @@ final class SettingsModel: ObservableObject {
         windowSyncEnabled = cfg.isWindowSyncEnabled
         windowSyncBindAll = cfg.shouldWindowSyncBindAll
         windowSyncPort = cfg.effectiveWindowSyncPort
-        devices = WizardModel()
+        devices = WizardModel(store: store)
         devices.onSaved = { [weak self] in self?.devicesSaved() }
     }
 
@@ -203,8 +204,8 @@ final class SettingsModel: ObservableObject {
                 $0.name == keepWarmDevice && $0.shouldApplyStaticResolution
             }
             if !stillValid {
-                keepWarmDevice = ""
-                store.config.keepWarmDevice = nil
+                _ = store.update { $0.keepWarmDevice = nil }
+                keepWarmDevice = store.config.keepWarmDevice ?? ""
             }
         }
         onConfigChanged?()
@@ -213,10 +214,16 @@ final class SettingsModel: ObservableObject {
     }
 
     func setKeepWarmDevice(_ name: String) {
-        keepWarmDevice = name
-        store.config.keepWarmDevice = name.isEmpty ? nil : name
-        Log.info("设置：空闲时保持虚拟屏就绪 → \(name.isEmpty ? "关" : name)")
-        onConfigChanged?()
+        let target: String? = name.isEmpty ? nil : name
+        let ok = store.update { $0.keepWarmDevice = target }
+        keepWarmDevice = store.config.keepWarmDevice ?? ""
+        if ok {
+            Log.info("设置：空闲时保持虚拟屏就绪 → \(name.isEmpty ? "关" : name)")
+            onConfigChanged?()
+        } else {
+            Log.info("❌ 保存空闲保活设备设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        }
     }
 
     func toggleLaunchAtLogin(_ on: Bool) {
@@ -231,9 +238,13 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleAutoVirtual(_ on: Bool) {
-        autoVirtual = on
-        setPaused?(!on)
-        Log.info("设置：自动启动虚拟屏 → \(on ? "开" : "关")")
+        let ok = setPaused?(!on) ?? false
+        autoVirtual = !store.config.paused
+        if ok {
+            Log.info("设置：自动启动虚拟屏 → \(on ? "开" : "关")")
+        } else {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        }
         if !fallbackAvailable && expanded == .fallback {
             withAnimation { expanded = nil }
             onPaneChanged?(nil)
@@ -241,27 +252,45 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleRememberLastResolution(_ on: Bool) {
-        rememberLastResolution = on
-        store.config.rememberLastResolution = on
-        Log.info("设置：自动记住各设备上次分辨率 → \(on ? "开" : "关")")
-        onConfigChanged?()
+        let ok = store.update { $0.rememberLastResolution = on }
+        rememberLastResolution = store.config.shouldRememberLastResolution
+        if ok {
+            Log.info("设置：自动记住各设备上次分辨率 → \(on ? "开" : "关")")
+            onConfigChanged?()
+        } else {
+            Log.info("❌ 保存自动记住分辨率设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        }
     }
 
     func setDisconnectGraceSeconds(_ seconds: Int) {
-        disconnectGraceSeconds = seconds
-        store.config.disconnectGraceSeconds = seconds
-        Log.info("设置：断线虚拟屏复用宽限期 → \(seconds) 秒")
+        let ok = store.update { $0.disconnectGraceSeconds = seconds }
+        disconnectGraceSeconds = store.config.effectiveDisconnectGraceSeconds
+        if ok {
+            Log.info("设置：断线虚拟屏复用宽限期 → \(seconds) 秒")
+        } else {
+            Log.info("❌ 保存断线宽限期设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        }
     }
 
     func toggleFallbackToLastOnUnknown(_ on: Bool) {
-        fallbackToLastOnUnknown = on
-        store.config.fallbackToLastOnUnknown = on
-        Log.info("设置：未读到控制端名时回退最近一次规格 → \(on ? "开" : "关")")
+        let ok = store.update { $0.fallbackToLastOnUnknown = on }
+        fallbackToLastOnUnknown = store.config.shouldFallbackToLastOnUnknown
+        if ok {
+            Log.info("设置：未读到控制端名时回退最近一次规格 → \(on ? "开" : "关")")
+        } else {
+            Log.info("❌ 保存未知设备容错回退设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        }
     }
 
     func toggleDimBuiltInDisplay(_ on: Bool) {
-        dimBuiltInDisplay = on
-        setDimBuiltInDisplay?(on)
+        let ok = setDimBuiltInDisplay?(on) ?? false
+        dimBuiltInDisplay = store.config.shouldDimBuiltInDisplay
+        if !ok {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        }
         if !fallbackAvailable && expanded == .fallback {
             withAnimation { expanded = nil }
             onPaneChanged?(nil)
@@ -269,9 +298,13 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleDisablePhysical(_ on: Bool) {
-        disablePhysical = on
-        setDisablePhysical?(on)
-        Log.info("设置：自动软关闭物理屏 → \(on ? "开" : "关")")
+        let ok = setDisablePhysical?(on) ?? false
+        disablePhysical = store.config.shouldDisablePhysical
+        if ok {
+            Log.info("设置：自动软关闭物理屏 → \(on ? "开" : "关")")
+        } else {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        }
         if !fallbackAvailable && expanded == .fallback {
             withAnimation { expanded = nil }
             onPaneChanged?(nil)
@@ -279,23 +312,36 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleAllowDisableBuiltIn(_ on: Bool) {
-        allowDisableBuiltIn = on
-        setAllowDisableBuiltIn?(on)
+        let ok = setAllowDisableBuiltIn?(on) ?? false
+        allowDisableBuiltIn = store.config.shouldAllowDisableBuiltIn
+        if !ok {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        }
     }
 
     func toggleWindowSyncEnabled(_ on: Bool) {
-        windowSyncEnabled = on
-        store.config.windowSyncEnabled = on
-        Log.info("设置：窗口尺寸同步服务 → \(on ? "开" : "关")")
-        onWindowSyncConfigChanged?()
+        let ok = store.update { $0.windowSyncEnabled = on }
+        windowSyncEnabled = store.config.isWindowSyncEnabled
+        if ok {
+            Log.info("设置：窗口尺寸同步服务 → \(on ? "开" : "关")")
+            onWindowSyncConfigChanged?()
+        } else {
+            Log.info("❌ 保存窗口同步服务开关失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh() }
     }
 
     func toggleWindowSyncBindAll(_ on: Bool) {
-        windowSyncBindAll = on
-        store.config.windowSyncBindAll = on
-        Log.info("设置：允许局域网/Tailscale 访问窗口同步服务 → \(on ? "开 (0.0.0.0)" : "关 (仅 127.0.0.1)")")
-        onWindowSyncConfigChanged?()
+        let ok = store.update { $0.windowSyncBindAll = on }
+        windowSyncBindAll = store.config.shouldWindowSyncBindAll
+        if ok {
+            Log.info("设置：允许局域网/Tailscale 访问窗口同步服务 → \(on ? "开 (0.0.0.0)" : "关 (仅 127.0.0.1)")")
+            onWindowSyncConfigChanged?()
+        } else {
+            Log.info("❌ 保存窗口同步监听地址设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh() }
     }
 
@@ -342,8 +388,13 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleWatchdog(_ on: Bool) {
-        watchdogEnabled = on
-        store.config.watchdogEnabled = on
+        let ok = store.update { $0.watchdogEnabled = on }
+        watchdogEnabled = store.config.shouldRunWatchdog
+        guard ok else {
+            Log.info("❌ 保存看门狗开关失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+            return
+        }
         Log.info("设置：看门狗 → \(on ? "开" : "关")")
         if on {
             onWatchdogEnabled?()
@@ -1004,10 +1055,10 @@ final class SettingsWindowController {
     var onConfigChanged: (() -> Void)?
     var onPaneChanged: ((SettingsPane?) -> Void)?
     var onWatchdogEnabled: (() -> Void)?
-    var setDisablePhysical: ((Bool) -> Void)?
-    var setAllowDisableBuiltIn: ((Bool) -> Void)?
-    var setDimBuiltInDisplay: ((Bool) -> Void)?
-    var setPaused: ((Bool) -> Void)?
+    var setDisablePhysical: ((Bool) -> Bool)?
+    var setAllowDisableBuiltIn: ((Bool) -> Bool)?
+    var setDimBuiltInDisplay: ((Bool) -> Bool)?
+    var setPaused: ((Bool) -> Bool)?
     var restorePhysical: (() -> Void)?
     var clearBuiltInAlert: (() -> Bool)?
     weak var windowSyncServer: WindowSyncServer?

@@ -170,10 +170,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.onConfigChanged = { [weak self] in self?.coordinator.configChanged() }
         settings.onPaneChanged = { [weak self] in self?.coordinator.lastOpenedSettingsPane = $0 }
         settings.onWatchdogEnabled = { [weak self] in self?.beatHeartbeatIfNeeded(force: true) }
-        settings.setDisablePhysical = { [weak self] in self?.coordinator.setDisablePhysical($0) }
-        settings.setAllowDisableBuiltIn = { [weak self] in self?.coordinator.setAllowDisableBuiltIn($0) }
-        settings.setDimBuiltInDisplay = { [weak self] in self?.coordinator.setDimBuiltInDisplay($0) }
-        settings.setPaused = { [weak self] in self?.coordinator.setPaused($0) }
+        settings.setDisablePhysical = { [weak self] in self?.coordinator.setDisablePhysical($0) ?? false }
+        settings.setAllowDisableBuiltIn = { [weak self] in self?.coordinator.setAllowDisableBuiltIn($0) ?? false }
+        settings.setDimBuiltInDisplay = { [weak self] in self?.coordinator.setDimBuiltInDisplay($0) ?? false }
+        settings.setPaused = { [weak self] in self?.coordinator.setPaused($0) ?? false }
         settings.restorePhysical = { [weak self] in self?.coordinator.restorePhysical() }
         settings.clearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() ?? false }
         settings.openTour = { [weak self] in self?.tour.show() }

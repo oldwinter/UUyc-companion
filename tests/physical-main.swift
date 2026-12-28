@@ -769,6 +769,121 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
             }
             precondition(startupRestoreCalls == DisplayManager.maxPhysicalRestoreRetries && !startupDM.isBusy,
                          "启动恢复触顶后 syncSessionState()/remove() 绝不能重置计数引发二次 3 轮重试，实际 calls=\(startupRestoreCalls)")
+
+            // 18h. keepWarm 启动路径 + 未清除只读标记：启动恢复触顶 3 次后创建 keepWarm 虚拟屏绝不清零计数，总自动恢复严格停在 3 次且 busy==false
+            let kwPhysDir = tempDir.appendingPathComponent("ro-keepwarm-phys-dir")
+            try! FileManager.default.createDirectory(at: kwPhysDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: kwPhysDir.path) }
+            let kwPhysURL = kwPhysDir.appendingPathComponent("disabled-displays.json")
+            let kwSessURL = tempDir.appendingPathComponent("keepwarm-sess.json")
+            let kwDimURL = tempDir.appendingPathComponent("keepwarm-dim.json")
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: kwPhysURL)
+            try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o500)], ofItemAtPath: kwPhysDir.path)
+
+            var kwRestoreCalls = 0
+            var kwOnlineIDs: [CGDirectDisplayID] = []
+            let kwDM = DisplayManager(physicalMarkerURL: kwPhysURL, sessionMarkerURL: kwSessURL, brightnessMarkerURL: kwDimURL)
+            kwDM.settleTimeScale = 0.005
+            kwDM.shouldDisablePhysical = { false }
+            kwDM.isRemoteSessionActive = { false }
+            kwDM.onlineDisplaysProvider = { kwOnlineIDs }
+            kwDM.isMainDisplayProvider = { _ in false }
+            kwDM.promoteMainHandler = { _, _ in .success }
+            kwDM.virtualDisplayFactory = { _, _, _, _ in
+                kwOnlineIDs = [9006]
+                return FakeVirtualDisplay(displayID: 9006)
+            }
+            kwDM.physicalRestoreHandler = { _, _ in
+                kwRestoreCalls += 1
+                return false
+            }
+
+            // 模拟 Coordinator.start() 先 recoverIfNeeded() 再 applyKeepWarmIfIdle() -> display.create(warm)
+            kwDM.recoverIfNeeded(
+                physicalMarkerURL: kwPhysURL,
+                sessionMarkerURL: kwSessURL,
+                brightnessMarkerURL: kwDimURL,
+                observeExternalChanges: false
+            )
+            kwDM.create(testCfg)
+            let kwDeadline = Date().addingTimeInterval(3.0)
+            while (!kwDM.isActive || !kwDM.physicalRestorePausedUntilWake || kwDM.isBusy) && Date() < kwDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            precondition(kwDM.isActive && !kwDM.isBusy && kwDM.physicalRestorePausedUntilWake,
+                         "keepWarm 启动遇只读标记应在 3 次失败后建好预热屏并退出忙态")
+            precondition(kwRestoreCalls == DisplayManager.maxPhysicalRestoreRetries,
+                         "keepWarm 启动路径绝不能清零未清除标记的重试计数（严禁 3+3=6），实际 calls=\(kwRestoreCalls)")
+
+            // 18i. clearBuiltInRecoveryAlerts 遇到不可读文件或无法解析的损坏标记时绝不删除文件，避免丢失混合待恢复记录
+            let unreadableDir = tempDir.appendingPathComponent("unreadable-alert-dir")
+            try! FileManager.default.createDirectory(at: unreadableDir, withIntermediateDirectories: true)
+            let unreadableFile = unreadableDir.appendingPathComponent("disabled-displays.json")
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: unreadableFile)
+            try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o000)], ofItemAtPath: unreadableFile.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: unreadableFile.path) }
+            precondition(!PhysicalDisplays.clearBuiltInRecoveryAlerts(at: unreadableFile),
+                         "读取 disabled-displays.json 失败时 clearBuiltInRecoveryAlerts 必须返回 false")
+            precondition(FileManager.default.fileExists(atPath: unreadableFile.path),
+                         "读取失败时绝不能删除 disabled-displays.json")
+
+            let corruptFile = tempDir.appendingPathComponent("corrupt-disabled-displays.json")
+            try! Data("{truncated-json".utf8).write(to: corruptFile)
+            precondition(!PhysicalDisplays.clearBuiltInRecoveryAlerts(at: corruptFile),
+                         "解析 disabled-displays.json 失败时 clearBuiltInRecoveryAlerts 必须返回 false")
+            precondition(FileManager.default.fileExists(atPath: corruptFile.path),
+                         "无法确认标记内容为空时绝不能删除 disabled-displays.json")
+
+            // 18j. noAdjust 会话中手动 restorePhysicalNow(override: true) -> 断开 remove() -> 下一会话禁屏必须正常生效（disableCalls == 1）
+            let nextPhysURL = tempDir.appendingPathComponent("next-session-phys.json")
+            let nextSessURL = tempDir.appendingPathComponent("next-session-sess.json")
+            let nextDimURL = tempDir.appendingPathComponent("next-session-dim.json")
+            var nextOnlineIDs: [CGDirectDisplayID] = [7777]
+            var nextRemoteActive = true
+            var nextDisablePolicy = true
+            var nextDisableCalls = 0
+
+            let nextDM = DisplayManager(physicalMarkerURL: nextPhysURL, sessionMarkerURL: nextSessURL, brightnessMarkerURL: nextDimURL)
+            nextDM.settleTimeScale = 0.005
+            nextDM.shouldDisablePhysical = { nextDisablePolicy }
+            nextDM.shouldAllowDisableBuiltIn = { true }
+            nextDM.isRemoteSessionActive = { nextRemoteActive }
+            nextDM.onlineDisplaysProvider = { nextOnlineIDs }
+            nextDM.isMainDisplayProvider = { $0 == 9007 }
+            nextDM.promoteMainHandler = { _, _ in .success }
+            nextDM.virtualDisplayFactory = { _, _, _, _ in
+                nextOnlineIDs = [7777, 9007]
+                return FakeVirtualDisplay(displayID: 9007)
+            }
+            nextDM.physicalDisableHandler = { _, _, url in
+                nextDisableCalls += 1
+                try? JSONEncoder().encode([DisabledDisplayRecord(id: 7777, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: url)
+                return .success
+            }
+            nextDM.physicalRestoreHandler = { _, url in
+                try? FileManager.default.removeItem(at: url)
+                return true
+            }
+
+            // 会话 1：noAdjust（desired == nil）期间用户手动恢复物理屏，随后断开调用 remove()
+            nextDM.restorePhysicalNow(override: true)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            nextRemoteActive = false
+            nextDM.remove()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            precondition(nextDisableCalls == 0 && !nextDM.isBusy)
+
+            // 会话 2：重新连入并创建虚拟屏 -> 必须正常关闭物理屏（disableCalls == 1）
+            nextRemoteActive = true
+            nextDisablePolicy = true
+            nextDM.create(testCfg)
+            let nextDeadline = Date().addingTimeInterval(2.0)
+            while (!nextDM.isActive || !nextDM.physicalOff || nextDM.isBusy) && Date() < nextDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(nextDisableCalls == 1 && nextDM.physicalOff && !nextDM.isBusy,
+                         "noAdjust 手动恢复并断开后，下一会话必须清除 physicalOverride 并正常禁屏（期望 1，实际 \(nextDisableCalls)）")
         }
 
         // 19. dimmed-builtin.json 删除/回滚 I/O 失败透传测试：只读目录下清理失败绝不能被静默吞错

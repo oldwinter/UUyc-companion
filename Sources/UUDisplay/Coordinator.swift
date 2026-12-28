@@ -259,6 +259,7 @@ final class Coordinator {
         uuWindowRetries = 0
         openingUUWindow = false
         swappedOrientation = false
+        display.clearPhysicalOverride()
 
         // 无论是否进入宽限期，断线瞬间立刻还原内建屏背光亮度，避免本地用户黑屏
         if display.builtInDimmed {
@@ -267,9 +268,6 @@ final class Coordinator {
 
         if !shuttingDown, !store.config.paused, let warm = keepWarmConfig() {
             graceState.cancel()
-            if display.physicalOff || PhysicalDisplays.hasRetryablePending || display.hasSavedStates {
-                display.restorePhysicalNow(override: false)
-            }
             if !display.matches(warm) {
                 display.create(warm)
             } else {
@@ -283,12 +281,8 @@ final class Coordinator {
         if !shuttingDown, !store.config.paused, graceSec > 0, display.isActive,
            graceState.begin(deviceName: previousController, config: display.current, graceSeconds: graceSec, now: Date()) {
             Log.info("进入断线复用宽限期（\(graceSec) 秒）：暂保留虚拟屏 \(display.current?.sizeLabel ?? "") 等待重连复用")
-            // 若软关了外接物理屏，宽限期先恢复物理屏并将主屏交还物理屏
-            if display.physicalOff || PhysicalDisplays.hasRetryablePending {
-                display.restorePhysicalNow(override: false)
-            } else {
-                display.syncSessionState()
-            }
+            // 若软关了外接物理屏，宽限期先通过 syncSessionState 触发恢复物理屏并将主屏交还物理屏（不重置已触顶的只读退避）
+            display.syncSessionState()
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 guard !self.connected, self.graceState.active else { return }

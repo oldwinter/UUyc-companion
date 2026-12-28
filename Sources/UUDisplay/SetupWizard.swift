@@ -110,17 +110,22 @@ final class WizardModel: ObservableObject {
     }
 
     func addCustomQuickSpec() {
-        cancelPendingDebouncedSave()
         let title = newSpecTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty,
               let w = newSpecWidth, let h = newSpecHeight,
               DeviceConfig.validSize.contains(w), DeviceConfig.validSize.contains(h) else {
-            setErrorMessage("请输入快捷规格名称与有效像素（320–16384）。")
+            hasErrorMessage = true
+            message = "请输入快捷规格名称与有效像素（320–16384）。"
+            onSaveFailed?()
             return
         }
+        cancelPendingDebouncedSave()
         onSaveFailed?()
+        let editedRows = rows
         let spec = CustomQuickSpec(title: title, width: w, height: h, hiDPI: newSpecHiDPI)
         let saved = store.update { cfg in
+            // 取消防抖的同时，将尚未落盘的有效行编辑与快捷规格变更在同一次原子写盘中一并提交，绝不丢失刚修改的分辨率
+            cfg.applyEditedDevices(editedRows)
             var list = cfg.effectiveQuickSpecs
             list.removeAll { $0.title == title }
             list.append(spec)
@@ -136,6 +141,10 @@ final class WizardModel: ObservableObject {
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
             Log.info("❌ 添加快捷规格保存失败（已回滚）：\(detail)")
+            loading = true
+            rows = store.config.devices
+            loading = false
+            reloadMetadataFromStore()
             setErrorMessage("保存快捷规格失败（已恢复原配置）：\(detail)")
         }
     }
@@ -143,7 +152,9 @@ final class WizardModel: ObservableObject {
     func removeCustomQuickSpec(_ spec: CustomQuickSpec) {
         cancelPendingDebouncedSave()
         onSaveFailed?()
+        let editedRows = rows
         let saved = store.update { cfg in
+            cfg.applyEditedDevices(editedRows)
             var list = cfg.effectiveQuickSpecs
             list.removeAll { $0.id == spec.id }
             cfg.customQuickSpecs = list.isEmpty ? nil : list
@@ -155,6 +166,10 @@ final class WizardModel: ObservableObject {
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
             Log.info("❌ 删除快捷规格保存失败（已回滚）：\(detail)")
+            loading = true
+            rows = store.config.devices
+            loading = false
+            reloadMetadataFromStore()
             setErrorMessage("删除快捷规格失败（已恢复原配置）：\(detail)")
         }
     }
@@ -162,7 +177,11 @@ final class WizardModel: ObservableObject {
     func resetQuickSpecsToDefaults() {
         cancelPendingDebouncedSave()
         onSaveFailed?()
-        let saved = store.update { $0.customQuickSpecs = nil }
+        let editedRows = rows
+        let saved = store.update { cfg in
+            cfg.applyEditedDevices(editedRows)
+            cfg.customQuickSpecs = nil
+        }
         quickSpecs = store.config.effectiveQuickSpecs
         if saved {
             setStatusMessage("已恢复默认 4 项常用快捷规格。")
@@ -170,6 +189,10 @@ final class WizardModel: ObservableObject {
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
             Log.info("❌ 重置快捷规格保存失败（已回滚）：\(detail)")
+            loading = true
+            rows = store.config.devices
+            loading = false
+            reloadMetadataFromStore()
             setErrorMessage("重置快捷规格失败（已恢复原配置）：\(detail)")
         }
     }
@@ -211,7 +234,11 @@ final class WizardModel: ObservableObject {
     func forgetMemory(for deviceName: String) {
         cancelPendingDebouncedSave()
         onSaveFailed?()
-        let saved = store.update { _ = $0.forgetRememberedChoice(for: deviceName) }
+        let editedRows = rows
+        let saved = store.update { cfg in
+            cfg.applyEditedDevices(editedRows)
+            _ = cfg.forgetRememberedChoice(for: deviceName)
+        }
         reloadMetadataFromStore()
         if saved {
             clearErrorMessageIfNeeded()
@@ -219,6 +246,9 @@ final class WizardModel: ObservableObject {
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
             Log.info("❌ 忘记「\(deviceName)」设备记忆写盘失败（已回滚）：\(detail)")
+            loading = true
+            rows = store.config.devices
+            loading = false
             setErrorMessage("忘记设备记忆失败（已恢复原配置）：\(detail)")
         }
     }
@@ -351,21 +381,8 @@ final class WizardModel: ObservableObject {
         let editedRows = rows
         var didChange = false
         let saved = store.update { cfg in
-            let merged = ConfigStore.mergeValidDevices(edited: editedRows, previous: cfg.devices)
-            if merged != cfg.devices {
-                didChange = true
-                cfg.devices = merged
-            }
-            // 在同一次原子写盘中同步清理失效的 keepWarmDevice，杜绝设备列表与 keepWarm 拆成两次写盘引发部分提交或漏发通知
-            if let warm = cfg.keepWarmDevice, !warm.isEmpty {
-                let stillValid = cfg.devices.contains {
-                    $0.name == warm && $0.shouldApplyStaticResolution
-                }
-                if !stillValid {
-                    didChange = true
-                    cfg.keepWarmDevice = nil
-                }
-            }
+            // 在同一次原子写盘中合并有效设备行并同步清理失效的 keepWarmDevice
+            didChange = cfg.applyEditedDevices(editedRows)
         }
         guard saved else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"

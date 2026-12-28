@@ -829,6 +829,35 @@ import Foundation
         let roDiskCfg = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: roConfigURL))
         precondition(roDiskCfg.devices.first?.width == 2048, "磁盘文件应仍保持 2048")
 
+        // 20. 编辑设备行（1920→2160）与快捷规格/keepWarm 清理在单次原子 update 中合并提交，绝不丢失未落盘行编辑
+        let combinedURL = storeDir.appendingPathComponent("combined-edit-quickspec.json")
+        let combinedStore = ConfigStore(url: combinedURL)
+        precondition(combinedStore.update { cfg in
+            cfg.devices = [DeviceConfig(name: "WorkPC", kind: .computer, width: 1920, height: 1080, hiDPI: false, customEnabled: true)]
+            cfg.keepWarmDevice = "WorkPC"
+        })
+        let editedRows = [DeviceConfig(name: "WorkPC", kind: .computer, width: 2160, height: 1440, hiDPI: true, customEnabled: true)]
+        let combinedOK = combinedStore.update { cfg in
+            cfg.applyEditedDevices(editedRows)
+            var list = cfg.effectiveQuickSpecs
+            list.append(CustomQuickSpec(title: "自定义3:2", width: 2160, height: 1440, hiDPI: true))
+            cfg.customQuickSpecs = list
+        }
+        precondition(combinedOK, "合并提交设备行编辑与快捷规格应落盘成功")
+        let combinedDisk = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: combinedURL))
+        precondition(combinedDisk.devices.first?.width == 2160 && combinedDisk.keepWarmDevice == "WorkPC",
+                     "磁盘应同时包含新编辑的 2160 宽度并保留有效 keepWarmDevice，实际 \(combinedDisk.devices)")
+        precondition(combinedDisk.effectiveQuickSpecs.contains(where: { $0.title == "自定义3:2" && $0.width == 2160 }),
+                     "磁盘应同时包含新增快捷规格")
+
+        // 将 keepWarmDevice 对应设备改为不指定分辨率时，applyEditedDevices 应在同一次原子写盘内清理失效的 keepWarmDevice
+        let disableWarmRows = [DeviceConfig(name: "WorkPC", kind: .computer, width: 2160, height: 1440, hiDPI: true, customEnabled: false)]
+        precondition(combinedStore.update { cfg in
+            _ = cfg.applyEditedDevices(disableWarmRows)
+        })
+        let prunedDisk = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: combinedURL))
+        precondition(prunedDisk.keepWarmDevice == nil, "失效的 keepWarmDevice 必须随设备列表编辑在同一次原子写盘内清空")
+
         print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile strict validation, legacy v1 lossless load, DisconnectGraceState, ConfigStore atomic update/IO rollback, no-truncation prefix guard & slot-17 failure semantics")
     }
 }

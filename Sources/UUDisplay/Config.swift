@@ -1205,6 +1205,27 @@ struct AppConfig: Codable, Equatable {
         return WindowFitSaveOutcome(ok: true, saved: recorded, remembered: recorded, device: devName, slotName: nil, errorCode: nil, errorMessage: nil)
     }
 
+    /// 将编辑后的设备列表合并写入配置，并同步清理已失效的 keepWarmDevice；返回是否发生实际变更
+    @discardableResult
+    mutating func applyEditedDevices(_ edited: [DeviceConfig]) -> Bool {
+        var changed = false
+        let merged = ConfigStore.mergeValidDevices(edited: edited, previous: devices)
+        if merged != devices {
+            devices = merged
+            changed = true
+        }
+        if let warm = keepWarmDevice, !warm.isEmpty {
+            let stillValid = devices.contains {
+                $0.name == warm && $0.shouldApplyStaticResolution
+            }
+            if !stillValid {
+                keepWarmDevice = nil
+                changed = true
+            }
+        }
+        return changed
+    }
+
     /// 将指定设备的当前活跃虚拟屏规格写入静态设备列表并按设置同步记忆（优先精确匹配已有设备键）
     mutating func saveCurrentSpec(width: Int, height: Int, hiDPI: Bool, for deviceName: String) -> Bool {
         guard DeviceConfig.validSize.contains(width),

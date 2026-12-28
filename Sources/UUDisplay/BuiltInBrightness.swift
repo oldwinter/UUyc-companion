@@ -177,6 +177,18 @@ enum BuiltInBrightnessController {
         return .failed("解析 \(url.lastPathComponent) 失败（文件内容异常）")
     }
 
+    /// 磁盘是否存在任何内建屏暗屏标记（或因 EACCES/解析异常无法确认已清空）
+    static func hasAnyMarkerOrReadError(at url: URL) -> Bool {
+        switch loadRecordsStrict(from: url) {
+        case .missing:
+            return false
+        case .loaded(let list):
+            return !list.isEmpty
+        case .failed:
+            return true
+        }
+    }
+
     static func pendingRecords(from url: URL = markerURL) -> [DimmedBuiltInRecord]? {
         guard case .loaded(let list) = loadRecordsStrict(from: url), !list.isEmpty else {
             return nil

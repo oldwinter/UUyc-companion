@@ -305,6 +305,18 @@ enum PhysicalDisplays {
         pendingRecords(from: url)?.map(\.id)
     }
 
+    /// 磁盘是否存在任何物理屏恢复标记（或因 EACCES/解析异常无法确认已清空）
+    static func hasAnyMarkerOrReadError(at url: URL) -> Bool {
+        switch loadRecordsStrict(from: url) {
+        case .missing:
+            return false
+        case .loaded(let records):
+            return !records.isEmpty
+        case .failed:
+            return true
+        }
+    }
+
     static func hasRetryablePending(from url: URL) -> Bool {
         guard let records = pendingRecords(from: url) else { return false }
         return records.contains { !$0.isRecoveryRequired }

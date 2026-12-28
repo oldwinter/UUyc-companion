@@ -995,6 +995,42 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
             try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: permSessURL.path)
             let preservedSession = try! JSONDecoder().decode([String: SavedDisplayState].self, from: Data(contentsOf: permSessURL))
             precondition(preservedSession["2"]?.width == 2560, "保留的 session.json 内容必须 100% 完好")
+
+            // 18n. 外屏恢复失败 3 次（online=[]、physicalOff=true、paused=true）时，可读 0600 session.json 必须依然完整保留（绝不因 targets.isEmpty 误删）
+            let fail3SessDir = tempDir.appendingPathComponent("fail3-session-preserve-dir")
+            try! FileManager.default.createDirectory(at: fail3SessDir, withIntermediateDirectories: true)
+            let fail3PhysURL = fail3SessDir.appendingPathComponent("disabled-displays.json")
+            let fail3SessURL = fail3SessDir.appendingPathComponent("session.json")
+            let fail3DimURL = fail3SessDir.appendingPathComponent("dimmed-builtin.json")
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: fail3PhysURL)
+            try! JSONEncoder().encode(["2": SavedDisplayState(x: 1920, y: 0, width: 2560, height: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60)]).write(to: fail3SessURL)
+            try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: fail3SessURL.path)
+
+            var fail3RestoreCalls = 0
+            let fail3DM = DisplayManager(physicalMarkerURL: fail3PhysURL, sessionMarkerURL: fail3SessURL, brightnessMarkerURL: fail3DimURL)
+            fail3DM.settleTimeScale = 0.005
+            fail3DM.onlineDisplaysProvider = { [] }
+            fail3DM.physicalRestoreHandler = { _, _ in
+                fail3RestoreCalls += 1
+                return false
+            }
+            fail3DM.recoverIfNeeded(
+                physicalMarkerURL: fail3PhysURL,
+                sessionMarkerURL: fail3SessURL,
+                brightnessMarkerURL: fail3DimURL,
+                observeExternalChanges: false
+            )
+            let fail3Deadline = Date().addingTimeInterval(2.5)
+            while (!fail3DM.physicalRestorePausedUntilWake || fail3DM.isBusy) && Date() < fail3Deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(fail3RestoreCalls == DisplayManager.maxPhysicalRestoreRetries && fail3DM.physicalOff && fail3DM.physicalRestorePausedUntilWake && !fail3DM.isBusy,
+                         "外屏恢复失败 3 次后应停在退避态且退出忙态，实际 calls=\(fail3RestoreCalls)")
+            precondition(FileManager.default.fileExists(atPath: fail3SessURL.path) && fail3DM.hasSavedStates,
+                         "外屏恢复失败 3 次且 physicalOff=true 时，0600 session.json 与内存布局记录必须完整保留")
+            let preserved0600 = try! JSONDecoder().decode([String: SavedDisplayState].self, from: Data(contentsOf: fail3SessURL))
+            precondition(preserved0600["2"]?.width == 2560 && preserved0600["2"]?.x == 1920,
+                         "保留的 0600 session.json 内容必须 100% 完好")
         }
 
         // 19. dimmed-builtin.json 删除/回滚 I/O 失败透传测试：只读目录下清理失败绝不能被静默吞错

@@ -885,7 +885,14 @@ final class DisplayManager {
                 onVirtualDisplayChange?(nil, nil)
                 return finish(settle: 1.5)
             }
-            if !savedStates.isEmpty && !stateRestoreGaveUp {
+            // 只要外屏、暗屏或磁盘上仍有未完成/不可读的恢复标记，绝不因外屏尚未上线（targets.isEmpty）而删除 session.json
+            let hasUnfinishedDisplayRecovery =
+                hasPendingPhysicalMarkerWork ||
+                builtInDimmed ||
+                builtInRecoveryRequired ||
+                PhysicalDisplays.hasAnyMarkerOrReadError(at: physicalURL) ||
+                BuiltInBrightnessController.hasAnyMarkerOrReadError(at: brightnessURL)
+            if !savedStates.isEmpty && !stateRestoreGaveUp && !hasUnfinishedDisplayRecovery {
                 let online = Set(getOnlineDisplays())
                 let targets = savedStates.filter {
                     online.contains($0.key) && !PhysicalDisplays.isVirtual($0.key) && !PhysicalDisplays.isHeadlessPlaceholder($0.key)

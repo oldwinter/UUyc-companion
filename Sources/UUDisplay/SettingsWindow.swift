@@ -848,8 +848,8 @@ struct ControlledPanel: View {
                     }
                     .controlSize(.small)
 
-                    if let hint = model.syncActionHint {
-                        Text(hint).font(.caption).foregroundStyle(model.syncActionHintIsError ? .red : .green)
+                    if let hint = model.syncActionHint, !model.syncActionHintIsError {
+                        Text(hint).font(.caption).foregroundStyle(.green)
                     }
                 }
             }
@@ -1038,6 +1038,20 @@ struct SettingsView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
                 .background(Color.red.opacity(0.10))
+            }
+
+            if let errHint = model.syncActionHint, model.syncActionHintIsError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                    Text(errHint)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 7)
+                .background(Color.red.opacity(0.08))
             }
 
             Divider()

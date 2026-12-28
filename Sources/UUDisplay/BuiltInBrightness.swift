@@ -166,11 +166,10 @@ enum BuiltInBrightnessController {
 
     @discardableResult
     static func clearMarker(at url: URL = markerURL) -> Bool {
-        guard FileManager.default.fileExists(atPath: url.path) else { return true }
         do {
             try FileManager.default.removeItem(at: url)
             return true
-        } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {
+        } catch where PhysicalDisplays.isNoSuchFileError(error) {
             return true
         } catch {
             Log.info("❌ 清理 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
@@ -180,9 +179,10 @@ enum BuiltInBrightnessController {
 
     private static func saveRecords(_ records: [DimmedBuiltInRecord], to url: URL) -> Bool {
         if records.isEmpty {
-            guard FileManager.default.fileExists(atPath: url.path) else { return true }
             do {
                 try FileManager.default.removeItem(at: url)
+                return true
+            } catch where PhysicalDisplays.isNoSuchFileError(error) {
                 return true
             } catch {
                 Log.info("❌ 清理 dimmed-builtin.json 失败：\(error.localizedDescription)")

@@ -281,13 +281,28 @@ enum PhysicalDisplays {
         (pendingRecords(from: url) ?? []).filter { $0.requiresBuiltInGuard && $0.isRecoveryRequired }
     }
 
+    /// 严格区分文件确实不存在（ENOENT）与无权限（EACCES）/其他 I/O 错误，避免父目录 0000 时误判文件缺失
+    static func isNoSuchFileError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        if nsErr.domain == NSCocoaErrorDomain &&
+            (nsErr.code == NSFileNoSuchFileError || nsErr.code == NSFileReadNoSuchFileError) {
+            return true
+        }
+        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOENT)
+        }
+        return false
+    }
+
     @discardableResult
     static func clearMarker(at url: URL = markerURL) -> Bool {
-        guard FileManager.default.fileExists(atPath: url.path) else { return true }
         do {
             try FileManager.default.removeItem(at: url)
             return true
-        } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {
+        } catch where isNoSuchFileError(error) {
             return true
         } catch {
             Log.info("❌ 清理 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
@@ -296,14 +311,14 @@ enum PhysicalDisplays {
     }
 
     /// 仅清理已确认恢复的内建屏/未知离线屏告警（保留仍待恢复的普通物理屏记录）。
+    /// 直接尝试读取而非先用 fileExists 探测，严格区分 ENOENT（确已缺失）与 EACCES/其他读取失败，
     /// 读取或解析标记文件失败时绝不删文件，避免丢失可能共存的其他物理屏待恢复记录。
     @discardableResult
     static func clearBuiltInRecoveryAlerts(at url: URL = markerURL) -> Bool {
-        guard FileManager.default.fileExists(atPath: url.path) else { return true }
         let data: Data
         do {
             data = try Data(contentsOf: url)
-        } catch let err as NSError where err.domain == NSCocoaErrorDomain && (err.code == NSFileReadNoSuchFileError || err.code == NSFileNoSuchFileError) {
+        } catch where isNoSuchFileError(error) {
             return true
         } catch {
             Log.info("❌ 读取 \(url.lastPathComponent) 失败，拒绝删除以防丢失其他待恢复记录：\(error.localizedDescription)")
@@ -330,9 +345,10 @@ enum PhysicalDisplays {
     @discardableResult
     private static func saveRecords(_ records: [DisabledDisplayRecord], to url: URL) -> Bool {
         if records.isEmpty {
-            guard FileManager.default.fileExists(atPath: url.path) else { return true }
             do {
                 try FileManager.default.removeItem(at: url)
+                return true
+            } catch where isNoSuchFileError(error) {
                 return true
             } catch {
                 Log.info("❌ 清理 disabled-displays.json 失败：\(error.localizedDescription)")

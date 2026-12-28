@@ -57,10 +57,13 @@ final class SettingsModel: ObservableObject {
     weak var windowSyncServer: WindowSyncServer?
     var onWindowSyncConfigChanged: (() -> Void)?
     private var timer: Timer?
-    private let store: ConfigStore
+    private var savedHintWorkItem: DispatchWorkItem?
+    private var syncHintWorkItem: DispatchWorkItem?
+    private let injectedStore: ConfigStore?
+    private var store: ConfigStore { injectedStore ?? ConfigStore.shared }
 
-    init(forRenderSample: Bool = false, store: ConfigStore = .shared) {
-        self.store = store
+    init(forRenderSample: Bool = false, store: ConfigStore? = nil) {
+        self.injectedStore = store
         if forRenderSample {
             autoVirtual = true
             disablePhysical = true
@@ -90,11 +93,12 @@ final class SettingsModel: ObservableObject {
             windowSyncPort = 18421
             windowSyncRunning = true
             windowSyncError = nil
-            devices = WizardModel(forRenderSample: true)
+            devices = WizardModel(forRenderSample: true, store: store)
             return
         }
 
-        let cfg = store.config
+        let activeStore = store ?? ConfigStore.shared
+        let cfg = activeStore.config
         autoVirtual = !cfg.paused
         disablePhysical = cfg.shouldDisablePhysical
         allowDisableBuiltIn = cfg.shouldAllowDisableBuiltIn
@@ -114,8 +118,9 @@ final class SettingsModel: ObservableObject {
         windowSyncEnabled = cfg.isWindowSyncEnabled
         windowSyncBindAll = cfg.shouldWindowSyncBindAll
         windowSyncPort = cfg.effectiveWindowSyncPort
-        devices = WizardModel(store: store)
+        devices = WizardModel(store: activeStore)
         devices.onSaved = { [weak self] in self?.devicesSaved() }
+        devices.onSaveFailed = { [weak self] in self?.devicesSaveFailed() }
     }
 
     var keepWarmCandidates: [DeviceConfig] {
@@ -153,7 +158,14 @@ final class SettingsModel: ObservableObject {
         timer = t
     }
 
-    func stop() { timer?.invalidate(); timer = nil }
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        savedHintWorkItem?.cancel()
+        savedHintWorkItem = nil
+        syncHintWorkItem?.cancel()
+        syncHintWorkItem = nil
+    }
 
     private func checkConflictAsync() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -199,18 +211,36 @@ final class SettingsModel: ObservableObject {
     }
 
     func devicesSaved() {
+        savedHintWorkItem?.cancel()
+        savedHintWorkItem = nil
         if !keepWarmDevice.isEmpty {
             let stillValid = store.config.devices.contains {
                 $0.name == keepWarmDevice && $0.shouldApplyStaticResolution
             }
             if !stillValid {
-                _ = store.update { $0.keepWarmDevice = nil }
+                let clearedOK = store.update { $0.keepWarmDevice = nil }
                 keepWarmDevice = store.config.keepWarmDevice ?? ""
+                if !clearedOK {
+                    savedHint = false
+                    showSyncHint("⚠️ 保存配置失败，已恢复原设置")
+                    return
+                }
             }
         }
         onConfigChanged?()
         savedHint = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.savedHint = false }
+        let work = DispatchWorkItem { [weak self] in
+            self?.savedHint = false
+            self?.savedHintWorkItem = nil
+        }
+        savedHintWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+    }
+
+    func devicesSaveFailed() {
+        savedHintWorkItem?.cancel()
+        savedHintWorkItem = nil
+        savedHint = false
     }
 
     func setKeepWarmDevice(_ name: String) {
@@ -381,10 +411,14 @@ final class SettingsModel: ObservableObject {
     }
 
     private func showSyncHint(_ text: String) {
+        syncHintWorkItem?.cancel()
         syncActionHint = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+        let work = DispatchWorkItem { [weak self] in
             if self?.syncActionHint == text { self?.syncActionHint = nil }
+            self?.syncHintWorkItem = nil
         }
+        syncHintWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
     }
 
     func toggleWatchdog(_ on: Bool) {

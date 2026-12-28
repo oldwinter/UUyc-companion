@@ -11,6 +11,7 @@ final class WizardModel: ObservableObject {
     @Published var rememberedByDevice: [String: RememberedDisplayChoice] = [:]
     @Published var slotsByDevice: [String: [NamedDisplaySlot]] = [:]
     @Published var message: String?
+    @Published var hasErrorMessage = false
     @Published var trusted = false
     @Published var refreshing = false
     @Published var collapsedComputers = false
@@ -22,15 +23,18 @@ final class WizardModel: ObservableObject {
     @Published var newSpecHeight: Int? = nil
     @Published var newSpecHiDPI = true
 
-    /// 自动保存或导入配置后回调
+    /// 自动保存或导入配置成功后回调
     var onSaved: (() -> Void)?
+    /// 写盘失败回滚时回调（立即清掉外层“已自动保存”提示并取消旧定时器）
+    var onSaveFailed: (() -> Void)?
 
-    private let store: ConfigStore
+    private let injectedStore: ConfigStore?
+    private var store: ConfigStore { injectedStore ?? ConfigStore.shared }
     private var loading = false
     private var saveWork: DispatchWorkItem?
 
-    init(forRenderSample: Bool = false, store: ConfigStore = .shared) {
-        self.store = store
+    init(forRenderSample: Bool = false, store: ConfigStore? = nil) {
+        self.injectedStore = store
         if forRenderSample {
             loading = true
             trusted = true
@@ -58,18 +62,38 @@ final class WizardModel: ObservableObject {
             return
         }
 
+        let activeStore = store ?? ConfigStore.shared
+        let cfg = activeStore.config
         loading = true
         trusted = UUReader.isTrusted
-        rows = store.config.devices
-        rememberedByDevice = store.config.lastUsedByDevice ?? [:]
-        slotsByDevice = store.config.savedSlotsByDevice ?? [:]
-        quickSpecs = store.config.effectiveQuickSpecs
+        rows = cfg.devices
+        rememberedByDevice = cfg.lastUsedByDevice ?? [:]
+        slotsByDevice = cfg.savedSlotsByDevice ?? [:]
+        quickSpecs = cfg.effectiveQuickSpecs
         loading = false
         updateDefaultCollapse()
         if rows.isEmpty && trusted {
             refreshFromUU()
         } else if !trusted {
-            message = "需要先完成授权，才能自动从 UU远程 读取设备列表。"
+            setStatusMessage("需要先完成授权，才能自动从 UU远程 读取设备列表。")
+        }
+    }
+
+    private func setStatusMessage(_ text: String?) {
+        hasErrorMessage = false
+        message = text
+    }
+
+    private func setErrorMessage(_ text: String) {
+        hasErrorMessage = true
+        message = text
+        onSaveFailed?()
+    }
+
+    private func clearErrorMessageIfNeeded() {
+        if hasErrorMessage {
+            hasErrorMessage = false
+            message = nil
         }
     }
 
@@ -84,9 +108,10 @@ final class WizardModel: ObservableObject {
         guard !title.isEmpty,
               let w = newSpecWidth, let h = newSpecHeight,
               DeviceConfig.validSize.contains(w), DeviceConfig.validSize.contains(h) else {
-            message = "请输入快捷规格名称与有效像素（320–16384）。"
+            setErrorMessage("请输入快捷规格名称与有效像素（320–16384）。")
             return
         }
+        onSaveFailed?()
         let spec = CustomQuickSpec(title: title, width: w, height: h, hiDPI: newSpecHiDPI)
         let saved = store.update { cfg in
             var list = cfg.effectiveQuickSpecs
@@ -99,16 +124,17 @@ final class WizardModel: ObservableObject {
             newSpecTitle = ""
             newSpecWidth = nil
             newSpecHeight = nil
-            message = "已添加快捷规格「\(title)」。"
+            setStatusMessage("已添加快捷规格「\(title)」。")
             onSaved?()
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
             Log.info("❌ 添加快捷规格保存失败（已回滚）：\(detail)")
-            message = "保存快捷规格失败（已恢复原配置）：\(detail)"
+            setErrorMessage("保存快捷规格失败（已恢复原配置）：\(detail)")
         }
     }
 
     func removeCustomQuickSpec(_ spec: CustomQuickSpec) {
+        onSaveFailed?()
         let saved = store.update { cfg in
             var list = cfg.effectiveQuickSpecs
             list.removeAll { $0.id == spec.id }
@@ -116,24 +142,26 @@ final class WizardModel: ObservableObject {
         }
         quickSpecs = store.config.effectiveQuickSpecs
         if saved {
+            clearErrorMessageIfNeeded()
             onSaved?()
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
             Log.info("❌ 删除快捷规格保存失败（已回滚）：\(detail)")
-            message = "删除快捷规格失败（已恢复原配置）：\(detail)"
+            setErrorMessage("删除快捷规格失败（已恢复原配置）：\(detail)")
         }
     }
 
     func resetQuickSpecsToDefaults() {
+        onSaveFailed?()
         let saved = store.update { $0.customQuickSpecs = nil }
         quickSpecs = store.config.effectiveQuickSpecs
         if saved {
-            message = "已恢复默认 4 项常用快捷规格。"
+            setStatusMessage("已恢复默认 4 项常用快捷规格。")
             onSaved?()
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
             Log.info("❌ 重置快捷规格保存失败（已回滚）：\(detail)")
-            message = "重置快捷规格失败（已恢复原配置）：\(detail)"
+            setErrorMessage("重置快捷规格失败（已恢复原配置）：\(detail)")
         }
     }
 
@@ -172,14 +200,16 @@ final class WizardModel: ObservableObject {
     }
 
     func forgetMemory(for deviceName: String) {
+        onSaveFailed?()
         let saved = store.update { _ = $0.forgetRememberedChoice(for: deviceName) }
         reloadMetadataFromStore()
         if saved {
+            clearErrorMessageIfNeeded()
             onSaved?()
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
             Log.info("❌ 忘记「\(deviceName)」设备记忆写盘失败（已回滚）：\(detail)")
-            message = "忘记设备记忆失败（已恢复原配置）：\(detail)"
+            setErrorMessage("忘记设备记忆失败（已恢复原配置）：\(detail)")
         }
     }
 
@@ -225,11 +255,11 @@ final class WizardModel: ObservableObject {
             quickSpecs = cfg.effectiveQuickSpecs
             loading = false
             updateDefaultCollapse()
-            message = "已导入 \(cfg.devices.count) 台设备与 \((cfg.lastUsedByDevice ?? [:]).count) 条记忆（已自动去重并保留本机硬件与守护策略）。"
+            setStatusMessage("已导入 \(cfg.devices.count) 台设备与 \((cfg.lastUsedByDevice ?? [:]).count) 条记忆（已自动去重并保留本机硬件与守护策略）。")
             Log.info("导入便携配置成功：\(cfg.devices.count) 台设备")
             onSaved?()
         } catch {
-            message = "导入失败，请确认文件为有效的便携配置 JSON：\(error.localizedDescription)"
+            setErrorMessage("导入失败，请确认文件为有效的便携配置 JSON：\(error.localizedDescription)")
         }
     }
 
@@ -272,7 +302,7 @@ final class WizardModel: ObservableObject {
                 self.loading = false
                 self.updateDefaultCollapse()
                 if self.save() {
-                    self.message = "已从 UU远程 同步 \(found.count) 台设备（不含这台 Mac），并已自动保存。"
+                    self.setStatusMessage("已从 UU远程 同步 \(found.count) 台设备（不含这台 Mac），并已自动保存。")
                 }
             }
         }
@@ -288,21 +318,23 @@ final class WizardModel: ObservableObject {
     @discardableResult
     func save() -> Bool {
         saveWork?.cancel()
+        onSaveFailed?()
         let editedRows = rows
         let saved = store.update { cfg in
             cfg.devices = ConfigStore.mergeValidDevices(edited: editedRows, previous: cfg.devices)
         }
         if saved {
+            clearErrorMessageIfNeeded()
             onSaved?()
             return true
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
             Log.info("❌ 保存设备配置失败（已回滚）：\(detail)")
-            message = "保存设备配置失败（已恢复原配置）：\(detail)"
             loading = true
             rows = store.config.devices
             loading = false
             reloadMetadataFromStore()
+            setErrorMessage("保存设备配置失败（已恢复原配置）：\(detail)")
             return false
         }
     }
@@ -564,7 +596,7 @@ struct WizardView: View {
             HStack(alignment: .center, spacing: 8) {
                 Text("为 UU远程 已登录设备指定虚拟屏分辨率").font(.title3.bold())
                 Spacer()
-                if savedHint {
+                if savedHint && !model.hasErrorMessage {
                     Label("已自动保存", systemImage: "checkmark.circle.fill")
                         .font(.caption)
                         .foregroundStyle(.green)
@@ -576,7 +608,11 @@ struct WizardView: View {
                 Button(model.refreshing ? "正在读取…" : "从 UU 刷新") { model.refreshFromUU() }
                     .disabled(model.refreshing)
             }
-            if let m = model.message { Text(m).font(.callout).foregroundStyle(.secondary) }
+            if let m = model.message {
+                Text(m)
+                    .font(.callout)
+                    .foregroundStyle(model.hasErrorMessage ? .red : .secondary)
+            }
             if !model.trusted {
                 Button("去授权…") { openPermissions?() }
             }

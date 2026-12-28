@@ -128,6 +128,7 @@ final class DisplayManager {
 
     /// 内部可注入依赖（默认全走真实 CoreGraphics / DisplayServices，供状态机单测无副作用验证）
     var onlineDisplaysProvider: () -> [CGDirectDisplayID] = { PhysicalDisplays.onlineDisplays() }
+    var activeDisplaysProvider: () -> [CGDirectDisplayID] = { PhysicalDisplays.activeDisplays() }
     var isMainDisplayProvider: (CGDirectDisplayID) -> Bool = { CGDisplayIsMain($0) != 0 }
     var promoteMainHandler: ((CGDirectDisplayID, [CGDirectDisplayID]) -> CGError)?
     var virtualDisplayFactory: ((DeviceConfig, Int, Int, UInt32) -> (any VirtualDisplayHandle)?)?
@@ -162,6 +163,18 @@ final class DisplayManager {
     var builtInRecoveryRequired: Bool { !PhysicalDisplays.builtInRecoveryAlerts(from: physicalMarkerURL).isEmpty }
     var builtInDimmed: Bool { !(BuiltInBrightnessController.pendingRecords(from: brightnessMarkerURL)?.isEmpty ?? true) }
     var hasSavedStates: Bool { !savedStates.isEmpty || FileManager.default.fileExists(atPath: sessionMarkerURL.path) }
+
+    /// 是否存在已重新在线、需要异步核验清理的内建屏 1001 告警记录
+    private var hasActiveBuiltInAlertToVerify: Bool {
+        let alerts = PhysicalDisplays.builtInRecoveryAlerts(from: physicalMarkerURL)
+        guard !alerts.isEmpty else { return false }
+        let active = Set(activeDisplaysProvider())
+        return alerts.contains(where: { active.contains($0.id) })
+    }
+
+    private var hasPendingPhysicalMarkerWork: Bool {
+        physicalOff || hasActiveBuiltInAlertToVerify
+    }
 
     deinit {
         stopObservingExternalChanges()
@@ -267,7 +280,7 @@ final class DisplayManager {
             mainSet = false
             waitOnlineTries = 0
             failedCfg = desired
-            if !physicalOff {
+            if !hasPendingPhysicalMarkerWork {
                 restoreFailCount = 0
                 physicalRestorePausedUntilWake = false
             }
@@ -385,7 +398,7 @@ final class DisplayManager {
             dimPausedUntilWake = false
         }
         desired = cfg
-        if !physicalOff {
+        if !hasPendingPhysicalMarkerWork {
             restoreFailCount = 0
             physicalRestorePausedUntilWake = false
         }
@@ -412,7 +425,7 @@ final class DisplayManager {
                 shutdownCompletion = completion
             }
         }
-        if !physicalOff {
+        if !hasPendingPhysicalMarkerWork {
             restoreFailCount = 0
             physicalRestorePausedUntilWake = false
         }
@@ -430,7 +443,7 @@ final class DisplayManager {
                     !broken.isEmpty ||
                     recovering ||
                     (builtInDimmed && !brightnessRestorePausedUntilWake) ||
-                    (physicalOff && !physicalRestorePausedUntilWake && restoreFailCount < DisplayManager.maxPhysicalRestoreRetries) ||
+                    (hasPendingPhysicalMarkerWork && !physicalRestorePausedUntilWake && restoreFailCount < DisplayManager.maxPhysicalRestoreRetries) ||
                     (!savedStates.isEmpty && !stateRestoreGaveUp)
                 if hasPendingWork {
                     kick()
@@ -478,7 +491,7 @@ final class DisplayManager {
         if !builtInDimmed {
             brightnessRestorePausedUntilWake = false
         }
-        if !physicalOff {
+        if !hasPendingPhysicalMarkerWork {
             restoreFailCount = 0
             physicalRestorePausedUntilWake = false
         }
@@ -500,26 +513,14 @@ final class DisplayManager {
         }
     }
 
-    /// 屏幕唤醒后立即推进一次状态检查（唤醒后尽快完成延迟的分辨率、亮度与物理屏还原，并核验内建屏告警是否已自动解除）
+    /// 屏幕唤醒后立即推进一次状态检查（唤醒后尽快完成延迟的分辨率、亮度与物理屏还原，并统一经状态机有界核验内建屏告警）
     func pokeAfterWake() {
         dimPausedUntilWake = false
         brightnessRestorePausedUntilWake = false
         physicalRestorePausedUntilWake = false
         restoreFailCount = 0
-        if builtInRecoveryRequired {
-            let physicalURL = physicalMarkerURL
-            let restorePhysical = physicalRestoreHandler
-            cgQueue.async { [weak self] in
-                let active = Set(PhysicalDisplays.activeDisplays())
-                let alerts = PhysicalDisplays.builtInRecoveryAlerts(from: physicalURL)
-                if alerts.contains(where: { active.contains($0.id) }) {
-                    _ = restorePhysical("屏幕唤醒自动核验", physicalURL)
-                    DispatchQueue.main.async { self?.onStateRefreshNeeded?() }
-                }
-            }
-        }
         guard !busy else { return }
-        if physicalOff || builtInDimmed || !savedStates.isEmpty || desired != nil {
+        if hasPendingPhysicalMarkerWork || builtInDimmed || !savedStates.isEmpty || desired != nil {
             step()
         }
     }
@@ -604,16 +605,14 @@ final class DisplayManager {
             failedFiles.append(brightnessMarkerURL.lastPathComponent)
         }
         var sessionCleared = true
-        if FileManager.default.fileExists(atPath: sessionMarkerURL.path) {
-            do {
-                try FileManager.default.removeItem(at: sessionMarkerURL)
-            } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {
-                sessionCleared = true
-            } catch {
-                sessionCleared = false
-                failedFiles.append(sessionMarkerURL.lastPathComponent)
-                Log.info("❌ 清理 \(sessionMarkerURL.lastPathComponent) 失败：\(error.localizedDescription)")
-            }
+        do {
+            try FileManager.default.removeItem(at: sessionMarkerURL)
+        } catch where PhysicalDisplays.isNoSuchFileError(error) {
+            sessionCleared = true
+        } catch {
+            sessionCleared = false
+            failedFiles.append(sessionMarkerURL.lastPathComponent)
+            Log.info("❌ 清理 \(sessionMarkerURL.lastPathComponent) 失败：\(error.localizedDescription)")
         }
         if sessionCleared {
             savedStates = [:]
@@ -676,22 +675,14 @@ final class DisplayManager {
                 }
             }
         }
-        let alerts = PhysicalDisplays.builtInRecoveryAlerts(from: physicalMarkerURL)
-        if !alerts.isEmpty {
-            // 严禁在主线程同步调用 PhysicalDisplays.restore（会调用 applyDisplayConfig 触发回调死锁）；统一下沉到 cgQueue 异步执行
-            cgQueue.async { [weak self] in
-                let active = Set(PhysicalDisplays.activeDisplays())
-                if alerts.contains(where: { active.contains($0.id) }) {
-                    PhysicalDisplays.restore(reason: "启动核验内建屏在线", markerURL: physicalMarkerURL)
-                    DispatchQueue.main.async { self?.onStateRefreshNeeded?() }
-                }
-            }
+        if savedStates.isEmpty && FileManager.default.fileExists(atPath: sessionMarkerURL.path) {
+            try? FileManager.default.removeItem(at: sessionMarkerURL)
         }
-        if !savedStates.isEmpty || PhysicalDisplays.hasRetryablePending(from: physicalMarkerURL) || builtInDimmed {
+        // 所有启动恢复（含已重新在线的内建屏告警核验与可重试外接物理屏）统一归入 step() / runCG 的 3 轮有界重试计数，
+        // 绝不旁路额外派发未计数的 cgQueue 恢复任务，同时确保绝不在主线程同步调用 applyDisplayConfig。
+        if !savedStates.isEmpty || hasPendingPhysicalMarkerWork || builtInDimmed {
             Log.info("发现上次未收尾的显示记录，先尝试恢复内建屏亮度、物理屏与显示器布局")
             recovering = true
-        } else if FileManager.default.fileExists(atPath: sessionMarkerURL.path) {
-            try? FileManager.default.removeItem(at: sessionMarkerURL)
         }
         kick()
     }
@@ -768,11 +759,11 @@ final class DisplayManager {
                     self.onStateRefreshNeeded?()
                 })
             }
-            if physicalOff && !physicalRestorePausedUntilWake && restoreFailCount < DisplayManager.maxPhysicalRestoreRetries {
+            if hasPendingPhysicalMarkerWork && !physicalRestorePausedUntilWake && restoreFailCount < DisplayManager.maxPhysicalRestoreRetries {
                 return runCG(settle: 3.0, {
                     restorePhysical("保护状态", physicalURL) ? .success : .failure
                 }, onDone: { err in
-                    if err == .success && !self.physicalOff {
+                    if err == .success && !self.hasPendingPhysicalMarkerWork {
                         self.restoreFailCount = 0
                         self.physicalRestorePausedUntilWake = false
                     } else {
@@ -819,10 +810,14 @@ final class DisplayManager {
             })
         }
 
-        if physicalOff && !physicalRestorePausedUntilWake && (!wantOffNow || !hasActiveVirtual) {
+        let needBuiltInAlertVerify = hasActiveBuiltInAlertToVerify
+        let needPhysicalRestore = (physicalOff && (!wantOffNow || !hasActiveVirtual)) || needBuiltInAlertVerify
+        if needPhysicalRestore && !physicalRestorePausedUntilWake {
             if restoreFailCount < DisplayManager.maxPhysicalRestoreRetries {
                 let reason: String
-                if !hasActiveVirtual && hasTarget {
+                if !physicalOff && needBuiltInAlertVerify {
+                    reason = recovering ? "启动核验内建屏在线" : "屏幕唤醒自动核验"
+                } else if !hasActiveVirtual && hasTarget {
                     reason = "虚拟屏不可用自动防黑屏恢复"
                 } else if physicalOverride {
                     reason = "手动恢复"
@@ -835,8 +830,8 @@ final class DisplayManager {
                 return runCG(settle: 1.5, {
                     restorePhysical(reason, physicalURL) ? .success : .failure
                 }, onDone: { err in
-                    // 仅当恢复成功且磁盘标记确已清除（!physicalOff）才清零计数；否则按失败累加，杜绝只读标记清理失败导致无限清零自旋
-                    if err == .success && !self.physicalOff {
+                    // 仅当恢复成功且磁盘标记确已清除（!hasPendingPhysicalMarkerWork）才清零计数；否则统一按失败累加，杜绝混合标记 1+3=4 轮或只读自旋
+                    if err == .success && !self.hasPendingPhysicalMarkerWork {
                         self.restoreFailCount = 0
                         self.physicalRestorePausedUntilWake = false
                     } else {
@@ -917,7 +912,7 @@ final class DisplayManager {
             }
             if recovering {
                 recovering = false
-                if !physicalOff {
+                if !hasPendingPhysicalMarkerWork {
                     restoreFailCount = 0
                     physicalRestorePausedUntilWake = false
                 }
@@ -1262,7 +1257,7 @@ final class DisplayManager {
         virtualDropRecheckDisplayID = nil
         // 仅当磁盘恢复标记已实际清零时重置退避计数；若仍存在未清除的只读/待恢复标记（例如 keepWarm 启动路径），
         // 绝不无条件清零导致 3+3=6 次自动恢复
-        if !physicalOff {
+        if !hasPendingPhysicalMarkerWork {
             restoreFailCount = 0
             physicalRestorePausedUntilWake = false
         }

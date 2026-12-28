@@ -884,6 +884,78 @@ private final class FakeVirtualDisplay: VirtualDisplayHandle {
             }
             precondition(nextDisableCalls == 1 && nextDM.physicalOff && !nextDM.isBusy,
                          "noAdjust 手动恢复并断开后，下一会话必须清除 physicalOverride 并正常禁屏（期望 1，实际 \(nextDisableCalls)）")
+
+            // 18k. 混合标记（已在线内建告警 + 离线外接待恢复）遇只读目录：recoverIfNeeded 与 pokeAfterWake 均统一计入 3 轮总上限（严禁 1+3=4 轮）
+            let mixedDir = tempDir.appendingPathComponent("ro-mixed-marker-dir")
+            try! FileManager.default.createDirectory(at: mixedDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: mixedDir.path) }
+            let mixedPhysURL = mixedDir.appendingPathComponent("disabled-displays.json")
+            let mixedSessURL = tempDir.appendingPathComponent("mixed-sess.json")
+            let mixedDimURL = tempDir.appendingPathComponent("mixed-dim.json")
+            try! JSONEncoder().encode([
+                DisabledDisplayRecord(id: 1, isBuiltIn: true, vendor: 0x0610, model: 0xA050, recoveryRequired: true),
+                DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil),
+            ]).write(to: mixedPhysURL)
+            try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o500)], ofItemAtPath: mixedDir.path)
+
+            var mixedRestoreCalls = 0
+            let mixedDM = DisplayManager(physicalMarkerURL: mixedPhysURL, sessionMarkerURL: mixedSessURL, brightnessMarkerURL: mixedDimURL)
+            mixedDM.settleTimeScale = 0.005
+            mixedDM.activeDisplaysProvider = { [1] }
+            mixedDM.onlineDisplaysProvider = { [1] }
+            mixedDM.physicalRestoreHandler = { _, _ in
+                mixedRestoreCalls += 1
+                return false
+            }
+
+            mixedDM.recoverIfNeeded(
+                physicalMarkerURL: mixedPhysURL,
+                sessionMarkerURL: mixedSessURL,
+                brightnessMarkerURL: mixedDimURL,
+                observeExternalChanges: false
+            )
+            let mixedDeadline = Date().addingTimeInterval(2.5)
+            while (!mixedDM.physicalRestorePausedUntilWake || mixedDM.isBusy) && Date() < mixedDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            precondition(mixedRestoreCalls == DisplayManager.maxPhysicalRestoreRetries && !mixedDM.isBusy && mixedDM.physicalRestorePausedUntilWake,
+                         "混合标记启动恢复必须严格停在 \(DisplayManager.maxPhysicalRestoreRetries) 轮（绝不 1+3=4 轮），实际 calls=\(mixedRestoreCalls)")
+
+            // 屏幕唤醒后再测试一次混合只读标记：同样严格停在 3 轮（累计 6 轮，绝不 1+3=4 轮）
+            mixedDM.pokeAfterWake()
+            let wakeMixedDeadline = Date().addingTimeInterval(2.5)
+            while (!mixedDM.physicalRestorePausedUntilWake || mixedDM.isBusy) && Date() < wakeMixedDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            precondition(mixedRestoreCalls == DisplayManager.maxPhysicalRestoreRetries * 2 && !mixedDM.isBusy,
+                         "唤醒后混合标记恢复同样必须严格停在 \(DisplayManager.maxPhysicalRestoreRetries) 轮，实际累计 calls=\(mixedRestoreCalls)")
+
+            // 18l. 父目录无权限（0000 / EACCES）时严禁因 fileExists 返回 false 而误判文件缺失并虚报成功；真实缺失（ENOENT）仍返回 true
+            let lockedParentDir = tempDir.appendingPathComponent("no-access-parent-dir")
+            try! FileManager.default.createDirectory(at: lockedParentDir, withIntermediateDirectories: true)
+            let lockedPhysFile = lockedParentDir.appendingPathComponent("disabled-displays.json")
+            let lockedDimFile = lockedParentDir.appendingPathComponent("dimmed-builtin.json")
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: lockedPhysFile)
+            try! JSONEncoder().encode([DimmedBuiltInRecord(displayID: 1, originalBrightness: 0.7, dimmedAt: Date())]).write(to: lockedDimFile)
+            try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o000)], ofItemAtPath: lockedParentDir.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: lockedParentDir.path) }
+
+            precondition(!PhysicalDisplays.clearBuiltInRecoveryAlerts(at: lockedPhysFile),
+                         "父目录 0000（EACCES）时 clearBuiltInRecoveryAlerts 绝不能误判文件缺失返回 true")
+            precondition(!PhysicalDisplays.clearMarker(at: lockedPhysFile),
+                         "父目录 0000（EACCES）时 PhysicalDisplays.clearMarker 绝不能返回 true")
+            precondition(!BuiltInBrightnessController.clearMarker(at: lockedDimFile),
+                         "父目录 0000（EACCES）时 BuiltInBrightnessController.clearMarker 绝不能返回 true")
+
+            let missingFile = tempDir.appendingPathComponent("truly-missing-marker.json")
+            precondition(PhysicalDisplays.clearBuiltInRecoveryAlerts(at: missingFile),
+                         "文件真实不存在（ENOENT）时 clearBuiltInRecoveryAlerts 应返回 true")
+            precondition(PhysicalDisplays.clearMarker(at: missingFile),
+                         "文件真实不存在（ENOENT）时 PhysicalDisplays.clearMarker 应返回 true")
+            precondition(BuiltInBrightnessController.clearMarker(at: missingFile),
+                         "文件真实不存在（ENOENT）时 BuiltInBrightnessController.clearMarker 应返回 true")
         }
 
         // 19. dimmed-builtin.json 删除/回滚 I/O 失败透传测试：只读目录下清理失败绝不能被静默吞错

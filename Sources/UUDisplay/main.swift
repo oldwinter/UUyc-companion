@@ -306,7 +306,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     logicalHeight: hiDPI ? height / 2 : height,
                     hiDPI: hiDPI,
                     saved: false,
-                    slotName: AppConfig.sanitizeSlotName(req.slotName)
+                    slotName: AppConfig.sanitizeSlotName(req.slotName),
+                    error: "unavailable",
+                    detail: "coordinator unavailable"
                 )
             }
             let applied = self.coordinator.applyWindowFit(
@@ -326,7 +328,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 logicalHeight: applied.logicalHeight,
                 hiDPI: applied.hiDPI,
                 saved: applied.saved,
-                slotName: applied.slotName
+                slotName: applied.slotName,
+                error: applied.errorCode?.rawValue,
+                detail: applied.errorMessage
             )
         }
     }

@@ -223,7 +223,13 @@ enum WindowSyncClient {
             } else {
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                computed = ((200..<300).contains(code), code, body)
+                let payloadOK: Bool
+                if let data, let parsed = try? JSONDecoder().decode(FitWindowResponse.self, from: data) {
+                    payloadOK = parsed.ok
+                } else {
+                    payloadOK = true
+                }
+                computed = ((200..<300).contains(code) && payloadOK, code, body)
             }
             state.complete(with: computed)
         }

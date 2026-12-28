@@ -135,6 +135,31 @@ struct FitWindowResponse: Codable, Equatable {
     var hiDPI: Bool
     var saved: Bool
     var slotName: String?
+    var error: String? = nil
+    var detail: String? = nil
+
+    var httpStatusCode: Int {
+        if ok { return 200 }
+        switch error {
+        case WindowFitErrorCode.shuttingDown.rawValue, "unavailable":
+            return 503
+        case WindowFitErrorCode.slotLimitReached.rawValue,
+             WindowFitErrorCode.deviceLimitReached.rawValue:
+            return 409
+        default:
+            return 400
+        }
+    }
+
+    var httpStatusReason: String {
+        switch httpStatusCode {
+        case 200: return "OK"
+        case 400: return "Bad Request"
+        case 409: return "Conflict"
+        case 503: return "Service Unavailable"
+        default: return "Bad Request"
+        }
+    }
 }
 
 struct ParsedHTTPRequest: Equatable {
@@ -209,11 +234,18 @@ enum WindowSyncHTTP {
         let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
 
         var headers: [String: String] = [:]
+        var sawContentLength = false
         for line in lines.dropFirst() {
             guard !line.isEmpty else { continue }
             guard let colon = line.firstIndex(of: ":") else { continue }
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if key == "content-length" {
+                if sawContentLength {
+                    return .badRequest("duplicate_content_length")
+                }
+                sawContentLength = true
+            }
             headers[key] = val
         }
 
@@ -260,19 +292,41 @@ enum WindowSyncHTTP {
 
     struct ValidationError: Error, Equatable {
         let code: String
+        let detail: String
     }
 
-    /// 校验并规整 FitWindowRequest（320...16384 区间校验 + 偶数对齐 + HiDPI 推断）
+    /// 校验并规整 FitWindowRequest（320...16384 区间校验 + 偶数对齐 + HiDPI 推断 + device/slotName 合法性校验，绝不静默截断）
     static func normalizeFitRequest(_ req: FitWindowRequest) -> Result<(width: Int, height: Int, hiDPI: Bool), ValidationError> {
+        let sizeDetail = "width/height must be in \(DeviceConfig.validSize.lowerBound)...\(DeviceConfig.validSize.upperBound)"
         guard DeviceConfig.validSize.contains(req.width),
               DeviceConfig.validSize.contains(req.height) else {
-            return .failure(ValidationError(code: "size_out_of_range"))
+            return .failure(ValidationError(code: WindowFitErrorCode.invalidSize.rawValue, detail: sizeDetail))
         }
         let alignedW = req.width & ~1
         let alignedH = req.height & ~1
         guard DeviceConfig.validSize.contains(alignedW),
               DeviceConfig.validSize.contains(alignedH) else {
-            return .failure(ValidationError(code: "size_out_of_range"))
+            return .failure(ValidationError(code: WindowFitErrorCode.invalidSize.rawValue, detail: sizeDetail))
+        }
+        if let rawDev = req.device, !rawDev.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            switch AppConfig.validateDeviceName(rawDev) {
+            case .success:
+                break
+            case .failure(.tooLong(let max)):
+                return .failure(ValidationError(code: WindowFitErrorCode.deviceNameTooLong.rawValue, detail: "device must be <= \(max) characters"))
+            case .failure(.empty):
+                return .failure(ValidationError(code: WindowFitErrorCode.invalidDeviceName.rawValue, detail: "device contains only control characters"))
+            }
+        }
+        if let rawSlot = req.slotName, !rawSlot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            switch AppConfig.validateSlotName(rawSlot) {
+            case .success:
+                break
+            case .failure(.tooLong(let max)):
+                return .failure(ValidationError(code: WindowFitErrorCode.slotNameTooLong.rawValue, detail: "slotName must be <= \(max) characters"))
+            case .failure(.empty):
+                return .failure(ValidationError(code: WindowFitErrorCode.invalidSlotName.rawValue, detail: "slotName contains only control characters"))
+            }
         }
         let hiDPI: Bool
         if let explicit = req.hiDPI {
@@ -597,7 +651,7 @@ final class WindowSyncServer {
                     status: 400,
                     reason: "Bad Request",
                     code: err.code,
-                    detail: "width/height must be in \(DeviceConfig.validSize.lowerBound)...\(DeviceConfig.validSize.upperBound)"
+                    detail: err.detail
                 ))
             case .success(let norm):
                 DispatchQueue.main.async { [weak self] in
@@ -609,7 +663,11 @@ final class WindowSyncServer {
                     let enc = JSONEncoder()
                     enc.outputFormatting = [.sortedKeys]
                     if let data = try? enc.encode(resp) {
-                        reply(WindowSyncHTTP.buildResponse(status: 200, reason: "OK", jsonBody: data))
+                        reply(WindowSyncHTTP.buildResponse(
+                            status: resp.httpStatusCode,
+                            reason: resp.httpStatusReason,
+                            jsonBody: data
+                        ))
                     } else {
                         reply(WindowSyncHTTP.errorResponse(status: 500, reason: "Internal Server Error", code: "encode_failed"))
                     }

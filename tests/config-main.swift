@@ -361,15 +361,51 @@ import Foundation
         let persistedConfig = try! JSONDecoder().decode(AppConfig.self, from: persistedData)
         precondition(!persistedConfig.devices.isEmpty, "并发写入完成后落盘 config.json 必须完整可解码")
 
-        // 13. P2-2 回归测试：device / slotName 清洗（裁剪空白、剥离 \r/\n/控制字符、长度截断）与槽位/设备映射上限
+        // 13. P0-2 + P2-2 回归测试：device / slotName 清洗、显式拒绝超长（绝不静默截断造成同前缀覆盖）、全链路读写查删一致与上限控制
         precondition(AppConfig.sanitizeDeviceName("  Windows PC\r\n\t ") == "Windows PC")
         precondition(AppConfig.sanitizeDeviceName("A\u{0000}B\nC\u{001B}D") == "ABCD")
         precondition(AppConfig.sanitizeDeviceName("   \r\n\t  ") == nil)
-        precondition(AppConfig.sanitizeDeviceName(String(repeating: "中", count: 80))?.count == AppConfig.maxDeviceNameLength)
+        let overlongDev = String(repeating: "中", count: AppConfig.maxDeviceNameLength + 1)
+        precondition(AppConfig.validateDeviceName(overlongDev) == .failure(.tooLong(maxLength: AppConfig.maxDeviceNameLength)),
+                     "超长 device 必须显式拒绝而非静默截断")
+        precondition(AppConfig.sanitizeDeviceName(overlongDev) == nil)
 
         precondition(AppConfig.sanitizeSlotName("  半屏\r\n ") == "半屏")
         precondition(AppConfig.sanitizeSlotName("\u{0007}\r\n   ") == nil)
-        precondition(AppConfig.sanitizeSlotName(String(repeating: "槽", count: 50))?.count == AppConfig.maxSlotNameLength)
+        let overlongSlot = String(repeating: "槽", count: AppConfig.maxSlotNameLength + 1)
+        precondition(AppConfig.validateSlotName(overlongSlot) == .failure(.tooLong(maxLength: AppConfig.maxSlotNameLength)),
+                     "超长 slotName 必须显式拒绝而非静默截断")
+        precondition(AppConfig.sanitizeSlotName(overlongSlot) == nil)
+
+        // 两个同前缀超长 device / slotName 绝不静默覆写既有键
+        var prefixGuardCfg = AppConfig()
+        let prefix64 = String(repeating: "D", count: AppConfig.maxDeviceNameLength)
+        let slot32 = String(repeating: "S", count: AppConfig.maxSlotNameLength)
+        precondition(prefixGuardCfg.recordChoice(.custom(width: 1920, height: 1080, hiDPI: false, label: "base"), for: prefix64))
+        precondition(prefixGuardCfg.upsertSlot(NamedDisplaySlot(name: slot32, width: 1920, height: 1080, hiDPI: false), for: prefix64))
+        precondition(!prefixGuardCfg.recordChoice(.custom(width: 2560, height: 1440, hiDPI: true, label: "evilA"), for: prefix64 + "A"),
+                     "超长同前缀 device A 必须被拒绝")
+        precondition(!prefixGuardCfg.recordChoice(.custom(width: 3840, height: 2160, hiDPI: true, label: "evilB"), for: prefix64 + "B"),
+                     "超长同前缀 device B 必须被拒绝")
+        precondition(!prefixGuardCfg.upsertSlot(NamedDisplaySlot(name: slot32 + "A", width: 2560, height: 1440, hiDPI: true), for: prefix64),
+                     "超长同前缀 slotName A 必须被拒绝")
+        precondition(!prefixGuardCfg.upsertSlot(NamedDisplaySlot(name: slot32 + "B", width: 3840, height: 2160, hiDPI: true), for: prefix64),
+                     "超长同前缀 slotName B 必须被拒绝")
+        precondition(prefixGuardCfg.rememberedChoice(for: prefix64)?.width == 1920, "既有 64 字符设备记忆绝不能被超长同前缀覆写")
+        precondition(prefixGuardCfg.savedSlots(for: prefix64).first?.width == 1920 && prefixGuardCfg.savedSlots(for: prefix64).count == 1,
+                     "既有 32 字符槽位绝不能被超长同前缀覆写")
+        precondition(prefixGuardCfg.rememberedChoice(for: prefix64 + "A") == nil && prefixGuardCfg.savedSlots(for: prefix64 + "A").isEmpty)
+
+        // 合法名称写/读/查/删全链路统一规范化 100% 一致
+        var rwCfg = AppConfig()
+        precondition(rwCfg.recordChoice(.custom(width: 2000, height: 1200, hiDPI: true, label: "半屏", slotName: "  半屏\n "), for: "  MyPC\r\n "))
+        precondition(rwCfg.upsertSlot(NamedDisplaySlot(name: "  半屏\n ", width: 2000, height: 1200, hiDPI: true), for: "  MyPC\r\n "))
+        precondition(rwCfg.rememberedChoice(for: "MyPC")?.width == 2000 && rwCfg.rememberedChoice(for: "  MyPC\r\n ")?.width == 2000)
+        precondition(rwCfg.savedSlots(for: "MyPC").count == 1 && rwCfg.savedSlots(for: "  MyPC\r\n ").count == 1)
+        precondition(rwCfg.removeSlot(named: "  半屏\n ", for: "  MyPC\r\n ") == true)
+        precondition(rwCfg.savedSlots(for: "MyPC").isEmpty, "带空白/换行的 removeSlot 必须能删掉规范化后的槽位")
+        precondition(rwCfg.forgetRememberedChoice(for: "  MyPC\r\n ") == true)
+        precondition(rwCfg.rememberedChoice(for: "MyPC") == nil, "带空白/换行的 forgetRememberedChoice 必须能删掉规范化后的记忆")
 
         var boundedCfg = AppConfig()
         for i in 1...AppConfig.maxSlotsPerDevice {
@@ -384,6 +420,48 @@ import Foundation
                      "更新已有槽位应允许成功")
         precondition(boundedCfg.savedSlots(for: "MyPC").first(where: { $0.name == "槽位1" })?.width == 2560)
 
+        // 14. Codex R1 P0-3 回归测试：第 17 个新槽位被上限拒绝时 applyWindowFitPersistence 必须返回 ok=false, saved=false 且不污染记忆
+        boundedCfg.rememberLastResolution = true
+        precondition(boundedCfg.recordChoice(.custom(width: 2560, height: 1440, hiDPI: false, label: "槽位1", slotName: "槽位1"), for: "MyPC"))
+        let slot17Outcome = boundedCfg.applyWindowFitPersistence(
+            device: "MyPC",
+            fallbackController: nil,
+            width: 2400,
+            height: 1500,
+            hiDPI: true,
+            save: true,
+            slotName: "槽位17"
+        )
+        precondition(!slot17Outcome.ok && !slot17Outcome.saved && slot17Outcome.errorCode == .slotLimitReached,
+                     "第 17 个新槽位被拒绝时绝不能返回 saved=true，实际 \(slot17Outcome)")
+        precondition(boundedCfg.savedSlots(for: "MyPC").count == AppConfig.maxSlotsPerDevice)
+        precondition(boundedCfg.rememberedChoice(for: "MyPC")?.slotName == "槽位1",
+                     "第 17 个槽位失败时绝不能将不存在的槽位名写入 lastUsedByDevice")
+
+        // 更新已有 16 槽之一应返回 ok=true, saved=true
+        let updateSlot1Outcome = boundedCfg.applyWindowFitPersistence(
+            device: "MyPC",
+            fallbackController: nil,
+            width: 2400,
+            height: 1500,
+            hiDPI: true,
+            save: true,
+            slotName: "槽位1"
+        )
+        precondition(updateSlot1Outcome.ok && updateSlot1Outcome.saved && updateSlot1Outcome.slotName == "槽位1")
+
+        // 超长 slotName 调用 applyWindowFitPersistence 必须返回 ok=false, saved=false, slotNameTooLong
+        let overlongSlotOutcome = boundedCfg.applyWindowFitPersistence(
+            device: "MyPC",
+            fallbackController: nil,
+            width: 1920,
+            height: 1080,
+            hiDPI: true,
+            save: true,
+            slotName: overlongSlot
+        )
+        precondition(!overlongSlotOutcome.ok && !overlongSlotOutcome.saved && overlongSlotOutcome.errorCode == .slotNameTooLong)
+
         // 设备槽位映射总数上限 maxTrackedDevices
         var manySlotDevices = AppConfig()
         for i in 1...AppConfig.maxTrackedDevices {
@@ -396,10 +474,10 @@ import Foundation
         // lastUsedByDevice 总数上限 maxTrackedDevices（按最旧 updatedAt 淘汰）
         var manyRemembered = AppConfig()
         for i in 1...(AppConfig.maxTrackedDevices + 5) {
-            manyRemembered.recordChoice(
+            precondition(manyRemembered.recordChoice(
                 .custom(width: 1920, height: 1080, hiDPI: true, label: "L\(i)", slotName: "  半屏\n", updatedAt: Date(timeIntervalSince1970: Double(10_000 + i))),
                 for: "  Host-\(i)\r\n "
-            )
+            ))
         }
         precondition((manyRemembered.lastUsedByDevice?.count ?? 0) == AppConfig.maxTrackedDevices,
                      "lastUsedByDevice 必须严格受限于 maxTrackedDevices")
@@ -407,6 +485,36 @@ import Foundation
         precondition(manyRemembered.rememberedChoice(for: "Host-\(AppConfig.maxTrackedDevices + 5)")?.slotName == "半屏",
                      "最新记录应保留且清洗 slotName 与 device key")
 
-        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile isolation, DisconnectGraceState, ConfigStore concurrency & input bounds")
+        // 15. Codex R1 P1-3 回归测试：ConfigStore.update 原子读改写多线程并发写入 40 个不同设备零丢更新
+        let atomicURL = storeDir.appendingPathComponent("atomic-config.json")
+        let atomicStore = ConfigStore(url: atomicURL)
+        let atomicGroup = DispatchGroup()
+        for t in 0..<4 {
+            atomicGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { atomicGroup.leave() }
+                for i in 0..<10 {
+                    let dev = "AtomicDev-\(t)-\(i)"
+                    atomicStore.update { cfg in
+                        _ = cfg.recordChoice(
+                            .custom(width: 1920, height: 1080, hiDPI: true, label: dev, slotName: "半屏"),
+                            for: dev
+                        )
+                        _ = cfg.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: true), for: dev)
+                    }
+                }
+            }
+        }
+        precondition(atomicGroup.wait(timeout: .now() + 20.0) == .success, "ConfigStore.update 并发压测超时")
+        let atomicFinal = atomicStore.config
+        precondition((atomicFinal.lastUsedByDevice?.count ?? 0) == 40,
+                     "原子 update 并发写入 40 台设备不得丢失任何更新，实际 \(atomicFinal.lastUsedByDevice?.count ?? 0)")
+        precondition((atomicFinal.savedSlotsByDevice?.count ?? 0) == 40,
+                     "原子 update 并发写入 40 台槽位不得丢失任何更新，实际 \(atomicFinal.savedSlotsByDevice?.count ?? 0)")
+        let atomicDisk = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: atomicURL))
+        precondition((atomicDisk.lastUsedByDevice?.count ?? 0) == 40 && (atomicDisk.savedSlotsByDevice?.count ?? 0) == 40,
+                     "落盘 JSON 必须完整包含全部 40 台原子更新设备")
+
+        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile isolation, DisconnectGraceState, ConfigStore atomic update, no-truncation prefix guard & slot-17 failure semantics")
     }
 }

@@ -149,9 +149,7 @@ final class WizardModel: ObservableObject {
     }
 
     func forgetMemory(for deviceName: String) {
-        var cfg = store.config
-        cfg.forgetRememberedChoice(for: deviceName)
-        store.config = cfg
+        store.update { $0.forgetRememberedChoice(for: deviceName) }
         reloadMetadataFromStore()
         onSaved?()
     }
@@ -187,9 +185,10 @@ final class WizardModel: ObservableObject {
         do {
             let data = try Data(contentsOf: url)
             let profile = try JSONDecoder().decode(PortableProfile.self, from: data)
-            var cfg = store.config
-            try cfg.applyPortableProfile(profile)
-            store.config = cfg
+            let cfg: AppConfig = try store.update { current in
+                try current.applyPortableProfile(profile)
+                return current
+            }
             loading = true
             rows = cfg.devices
             rememberedByDevice = cfg.lastUsedByDevice ?? [:]

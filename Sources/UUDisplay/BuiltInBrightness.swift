@@ -170,14 +170,26 @@ enum BuiltInBrightnessController {
 
     private static func saveRecords(_ records: [DimmedBuiltInRecord], to url: URL) -> Bool {
         if records.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-            return true
+            guard FileManager.default.fileExists(atPath: url.path) else { return true }
+            do {
+                try FileManager.default.removeItem(at: url)
+                return true
+            } catch {
+                Log.info("❌ 清理 dimmed-builtin.json 失败：\(error.localizedDescription)")
+                return false
+            }
         }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? enc.encode(records) else { return false }
-        return (try? data.write(to: url, options: .atomic)) != nil
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try enc.encode(records)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            Log.info("❌ 写入 dimmed-builtin.json 失败：\(error.localizedDescription)")
+            return false
+        }
     }
 
     // MARK: - 暗屏与还原状态机
@@ -239,7 +251,9 @@ enum BuiltInBrightnessController {
                 if !alreadyRecorded {
                     records.removeAll { $0.displayID == id }
                     existingByID.removeValue(forKey: id)
-                    _ = saveRecords(records, to: markerURL)
+                    if !saveRecords(records, to: markerURL) {
+                        Log.info("❌ 回滚 dimmed-builtin.json 失败，磁盘可能仍残留未调暗的内建屏 #\(id) 记录")
+                    }
                 }
                 allOK = false
             }
@@ -281,7 +295,10 @@ enum BuiltInBrightnessController {
         }
 
         if remaining != records {
-            _ = saveRecords(remaining, to: markerURL)
+            if !saveRecords(remaining, to: markerURL) {
+                Log.info("❌ 亮度已还原但同步更新/清理 dimmed-builtin.json 失败（\(reason)），保留待恢复状态避免误判磁盘已清干净")
+                return false
+            }
         }
         if remaining.isEmpty {
             Log.info("☀️ 已还原内建屏背光亮度（\(reason)）：\(restoredIDs)")

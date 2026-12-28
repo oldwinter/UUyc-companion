@@ -1,6 +1,16 @@
 import CoreGraphics
 import Foundation
 
+private final class FakeVirtualDisplay: VirtualDisplayHandle {
+    let displayID: CGDirectDisplayID
+    var applyResult: Bool
+    init(displayID: CGDirectDisplayID, applyResult: Bool = true) {
+        self.displayID = displayID
+        self.applyResult = applyResult
+    }
+    func applyDisplaySettings(_ settings: CGVirtualDisplaySettings) -> Bool { applyResult }
+}
+
 @main struct PhysicalDisplayTests {
     static func main() {
         Log.writeToFile = false
@@ -318,6 +328,136 @@ import Foundation
         let afterPartialRollback = BuiltInBrightnessController.pendingRecords(from: partialRollbackMarker)
         precondition(afterPartialRollback?.map(\.displayID) == [99], "部分失败回滚应移除失败新记录并完整保留既有记录 #99")
 
-        print("PASS: PhysicalDisplays host-mode, built-in protection, legacy offline 1001 guard, batch verify, async recoverIfNeeded, BuiltInBrightness guards/rollback, virtual-online gate & clearResidualMarkers protection")
+        // 18. Codex R1 P0-1 回归测试：DisplayManager 完整状态机（虚拟屏 5 秒未上线/掉线 & failedCfg 命中时绝不阻断自动与手动物理屏/背光恢复）
+        let testCfg = DeviceConfig(name: "TestTablet", kind: .tablet, width: 2360, height: 1640, hiDPI: true, customEnabled: true)
+
+        // 18a. 首次建屏后 5 秒未上线 -> 移入 broken、置 failedCfg、绝不触发关物理屏或暗屏
+        do {
+            let physURL = tempDir.appendingPathComponent("p01a-phys.json")
+            let sessURL = tempDir.appendingPathComponent("p01a-sess.json")
+            let dimURL = tempDir.appendingPathComponent("p01a-dim.json")
+            var disableCalls = 0
+            var dimCalls = 0
+
+            let stallDM = DisplayManager(physicalMarkerURL: physURL, sessionMarkerURL: sessURL, brightnessMarkerURL: dimURL)
+            stallDM.settleTimeScale = 0.005
+            stallDM.shouldDisablePhysical = { true }
+            stallDM.shouldDimBuiltInDisplay = { true }
+            stallDM.isRemoteSessionActive = { true }
+            stallDM.onlineDisplaysProvider = { [] }
+            stallDM.virtualDisplayFactory = { _, _, _, _ in FakeVirtualDisplay(displayID: 9001) }
+            stallDM.physicalDisableHandler = { _, _, _ in disableCalls += 1; return .success }
+            stallDM.brightnessDimHandler = { _, _ in dimCalls += 1; return true }
+
+            stallDM.create(testCfg)
+            let deadline = Date().addingTimeInterval(3.0)
+            while stallDM.isActive && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            precondition(!stallDM.isActive, "虚拟屏 5 秒未上线后应放弃并移入 broken")
+            precondition(disableCalls == 0 && dimCalls == 0, "虚拟屏未上线绝不能穿透调用关物理屏或暗屏")
+        }
+
+        // 18b. 物理屏已关 + 内建已暗 -> 虚拟屏掉线/5 秒未上线且 desired 不变 -> 自动防黑屏恢复物理屏与背光（100% 恢复）
+        do {
+            let physURL = tempDir.appendingPathComponent("p01b-phys.json")
+            let sessURL = tempDir.appendingPathComponent("p01b-sess.json")
+            let dimURL = tempDir.appendingPathComponent("p01b-dim.json")
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: physURL)
+            try! JSONEncoder().encode([DimmedBuiltInRecord(displayID: 1, originalBrightness: 0.75, dimmedAt: Date())]).write(to: dimURL)
+
+            var physicalRestoreCalls = 0
+            var brightnessRestoreCalls = 0
+
+            let dropDM = DisplayManager(physicalMarkerURL: physURL, sessionMarkerURL: sessURL, brightnessMarkerURL: dimURL)
+            dropDM.settleTimeScale = 0.005
+            dropDM.shouldDisablePhysical = { true }
+            dropDM.shouldDimBuiltInDisplay = { true }
+            dropDM.isRemoteSessionActive = { true }
+            dropDM.onlineDisplaysProvider = { [] }
+            dropDM.virtualDisplayFactory = { _, _, _, _ in FakeVirtualDisplay(displayID: 9002) }
+            dropDM.physicalRestoreHandler = { _, url in
+                physicalRestoreCalls += 1
+                try? FileManager.default.removeItem(at: url)
+                return true
+            }
+            dropDM.brightnessRestoreHandler = { _, url in
+                brightnessRestoreCalls += 1
+                try? FileManager.default.removeItem(at: url)
+                return true
+            }
+
+            dropDM.create(testCfg)
+            let deadline = Date().addingTimeInterval(3.0)
+            while (dropDM.physicalOff || dropDM.builtInDimmed || dropDM.isActive) && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(brightnessRestoreCalls >= 1 && !dropDM.builtInDimmed,
+                         "虚拟屏掉线置 failedCfg 后必须自动恢复内建屏亮度，实际 calls=\(brightnessRestoreCalls)")
+            precondition(physicalRestoreCalls >= 1 && !dropDM.physicalOff,
+                         "虚拟屏掉线置 failedCfg 后必须自动恢复外接物理屏，实际 calls=\(physicalRestoreCalls)")
+            precondition(!dropDM.isActive)
+        }
+
+        // 18c. failedCfg 已命中且 desired 不变 -> 手动 restorePhysicalNow 必须无条件 100% 恢复物理屏与内建屏亮度
+        do {
+            let physURL = tempDir.appendingPathComponent("p01c-phys.json")
+            let sessURL = tempDir.appendingPathComponent("p01c-sess.json")
+            let dimURL = tempDir.appendingPathComponent("p01c-dim.json")
+            var physicalRestoreCalls = 0
+            var brightnessRestoreCalls = 0
+
+            let manualDM = DisplayManager(physicalMarkerURL: physURL, sessionMarkerURL: sessURL, brightnessMarkerURL: dimURL)
+            manualDM.settleTimeScale = 0.005
+            manualDM.shouldDisablePhysical = { true }
+            manualDM.shouldDimBuiltInDisplay = { true }
+            manualDM.isRemoteSessionActive = { true }
+            manualDM.onlineDisplaysProvider = { [] }
+            // 返回 nil 直接让 createDisplay 失败并置 failedCfg = testCfg
+            manualDM.virtualDisplayFactory = { _, _, _, _ in nil }
+            manualDM.physicalRestoreHandler = { _, url in
+                physicalRestoreCalls += 1
+                try? FileManager.default.removeItem(at: url)
+                return true
+            }
+            manualDM.brightnessRestoreHandler = { _, url in
+                brightnessRestoreCalls += 1
+                try? FileManager.default.removeItem(at: url)
+                return true
+            }
+
+            manualDM.create(testCfg)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+            // 此时 desired == testCfg 且 failedCfg == testCfg；写入物理屏已关与内建已暗标记，再触发手动紧急恢复
+            try! JSONEncoder().encode([DisabledDisplayRecord(id: 2, isBuiltIn: false, vendor: 0x10AC, model: 0xD123, recoveryRequired: nil)]).write(to: physURL)
+            try! JSONEncoder().encode([DimmedBuiltInRecord(displayID: 1, originalBrightness: 0.65, dimmedAt: Date())]).write(to: dimURL)
+            precondition(manualDM.physicalOff && manualDM.builtInDimmed)
+
+            manualDM.restorePhysicalNow(override: true)
+            let deadline = Date().addingTimeInterval(2.0)
+            while (manualDM.physicalOff || manualDM.builtInDimmed) && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(brightnessRestoreCalls == 1 && !manualDM.builtInDimmed,
+                         "failedCfg 命中时手动 restorePhysicalNow 必须恢复内建屏亮度，实际 calls=\(brightnessRestoreCalls)")
+            precondition(physicalRestoreCalls == 1 && !manualDM.physicalOff,
+                         "failedCfg 命中时手动 restorePhysicalNow 必须恢复外接物理屏，实际 calls=\(physicalRestoreCalls)")
+        }
+
+        // 19. Codex R1 P1-2 回归测试：dimmed-builtin.json 删除/回滚 I/O 失败绝不能被静默吞错误判磁盘已清干净
+        let roDir = tempDir.appendingPathComponent("ro-dim-dir")
+        try! FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: roDir.path) }
+        let roMarker = roDir.appendingPathComponent("dimmed-builtin.json")
+        try! JSONEncoder().encode([DimmedBuiltInRecord(displayID: 1, originalBrightness: 0.7, dimmedAt: Date())]).write(to: roMarker)
+        try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o500)], ofItemAtPath: roDir.path)
+
+        let roRestoreOK = BuiltInBrightnessController.restore(reason: "只读目录清理失败测试", onlineDisplayIDs: [1], markerURL: roMarker, backend: mockBackend)
+        precondition(!roRestoreOK, "清理 dimmed-builtin.json 发生 I/O 失败时 restore() 必须返回 false 避免误判已清干净")
+        precondition(FileManager.default.fileExists(atPath: roMarker.path), "只读目录下标记文件应仍存在以供后续重试")
+
+        print("PASS: PhysicalDisplays host-mode, built-in protection, legacy offline 1001 guard, batch verify, async recoverIfNeeded, BuiltInBrightness guards/rollback/IO-check, DisplayManager anti-blackout auto+manual recovery & clearResidualMarkers protection")
     }
 }

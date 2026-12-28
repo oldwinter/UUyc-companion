@@ -216,12 +216,16 @@ import Foundation
         precondition(partialBatch.builtInRecoveryRequired.map(\.id) == [1], "#1 批量后未上线且单屏返回 1001 必须转入告警")
         precondition(partialBatch.invalidated.isEmpty)
 
-        // 13. P0-3 回归测试：DisplayManager.recoverIfNeeded 绝不在主线程同步调用 applyDisplayConfig
+        // 13. P0-3 + P1-2 回归测试：DisplayManager.recoverIfNeeded 绝不在主线程同步调用 applyDisplayConfig，且完全隔离宿主机路径
         let p03Marker = tempDir.appendingPathComponent("p03-alert.json")
+        let p03SessionMarker = tempDir.appendingPathComponent("p03-session.json")
+        let p03BrightnessMarker = tempDir.appendingPathComponent("p03-dimmed.json")
         let activeNow = PhysicalDisplays.activeDisplays()
         let testAlertID = activeNow.first ?? 999_999
         let p03Record = DisabledDisplayRecord(id: testAlertID, isBuiltIn: true, vendor: 0x0610, model: 0xA050, recoveryRequired: true)
         try! JSONEncoder().encode([p03Record]).write(to: p03Marker)
+        // 写入一个仅含无效 JSON 的临时 session 标记，确认 recoverIfNeeded 只清理注入路径而不触碰宿主机 ~/Library/Application Support/UUDisplay
+        try! Data("{}".utf8).write(to: p03SessionMarker)
 
         var applyOnMainThreadCalls = 0
         PhysicalDisplays.onApplyDisplayConfig = { isMain in
@@ -229,10 +233,21 @@ import Foundation
         }
         defer { PhysicalDisplays.onApplyDisplayConfig = nil }
 
-        let dm = DisplayManager()
-        dm.recoverIfNeeded(physicalMarkerURL: p03Marker, observeExternalChanges: false)
+        let dm = DisplayManager(
+            physicalMarkerURL: p03Marker,
+            sessionMarkerURL: p03SessionMarker,
+            brightnessMarkerURL: p03BrightnessMarker
+        )
+        dm.recoverIfNeeded(
+            physicalMarkerURL: p03Marker,
+            sessionMarkerURL: p03SessionMarker,
+            brightnessMarkerURL: p03BrightnessMarker,
+            observeExternalChanges: false
+        )
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         precondition(applyOnMainThreadCalls == 0, "recoverIfNeeded 绝不能在主线程同步调用 applyDisplayConfig，实际主线程调用次数=\(applyOnMainThreadCalls)")
+        precondition(!FileManager.default.fileExists(atPath: p03SessionMarker.path), "空临时 sessionMarkerURL 应被干净清理")
+        precondition(!dm.builtInDimmed && !dm.hasSavedStates, "隔离路径下 DisplayManager 状态不应受宿主机真实标记污染")
 
         // 14. P1-3 & P1-6 回归测试：休眠态或读数 <= 0.02 拒绝落盘原亮度；合盖离线 restore 不反复重写文件
         let rejectDimMarker = tempDir.appendingPathComponent("reject-dim.json")
@@ -273,6 +288,36 @@ import Foundation
         precondition(DisplayManager.canClearResidualMarkers(isRemoteSessionActive: false, physicalOff: false, builtInDimmed: false, wedged: true, builtInRecoveryRequired: false).allowed)
         precondition(DisplayManager.canClearResidualMarkers(isRemoteSessionActive: false, physicalOff: false, builtInDimmed: false, wedged: false, builtInRecoveryRequired: true).allowed)
 
-        print("PASS: PhysicalDisplays host-mode, built-in protection, legacy offline 1001 guard, batch verify, async recoverIfNeeded, BuiltInBrightness guards & clearResidualMarkers protection")
+        // 16. P1-1 回归测试：虚拟屏未在线时严禁关闭物理屏或执行内建屏隐私暗屏
+        precondition(!DisplayManager.canBlankOrDimPhysicalDisplays(virtualDisplayID: nil, onlineDisplays: [1, 2]),
+                     "无虚拟屏 ID 时禁止关物理屏或暗屏")
+        precondition(!DisplayManager.canBlankOrDimPhysicalDisplays(virtualDisplayID: 99, onlineDisplays: [1, 2]),
+                     "虚拟屏尚未出现在 onlineDisplays 时禁止关物理屏或暗屏")
+        precondition(DisplayManager.canBlankOrDimPhysicalDisplays(virtualDisplayID: 99, onlineDisplays: [1, 2, 99]),
+                     "仅确认虚拟屏真实在线后才允许关物理屏或暗屏")
+
+        // 17. P1-2 回归测试：BuiltInBrightnessController.dim() 在 setBrightness 返回 false 时必须无条件回滚脏盘，markerURL 零残留
+        let failDimMarker = tempDir.appendingPathComponent("fail-dim-rollback.json")
+        let failingSetBackend = BuiltInBrightnessController.Backend(
+            canControl: { _ in true },
+            isAsleep: { _ in false },
+            getBrightness: { _ in 0.68 },
+            setBrightness: { _, _ in false }
+        )
+        let failDimOK = BuiltInBrightnessController.dim(displayIDs: [1], markerURL: failDimMarker, backend: failingSetBackend)
+        precondition(!failDimOK, "setBrightness 返回 false 时 dim() 必须返回 false")
+        precondition(BuiltInBrightnessController.pendingRecords(from: failDimMarker) == nil, "setBrightness 失败后绝不能残留暗屏记录")
+        precondition(!FileManager.default.fileExists(atPath: failDimMarker.path), "setBrightness 失败回滚后 markerURL 必须彻底删除零残留")
+
+        // 已有其他屏幕记录时，新增屏幕 setBrightness 失败应仅回滚失败项并保留已有记录
+        let partialRollbackMarker = tempDir.appendingPathComponent("partial-dim-rollback.json")
+        let priorRec = DimmedBuiltInRecord(displayID: 99, originalBrightness: 0.55, dimmedAt: Date(timeIntervalSince1970: 1000))
+        try! JSONEncoder().encode([priorRec]).write(to: partialRollbackMarker)
+        let partialFailOK = BuiltInBrightnessController.dim(displayIDs: [1], markerURL: partialRollbackMarker, backend: failingSetBackend)
+        precondition(!partialFailOK)
+        let afterPartialRollback = BuiltInBrightnessController.pendingRecords(from: partialRollbackMarker)
+        precondition(afterPartialRollback?.map(\.displayID) == [99], "部分失败回滚应移除失败新记录并完整保留既有记录 #99")
+
+        print("PASS: PhysicalDisplays host-mode, built-in protection, legacy offline 1001 guard, batch verify, async recoverIfNeeded, BuiltInBrightness guards/rollback, virtual-online gate & clearResidualMarkers protection")
     }
 }

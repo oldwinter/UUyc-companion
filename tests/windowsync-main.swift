@@ -1,6 +1,60 @@
 // WindowSyncServer 真实 localhost 端到端 HTTP 测试 + Token 0600 权限 + 常量时间比对 + WindowSyncClient 纯逻辑测试
 import CoreGraphics
+import Darwin
 import Foundation
+
+private func rawTCPExchange(port: UInt16, requestText: String) -> String {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    precondition(fd >= 0, "创建测试 TCP socket 失败")
+    defer { _ = Darwin.close(fd) }
+
+    var timeout = timeval(tv_sec: 3, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+    let connectRC = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    precondition(connectRC == 0, "连接 127.0.0.1:\(port) 失败，errno=\(errno)")
+
+    let reqData = Data(requestText.utf8)
+    reqData.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var sent = 0
+        while sent < raw.count {
+            let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+            if n > 0 {
+                sent += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+    }
+
+    var response = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let n = Darwin.recv(fd, &buf, buf.count, 0)
+        if n > 0 {
+            response.append(buf, count: n)
+        } else if n < 0 && errno == EINTR {
+            continue
+        } else {
+            break
+        }
+    }
+    return String(data: response, encoding: .utf8) ?? ""
+}
 
 private func httpRequest(
     port: UInt16,
@@ -161,6 +215,21 @@ private func httpRequest(
             // 2f. 404 未知路由
             let rNotFound = httpRequest(port: boundPort, method: "GET", path: "/v1/nope", token: token)
             if rNotFound.status != 404 { testFailure = "未知路由应返回 404，实际 \(rNotFound)"; return }
+
+            // 2g. P0-1 回归测试：未认证超大 Content-Length: Int.max 绝不触发整数溢出崩溃，返回 HTTP 413 且服务保持存活
+            let overflowTCP = rawTCPExchange(
+                port: boundPort,
+                requestText: "POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9223372036854775807\r\n\r\n"
+            )
+            if !overflowTCP.hasPrefix("HTTP/1.1 413 ") || !overflowTCP.contains("payload_too_large") {
+                testFailure = "未认证 Content-Length=Int.max 必须返回 HTTP 413 payload_too_large，实际 \(overflowTCP)"
+                return
+            }
+            let rAlive = httpRequest(port: boundPort, method: "GET", path: "/v1/status", token: token)
+            if rAlive.status != 200 {
+                testFailure = "遭遇 Content-Length=Int.max 攻击后服务进程必须继续存活并正常返回 200，实际 \(rAlive)"
+                return
+            }
         }
 
         let deadline = Date().addingTimeInterval(10.0)
@@ -242,9 +311,13 @@ private func httpRequest(
         slowServer.stop()
         if let raceError { preconditionFailure(raceError) }
 
-        // 5. 请求大小超 16KB 拦截测试
+        // 5. 请求大小超 16KB 与 P0-1 Content-Length 整数溢出拦截测试
         let oversized = Data(repeating: 0x41, count: WindowSyncHTTP.maxRequestBytes + 1)
         precondition(WindowSyncHTTP.parseRequest(from: oversized) == .payloadTooLarge)
+        let overflowReq = Data("POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \(Int.max)\r\n\r\n".utf8)
+        precondition(WindowSyncHTTP.parseRequest(from: overflowReq) == .payloadTooLarge, "Content-Length=Int.max 必须返回 .payloadTooLarge 而非溢出崩溃")
+        let nearOverflowReq = Data("POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \(Int.max - 10)\r\n\r\n".utf8)
+        precondition(WindowSyncHTTP.parseRequest(from: nearOverflowReq) == .payloadTooLarge, "接近 Int.max 的 Content-Length 必须返回 .payloadTooLarge")
 
         // 6. macOS WindowSyncClient 纯逻辑测试（参数解析、UURemote 窗口筛选、标题栏扣除与全屏豁免）
         let parsedArgs = WindowSyncClient.parseArgs([

@@ -228,8 +228,8 @@ enum WindowSyncHTTP {
         }
 
         let bodyStart = range.upperBound
-        let expectedTotal = bodyStart + contentLength
-        if expectedTotal > maxRequestBytes {
+        let (expectedTotal, overflow) = bodyStart.addingReportingOverflow(contentLength)
+        if overflow || expectedTotal > maxRequestBytes {
             return .payloadTooLarge
         }
         guard buffer.count >= expectedTotal else {

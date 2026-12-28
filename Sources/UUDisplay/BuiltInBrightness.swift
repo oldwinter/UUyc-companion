@@ -239,9 +239,7 @@ enum BuiltInBrightnessController {
                 if !alreadyRecorded {
                     records.removeAll { $0.displayID == id }
                     existingByID.removeValue(forKey: id)
-                    if records != priorRecords {
-                        _ = saveRecords(records, to: markerURL)
-                    }
+                    _ = saveRecords(records, to: markerURL)
                 }
                 allOK = false
             }

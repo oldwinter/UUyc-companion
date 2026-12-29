@@ -225,7 +225,7 @@ import Foundation
         precondition(targetMac.shouldWindowSyncBindAll == false)
         precondition(targetMac.effectiveWindowSyncPort == 18421)
 
-        // 10b. P1-5 回归测试：PortableProfile 重名设备/重名槽位/越界尺寸清洗 + schemaVersion 校验 + mergeValidDevices 重名防崩溃
+        // 10b. 回归测试：PortableProfile 重名设备/重名槽位/越界尺寸清洗 + schemaVersion 校验 + mergeValidDevices 重名防崩溃
         let badSchema = PortableProfile(schemaVersion: 99, devices: [], lastUsedByDevice: [:], savedSlotsByDevice: [:], customQuickSpecs: [])
         do {
             try targetMac.applyPortableProfile(badSchema)
@@ -307,6 +307,622 @@ import Foundation
         // graceSeconds=0 时不进入宽限期
         precondition(grace.begin(deviceName: "Desktop PC", config: activeCfg, graceSeconds: 0, now: t0) == false)
 
-        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile isolation & DisconnectGraceState")
+        // === 配置并发安全、输入边界与历史兼容回归测试 ===
+        // 12. ConfigStore 跨线程并发读写压测（无 CoW 数据竞争崩溃，落盘 JSON 可正常解码）
+        let storeDir = FileManager.default.temporaryDirectory.appendingPathComponent("uuyc-config-race-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: storeDir) }
+        let storeURL = storeDir.appendingPathComponent("config.json")
+        let concurrentStore = ConfigStore(url: storeURL)
+        let stressGroup = DispatchGroup()
+        let errLock = NSLock()
+        var stressError: String?
+
+        for writerID in 0..<2 {
+            stressGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { stressGroup.leave() }
+                for i in 0..<60 {
+                    var cfg = concurrentStore.config
+                    let devName = "Dev-\(writerID)-\(i % 8)"
+                    cfg.paused = (i % 2 == 0)
+                    cfg.devices = [
+                        DeviceConfig(name: devName, kind: .tablet, width: 1920 + (i % 4) * 2, height: 1080, hiDPI: true, customEnabled: true)
+                    ]
+                    cfg.recordChoice(
+                        .custom(width: 1920, height: 1080, hiDPI: true, label: "压测-\(i)", slotName: "半屏", updatedAt: Date(timeIntervalSince1970: Double(1000 + i))),
+                        for: devName
+                    )
+                    cfg.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: true), for: devName)
+                    concurrentStore.config = cfg
+                }
+            }
+        }
+        for _ in 0..<6 {
+            stressGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                defer { stressGroup.leave() }
+                for _ in 0..<200 {
+                    let snap = concurrentStore.config
+                    let _ = snap.devices.count
+                    let _ = snap.lastUsedByDevice?.count ?? 0
+                    let _ = snap.savedSlotsByDevice?.values.reduce(0) { $0 + $1.count } ?? 0
+                    if let first = snap.devices.first, !DeviceConfig.validSize.contains(first.width) {
+                        errLock.lock()
+                        stressError = "并发读取到非法设备宽度：\(first.width)"
+                        errLock.unlock()
+                        return
+                    }
+                }
+            }
+        }
+        precondition(stressGroup.wait(timeout: .now() + 20.0) == .success, "ConfigStore 并发读写压测超时")
+        if let stressError { preconditionFailure(stressError) }
+        let persistedData = try! Data(contentsOf: storeURL)
+        let persistedConfig = try! JSONDecoder().decode(AppConfig.self, from: persistedData)
+        precondition(!persistedConfig.devices.isEmpty, "并发写入完成后落盘 config.json 必须完整可解码")
+
+        // 13. device / slotName 清洗、显式拒绝超长（绝不静默截断造成同前缀覆盖）、全链路读写查删一致与上限控制
+        precondition(AppConfig.sanitizeDeviceName("  Windows PC\r\n\t ") == "Windows PC")
+        precondition(AppConfig.sanitizeDeviceName("A\u{0000}B\nC\u{001B}D") == "ABCD")
+        precondition(AppConfig.sanitizeDeviceName("   \r\n\t  ") == nil)
+        let overlongDev = String(repeating: "中", count: AppConfig.maxDeviceNameLength + 1)
+        precondition(AppConfig.validateDeviceName(overlongDev) == .failure(.tooLong(maxLength: AppConfig.maxDeviceNameLength)),
+                     "超长 device 必须显式拒绝而非静默截断")
+        precondition(AppConfig.sanitizeDeviceName(overlongDev) == nil)
+
+        precondition(AppConfig.sanitizeSlotName("  半屏\r\n ") == "半屏")
+        precondition(AppConfig.sanitizeSlotName("\u{0007}\r\n   ") == nil)
+        let overlongSlot = String(repeating: "槽", count: AppConfig.maxSlotNameLength + 1)
+        precondition(AppConfig.validateSlotName(overlongSlot) == .failure(.tooLong(maxLength: AppConfig.maxSlotNameLength)),
+                     "超长 slotName 必须显式拒绝而非静默截断")
+        precondition(AppConfig.sanitizeSlotName(overlongSlot) == nil)
+
+        // 两个同前缀超长 device / slotName 绝不静默覆写既有键
+        var prefixGuardCfg = AppConfig()
+        let prefix64 = String(repeating: "D", count: AppConfig.maxDeviceNameLength)
+        let slot32 = String(repeating: "S", count: AppConfig.maxSlotNameLength)
+        precondition(prefixGuardCfg.recordChoice(.custom(width: 1920, height: 1080, hiDPI: false, label: "base"), for: prefix64))
+        precondition(prefixGuardCfg.upsertSlot(NamedDisplaySlot(name: slot32, width: 1920, height: 1080, hiDPI: false), for: prefix64))
+        precondition(!prefixGuardCfg.recordChoice(.custom(width: 2560, height: 1440, hiDPI: true, label: "evilA"), for: prefix64 + "A"),
+                     "超长同前缀 device A 必须被拒绝")
+        precondition(!prefixGuardCfg.recordChoice(.custom(width: 3840, height: 2160, hiDPI: true, label: "evilB"), for: prefix64 + "B"),
+                     "超长同前缀 device B 必须被拒绝")
+        precondition(!prefixGuardCfg.upsertSlot(NamedDisplaySlot(name: slot32 + "A", width: 2560, height: 1440, hiDPI: true), for: prefix64),
+                     "超长同前缀 slotName A 必须被拒绝")
+        precondition(!prefixGuardCfg.upsertSlot(NamedDisplaySlot(name: slot32 + "B", width: 3840, height: 2160, hiDPI: true), for: prefix64),
+                     "超长同前缀 slotName B 必须被拒绝")
+        precondition(prefixGuardCfg.rememberedChoice(for: prefix64)?.width == 1920, "既有 64 字符设备记忆绝不能被超长同前缀覆写")
+        precondition(prefixGuardCfg.savedSlots(for: prefix64).first?.width == 1920 && prefixGuardCfg.savedSlots(for: prefix64).count == 1,
+                     "既有 32 字符槽位绝不能被超长同前缀覆写")
+        precondition(prefixGuardCfg.rememberedChoice(for: prefix64 + "A") == nil && prefixGuardCfg.savedSlots(for: prefix64 + "A").isEmpty)
+
+        // 合法名称写/读/查/删全链路统一规范化 100% 一致
+        var rwCfg = AppConfig()
+        precondition(rwCfg.recordChoice(.custom(width: 2000, height: 1200, hiDPI: true, label: "半屏", slotName: "  半屏\n "), for: "  MyPC\r\n "))
+        precondition(rwCfg.upsertSlot(NamedDisplaySlot(name: "  半屏\n ", width: 2000, height: 1200, hiDPI: true), for: "  MyPC\r\n "))
+        precondition(rwCfg.rememberedChoice(for: "MyPC")?.width == 2000 && rwCfg.rememberedChoice(for: "  MyPC\r\n ")?.width == 2000)
+        precondition(rwCfg.savedSlots(for: "MyPC").count == 1 && rwCfg.savedSlots(for: "  MyPC\r\n ").count == 1)
+        precondition(rwCfg.removeSlot(named: "  半屏\n ", for: "  MyPC\r\n ") == true)
+        precondition(rwCfg.savedSlots(for: "MyPC").isEmpty, "带空白/换行的 removeSlot 必须能删掉规范化后的槽位")
+        precondition(rwCfg.forgetRememberedChoice(for: "  MyPC\r\n ") == true)
+        precondition(rwCfg.rememberedChoice(for: "MyPC") == nil, "带空白/换行的 forgetRememberedChoice 必须能删掉规范化后的记忆")
+
+        var boundedCfg = AppConfig()
+        for i in 1...AppConfig.maxSlotsPerDevice {
+            let ok = boundedCfg.upsertSlot(NamedDisplaySlot(name: "槽位\(i)", width: 1920, height: 1080, hiDPI: true), for: "  MyPC\r\n ")
+            precondition(ok, "第 \(i) 个槽位在上限内应允许写入")
+        }
+        precondition(boundedCfg.savedSlots(for: "MyPC").count == AppConfig.maxSlotsPerDevice)
+        // 超过每设备槽位上限的新槽位被拒绝，但更新既有槽位仍放行
+        precondition(!boundedCfg.upsertSlot(NamedDisplaySlot(name: "超限槽位", width: 1920, height: 1080, hiDPI: true), for: "MyPC"),
+                     "超过 maxSlotsPerDevice 的新槽位必须拒绝")
+        precondition(boundedCfg.upsertSlot(NamedDisplaySlot(name: "槽位1", width: 2560, height: 1440, hiDPI: false), for: "MyPC"),
+                     "更新已有槽位应允许成功")
+        precondition(boundedCfg.savedSlots(for: "MyPC").first(where: { $0.name == "槽位1" })?.width == 2560)
+
+        // 14. 第 17 个新槽位被上限拒绝时 applyWindowFitPersistence 必须返回 ok=false, saved=false 且不污染记忆；关闭记忆时 remembered=false
+        boundedCfg.rememberLastResolution = true
+        precondition(boundedCfg.recordChoice(.custom(width: 2560, height: 1440, hiDPI: false, label: "槽位1", slotName: "槽位1"), for: "MyPC"))
+        let slot17Outcome = boundedCfg.applyWindowFitPersistence(
+            device: "MyPC",
+            fallbackController: nil,
+            width: 2400,
+            height: 1500,
+            hiDPI: true,
+            save: true,
+            slotName: "槽位17"
+        )
+        precondition(!slot17Outcome.ok && !slot17Outcome.saved && !slot17Outcome.remembered && slot17Outcome.errorCode == .slotLimitReached,
+                     "第 17 个新槽位被拒绝时绝不能返回 saved=true，实际 \(slot17Outcome)")
+        precondition(boundedCfg.savedSlots(for: "MyPC").count == AppConfig.maxSlotsPerDevice)
+        precondition(boundedCfg.rememberedChoice(for: "MyPC")?.slotName == "槽位1",
+                     "第 17 个槽位失败时绝不能将不存在的槽位名写入 lastUsedByDevice")
+
+        // 更新已有 16 槽之一应返回 ok=true, saved=true, remembered=true
+        let updateSlot1Outcome = boundedCfg.applyWindowFitPersistence(
+            device: "MyPC",
+            fallbackController: nil,
+            width: 2400,
+            height: 1500,
+            hiDPI: true,
+            save: true,
+            slotName: "槽位1"
+        )
+        precondition(updateSlot1Outcome.ok && updateSlot1Outcome.saved && updateSlot1Outcome.remembered && updateSlot1Outcome.slotName == "槽位1")
+
+        // 关闭「记住最近选择」时保存命名槽位，必须返回 saved=true 且 remembered=false（绝不宣称已设为当前记忆）
+        var noRememberCfg = AppConfig()
+        noRememberCfg.rememberLastResolution = false
+        let noRememberSlot = noRememberCfg.applyWindowFitPersistence(
+            device: "MyPC",
+            fallbackController: nil,
+            width: 2000,
+            height: 1200,
+            hiDPI: true,
+            save: true,
+            slotName: "半屏"
+        )
+        precondition(noRememberSlot.ok && noRememberSlot.saved && !noRememberSlot.remembered && noRememberSlot.slotName == "半屏",
+                     "关闭自动记忆时保存槽位必须标记 remembered=false，实际 \(noRememberSlot)")
+        precondition(noRememberCfg.rememberedChoice(for: "MyPC") == nil)
+
+        // 超长 slotName 调用 applyWindowFitPersistence 必须返回 ok=false, saved=false, slotNameTooLong
+        let overlongSlotOutcome = boundedCfg.applyWindowFitPersistence(
+            device: "MyPC",
+            fallbackController: nil,
+            width: 1920,
+            height: 1080,
+            hiDPI: true,
+            save: true,
+            slotName: overlongSlot
+        )
+        precondition(!overlongSlotOutcome.ok && !overlongSlotOutcome.saved && overlongSlotOutcome.errorCode == .slotNameTooLong)
+
+        // 设备槽位映射总数上限 maxTrackedDevices
+        var manySlotDevices = AppConfig()
+        for i in 1...AppConfig.maxTrackedDevices {
+            precondition(manySlotDevices.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: true), for: "Dev-\(i)"))
+        }
+        precondition((manySlotDevices.savedSlotsByDevice?.count ?? 0) == AppConfig.maxTrackedDevices)
+        precondition(!manySlotDevices.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: true), for: "Dev-Overflow"),
+                     "超过 maxTrackedDevices 的新设备槽位必须拒绝")
+
+        // lastUsedByDevice 总数上限 maxTrackedDevices（按最旧 updatedAt 淘汰）
+        var manyRemembered = AppConfig()
+        for i in 1...(AppConfig.maxTrackedDevices + 5) {
+            precondition(manyRemembered.recordChoice(
+                .custom(width: 1920, height: 1080, hiDPI: true, label: "L\(i)", slotName: "  半屏\n", updatedAt: Date(timeIntervalSince1970: Double(10_000 + i))),
+                for: "  Host-\(i)\r\n "
+            ))
+        }
+        precondition((manyRemembered.lastUsedByDevice?.count ?? 0) == AppConfig.maxTrackedDevices,
+                     "lastUsedByDevice 必须严格受限于 maxTrackedDevices")
+        precondition(manyRemembered.rememberedChoice(for: "Host-1") == nil, "最旧记录应被淘汰")
+        precondition(manyRemembered.rememberedChoice(for: "Host-\(AppConfig.maxTrackedDevices + 5)")?.slotName == "半屏",
+                     "最新记录应保留且清洗 slotName 与 device key")
+
+        // 15. ConfigStore.update 原子读改写多线程并发写入 40 个不同设备零丢更新
+        let atomicURL = storeDir.appendingPathComponent("atomic-config.json")
+        let atomicStore = ConfigStore(url: atomicURL)
+        let atomicGroup = DispatchGroup()
+        for t in 0..<4 {
+            atomicGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { atomicGroup.leave() }
+                for i in 0..<10 {
+                    let dev = "AtomicDev-\(t)-\(i)"
+                    atomicStore.update { cfg in
+                        _ = cfg.recordChoice(
+                            .custom(width: 1920, height: 1080, hiDPI: true, label: dev, slotName: "半屏"),
+                            for: dev
+                        )
+                        _ = cfg.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: true), for: dev)
+                    }
+                }
+            }
+        }
+        precondition(atomicGroup.wait(timeout: .now() + 20.0) == .success, "ConfigStore.update 并发压测超时")
+        let atomicFinal = atomicStore.config
+        precondition((atomicFinal.lastUsedByDevice?.count ?? 0) == 40,
+                     "原子 update 并发写入 40 台设备不得丢失任何更新，实际 \(atomicFinal.lastUsedByDevice?.count ?? 0)")
+        precondition((atomicFinal.savedSlotsByDevice?.count ?? 0) == 40,
+                     "原子 update 并发写入 40 台槽位不得丢失任何更新，实际 \(atomicFinal.savedSlotsByDevice?.count ?? 0)")
+        let atomicDisk = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: atomicURL))
+        precondition((atomicDisk.lastUsedByDevice?.count ?? 0) == 40 && (atomicDisk.savedSlotsByDevice?.count ?? 0) == 40,
+                     "落盘 JSON 必须完整包含全部 40 台原子更新设备")
+
+        // 16. v1 遗留旧配置加载无损兼容：含超长同前缀设备/记忆/槽位的旧磁盘文件不得被静默清零，且可读可删
+        let legacyLongDevA = String(repeating: "L", count: 70) + "-A"
+        let legacyLongDevB = String(repeating: "L", count: 70) + "-B"
+        let legacyLongSlotA = String(repeating: "S", count: 40) + "-1"
+        let legacyLongSlotB = String(repeating: "S", count: 40) + "-2"
+        let legacyLongSlotC = String(repeating: "S", count: 40) + "-3"
+        var legacyDiskCfg = AppConfig()
+        legacyDiskCfg.devices = [
+            DeviceConfig(name: legacyLongDevA, kind: .tablet, width: 2360, height: 1640, hiDPI: true),
+            DeviceConfig(name: legacyLongDevB, kind: .computer, width: 2560, height: 1440, hiDPI: false),
+        ]
+        legacyDiskCfg.lastUsedByDevice = [
+            legacyLongDevA: .custom(width: 2360, height: 1640, hiDPI: true, label: "legacyA"),
+            legacyLongDevB: .custom(width: 2560, height: 1440, hiDPI: false, label: "legacyB"),
+        ]
+        legacyDiskCfg.savedSlotsByDevice = [
+            legacyLongDevA: [
+                NamedDisplaySlot(name: legacyLongSlotA, width: 1920, height: 1080, hiDPI: true),
+                NamedDisplaySlot(name: legacyLongSlotB, width: 2000, height: 1200, hiDPI: true),
+            ],
+            legacyLongDevB: [
+                NamedDisplaySlot(name: legacyLongSlotC, width: 2560, height: 1440, hiDPI: false),
+            ],
+        ]
+        let legacyURL = storeDir.appendingPathComponent("legacy-v1-config.json")
+        try! JSONEncoder().encode(legacyDiskCfg).write(to: legacyURL)
+        let loadedLegacyStore = ConfigStore(url: legacyURL)
+        var loadedLegacy = loadedLegacyStore.config
+        let loadedSlotCount = (loadedLegacy.savedSlotsByDevice ?? [:]).values.reduce(0) { $0 + $1.count }
+        precondition(loadedLegacy.devices.count == 2 && (loadedLegacy.lastUsedByDevice?.count ?? 0) == 2 && loadedSlotCount == 3,
+                     "v1 含超长键旧配置加载绝不能静默清零，实际 devices=\(loadedLegacy.devices.count), mem=\(loadedLegacy.lastUsedByDevice?.count ?? 0), slots=\(loadedSlotCount)")
+        precondition(loadedLegacy.rememberedChoice(for: legacyLongDevA)?.width == 2360)
+        precondition(loadedLegacy.savedSlots(for: legacyLongDevA).count == 2)
+        precondition(loadedLegacy.removeSlot(named: legacyLongSlotA, for: legacyLongDevA) == true)
+        precondition(loadedLegacy.savedSlots(for: legacyLongDevA).count == 1)
+        precondition(loadedLegacy.forgetRememberedChoice(for: legacyLongDevA) == true)
+        precondition(loadedLegacy.rememberedChoice(for: legacyLongDevA) == nil)
+
+        // 17. 便携配置导入先校验再提交：含超长同前缀或规范化碰撞键必须显式拒绝报错且原内存与磁盘配置 100% 完好
+        let importURL = storeDir.appendingPathComponent("import-guard-config.json")
+        let importStore = ConfigStore(url: importURL)
+        importStore.update { cfg in
+            cfg.devices = [DeviceConfig(name: "ExistingMac", kind: .computer, width: 2048, height: 1280, hiDPI: true)]
+            _ = cfg.recordChoice(.custom(width: 2048, height: 1280, hiDPI: true, label: "orig"), for: "ExistingMac")
+            _ = cfg.upsertSlot(NamedDisplaySlot(name: "原槽位", width: 2048, height: 1280, hiDPI: true), for: "ExistingMac")
+        }
+        let baselineBeforeImport = importStore.config
+
+        let overlongPortable = PortableProfile(
+            schemaVersion: 1,
+            devices: [
+                DeviceConfig(name: legacyLongDevA, kind: .tablet, width: 2360, height: 1640, hiDPI: true),
+                DeviceConfig(name: legacyLongDevB, kind: .tablet, width: 2560, height: 1440, hiDPI: true),
+            ],
+            lastUsedByDevice: [legacyLongDevA: .custom(width: 2360, height: 1640, hiDPI: true, label: "A")],
+            savedSlotsByDevice: [legacyLongDevA: [NamedDisplaySlot(name: legacyLongSlotA, width: 1920, height: 1080, hiDPI: true)]],
+            customQuickSpecs: []
+        )
+        var overlongImportRejected = false
+        do {
+            try importStore.tryUpdate { try $0.applyPortableProfile(overlongPortable) }
+        } catch let err as PortableProfileError {
+            if case .invalidDeviceName(_, .tooLong) = err { overlongImportRejected = true }
+        } catch {
+            preconditionFailure("应抛出 PortableProfileError，实际 \(error)")
+        }
+        precondition(overlongImportRejected, "含超长键的便携配置导入必须显式拒绝")
+        precondition(importStore.config == baselineBeforeImport, "便携配置被拒绝后内存配置必须 100% 完好未被覆盖")
+
+        let collidingPortable = PortableProfile(
+            schemaVersion: 1,
+            devices: [
+                DeviceConfig(name: " PC ", kind: .computer, width: 1920, height: 1080, hiDPI: false),
+                DeviceConfig(name: "PC", kind: .computer, width: 2560, height: 1440, hiDPI: false),
+            ],
+            lastUsedByDevice: [:],
+            savedSlotsByDevice: [:],
+            customQuickSpecs: []
+        )
+        var collidingImportRejected = false
+        do {
+            try importStore.tryUpdate { try $0.applyPortableProfile(collidingPortable) }
+        } catch let err as PortableProfileError {
+            if case .duplicateNormalizedKey = err { collidingImportRejected = true }
+        } catch {
+            preconditionFailure("应抛出 PortableProfileError，实际 \(error)")
+        }
+        precondition(collidingImportRejected, "含规范化后碰撞键的便携配置导入必须显式拒绝")
+        precondition(importStore.config == baselineBeforeImport, "碰撞导入被拒绝后内存与磁盘配置必须 100% 完好")
+
+        // 无效尺寸搭配超长(33字符)或纯控制符 slotName 的便携导入必须先校验拒绝，绝不覆盖清零既有 1/1/1 配置
+        let invalidSizeLongSlotPortable = PortableProfile(
+            schemaVersion: 1,
+            devices: [],
+            lastUsedByDevice: [
+                "BadClient": RememberedDisplayChoice(
+                    mode: .custom,
+                    width: 100,
+                    height: 100,
+                    hiDPI: true,
+                    label: "invalid",
+                    slotName: String(repeating: "槽", count: AppConfig.maxSlotNameLength + 1),
+                    updatedAt: Date()
+                )
+            ],
+            savedSlotsByDevice: [:],
+            customQuickSpecs: []
+        )
+        var badSizeLongSlotRejected = false
+        do {
+            try importStore.tryUpdate { try $0.applyPortableProfile(invalidSizeLongSlotPortable) }
+        } catch let err as PortableProfileError {
+            if case .invalidSlotName(_, _, .tooLong) = err { badSizeLongSlotRejected = true }
+        } catch {
+            preconditionFailure("应抛出 PortableProfileError.invalidSlotName(.tooLong)，实际 \(error)")
+        }
+        precondition(badSizeLongSlotRejected && importStore.config == baselineBeforeImport,
+                     "无效尺寸搭配 33 字符 slotName 导入必须被拒绝且原 1/1/1 配置纹丝不动")
+
+        let invalidSizeControlSlotPortable = PortableProfile(
+            schemaVersion: 1,
+            devices: [],
+            lastUsedByDevice: [
+                "BadClient": RememberedDisplayChoice(
+                    mode: .custom,
+                    width: 100,
+                    height: 100,
+                    hiDPI: true,
+                    label: "invalid",
+                    slotName: "\r\n\u{0007}",
+                    updatedAt: Date()
+                )
+            ],
+            savedSlotsByDevice: [:],
+            customQuickSpecs: []
+        )
+        var badSizeControlSlotRejected = false
+        do {
+            try importStore.tryUpdate { try $0.applyPortableProfile(invalidSizeControlSlotPortable) }
+        } catch let err as PortableProfileError {
+            if case .invalidSlotName(_, _, .empty) = err { badSizeControlSlotRejected = true }
+        } catch {
+            preconditionFailure("应抛出 PortableProfileError.invalidSlotName(.empty)，实际 \(error)")
+        }
+        precondition(badSizeControlSlotRejected && importStore.config == baselineBeforeImport,
+                     "无效尺寸搭配纯控制符 slotName 导入必须被拒绝且原 1/1/1 配置纹丝不动")
+
+        // 含 17 个槽位的便携导入必须显式拒绝报错，绝不静默丢弃第 17 槽
+        let seventeenSlots = (1...(AppConfig.maxSlotsPerDevice + 1)).map {
+            NamedDisplaySlot(name: "槽位\($0)", width: 1920, height: 1080, hiDPI: true)
+        }
+        let seventeenSlotPortable = PortableProfile(
+            schemaVersion: 1,
+            devices: [DeviceConfig(name: "FullPC", kind: .computer, width: 1920, height: 1080, hiDPI: false)],
+            lastUsedByDevice: [:],
+            savedSlotsByDevice: ["FullPC": seventeenSlots],
+            customQuickSpecs: []
+        )
+        var slot17ImportRejected = false
+        do {
+            try importStore.tryUpdate { try $0.applyPortableProfile(seventeenSlotPortable) }
+        } catch let err as PortableProfileError {
+            if case .slotLimitExceeded = err { slot17ImportRejected = true }
+        } catch {
+            preconditionFailure("应抛出 PortableProfileError.slotLimitExceeded，实际 \(error)")
+        }
+        precondition(slot17ImportRejected && importStore.config == baselineBeforeImport,
+                     "17 槽便携导入必须显式拒绝且不覆盖原配置")
+
+        let diskAfterRejectedImport = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: importURL))
+        precondition(diskAfterRejectedImport == baselineBeforeImport)
+
+        // 旧配置 devices 同时存在 `" PC "` 与 `"PC"` 时，迁移与 mergeValidDevices 保存绝不因改写重名丢行，
+        // 且所有查表路径（deviceConfig / ConfigStore.device / DisplayResolutionResolver / rememberedChoice / savedSlots）一律优先精确原始键
+        var dualNameDevicesCfg = AppConfig()
+        dualNameDevicesCfg.devices = [
+            DeviceConfig(name: " PC ", kind: .computer, width: 1920, height: 1080, hiDPI: false),
+            DeviceConfig(name: "PC", kind: .computer, width: 2560, height: 1440, hiDPI: true),
+        ]
+        let migratedDual = dualNameDevicesCfg.migratedLegacyKeys()
+        precondition(migratedDual.devices.count == 2 && migratedDual.devices[0].name == " PC " && migratedDual.devices[1].name == "PC",
+                     "devices 同时存在规范化等价的两个不同原始名时不得改写碰撞")
+        let savedDual = ConfigStore.mergeValidDevices(edited: migratedDual.devices, previous: migratedDual.devices)
+        precondition(savedDual.count == 2 && savedDual[0].width == 1920 && savedDual[1].width == 2560,
+                     "后续 mergeValidDevices 保存不得丢失任一设备行")
+        // 精确键优先：查 `"PC"` 必须命中精确键的 2560，绝不能先命中排在前面的规范化别名 `" PC "` (1920)
+        precondition(migratedDual.deviceConfig(named: "PC")?.width == 2560,
+                     "deviceConfig(named: \"PC\") 必须优先精确键返回 2560")
+        precondition(migratedDual.deviceConfig(named: " PC ")?.width == 1920,
+                     "deviceConfig(named: \" PC \") 必须优先精确键返回 1920")
+        let resolvedExactPC = DisplayResolutionResolver.resolve(
+            controllerName: "PC",
+            config: migratedDual,
+            sessionOverride: nil,
+            sessionNoAdjust: false
+        )
+        if case .useConfig(let resolvedCfg, .staticDeviceConfig) = resolvedExactPC {
+            precondition(resolvedCfg.width == 2560 && resolvedCfg.name == "PC",
+                         "DisplayResolutionResolver 查 \"PC\" 必须命中精确键 2560，实际 \(resolvedCfg)")
+        } else {
+            preconditionFailure("DisplayResolutionResolver 应命中精确静态配置 2560，实际 \(resolvedExactPC)")
+        }
+        let dualStoreURL = storeDir.appendingPathComponent("dual-exact-lookup.json")
+        let dualStore = ConfigStore(url: dualStoreURL)
+        precondition(dualStore.update { $0.devices = migratedDual.devices })
+        precondition(dualStore.device(named: "PC")?.width == 2560,
+                     "ConfigStore.device(named: \"PC\") 必须优先精确键返回 2560")
+        precondition(dualStore.device(named: " PC ")?.width == 1920,
+                     "ConfigStore.device(named: \" PC \") 必须优先精确键返回 1920")
+        // 槽位查表精确键优先：`" PC "` 与 `"PC"` 同名槽位并存时查 `"PC"` 返回 `"PC"` 的 2560，查 `" PC "` 返回 `" PC "` 的 1920
+        var dualSlotsCfg = AppConfig()
+        dualSlotsCfg.savedSlotsByDevice = [
+            " PC ": [NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: false)],
+            "PC": [NamedDisplaySlot(name: "半屏", width: 2560, height: 1440, hiDPI: true)],
+        ]
+        precondition(dualSlotsCfg.savedSlots(for: "PC").first?.width == 2560,
+                     "savedSlots(for: \"PC\") 必须优先精确键返回 2560")
+        precondition(dualSlotsCfg.savedSlots(for: " PC ").first?.width == 1920,
+                     "savedSlots(for: \" PC \") 必须优先精确键返回 1920")
+
+        // 18. 遗留未规范化键 `" PC "` / `"PC"` 读写删统一，且满 16 槽更新含空白的旧槽位不会误触发 16 槽上限
+        var splitKeyCfg = AppConfig()
+        splitKeyCfg.lastUsedByDevice = [
+            " PC ": .custom(width: 1920, height: 1080, hiDPI: false, label: "old", updatedAt: Date(timeIntervalSince1970: 100)),
+            "PC": .custom(width: 2560, height: 1440, hiDPI: true, label: "new", updatedAt: Date(timeIntervalSince1970: 200)),
+        ]
+        var legacy16Slots: [NamedDisplaySlot] = [
+            NamedDisplaySlot(name: " 槽位1\n", width: 1920, height: 1080, hiDPI: false)
+        ]
+        for i in 2...AppConfig.maxSlotsPerDevice {
+            legacy16Slots.append(NamedDisplaySlot(name: "槽位\(i)", width: 1920, height: 1080, hiDPI: false))
+        }
+        splitKeyCfg.savedSlotsByDevice = [
+            " PC ": Array(legacy16Slots.prefix(8)),
+            "PC": Array(legacy16Slots.suffix(8)),
+        ]
+        precondition(splitKeyCfg.savedSlots(for: "PC").count == AppConfig.maxSlotsPerDevice)
+        precondition(splitKeyCfg.savedSlots(for: " PC ").count == AppConfig.maxSlotsPerDevice)
+        // 满 16 槽时更新 `" 槽位1\n"` 的规范名 `"槽位1"`，必须原地更新成功而非误报 slotLimitReached
+        let legacyUpdateRes = splitKeyCfg.upsertSlotWithResult(
+            NamedDisplaySlot(name: "槽位1", width: 2880, height: 1800, hiDPI: true),
+            for: "PC"
+        )
+        if case .success(let updatedSlot) = legacyUpdateRes {
+            precondition(updatedSlot.name == "槽位1" && updatedSlot.width == 2880)
+        } else {
+            preconditionFailure("满 16 槽更新遗留未规范化槽位绝不能误报上限，实际 \(legacyUpdateRes)")
+        }
+        precondition(splitKeyCfg.savedSlotsByDevice?.keys.count == 1 && splitKeyCfg.savedSlots(for: "PC").count == AppConfig.maxSlotsPerDevice)
+        precondition(splitKeyCfg.removeSlot(named: " 槽位1 ", for: " PC ") == true)
+        precondition(splitKeyCfg.savedSlots(for: "PC").count == AppConfig.maxSlotsPerDevice - 1)
+        precondition(splitKeyCfg.forgetRememberedChoice(for: "PC") == true)
+        precondition(splitKeyCfg.rememberedChoice(for: " PC ") == nil && splitKeyCfg.rememberedChoice(for: "PC") == nil)
+
+        // 19. ConfigStore 只读目录写盘失败回滚：内存与磁盘状态保持一致（绝不静默分裂）
+        let roStoreDir = storeDir.appendingPathComponent("ro-config-dir")
+        try! FileManager.default.createDirectory(at: roStoreDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: roStoreDir.path) }
+        let roConfigURL = roStoreDir.appendingPathComponent("config.json")
+        let roStore = ConfigStore(url: roConfigURL)
+        try! roStore.tryUpdate { cfg in
+            cfg.devices = [DeviceConfig(name: "PersistTest", kind: .tablet, width: 2048, height: 1280, hiDPI: true)]
+        }
+        precondition(roStore.config.devices.first?.width == 2048)
+
+        try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o500)], ofItemAtPath: roStoreDir.path)
+        var persistThrew = false
+        do {
+            try roStore.tryUpdate { cfg in
+                cfg.devices[0].width = 2560
+            }
+        } catch let err as ConfigStoreError {
+            if case .persistFailed = err { persistThrew = true }
+        } catch {
+            preconditionFailure("应抛出 ConfigStoreError.persistFailed，实际 \(error)")
+        }
+        precondition(persistThrew, "只读目录落盘失败必须抛出 ConfigStoreError.persistFailed")
+        precondition(roStore.config.devices.first?.width == 2048, "落盘失败后内存状态必须回滚为 2048，绝不与磁盘分裂")
+        precondition(roStore.lastSaveError != nil)
+        // 非抛出 update / updateIf 在只读目录写盘失败回滚时也必须明确返回 false，绝不误报成功
+        let updateReturnedOK = roStore.update { cfg in cfg.devices[0].width = 2560 }
+        precondition(!updateReturnedOK && roStore.config.devices.first?.width == 2048,
+                     "update 写盘失败回滚时必须返回 false")
+        let updateIfReturnedOK = roStore.updateIf { cfg in
+            cfg.devices[0].width = 2560
+            return true
+        }
+        precondition(!updateIfReturnedOK && roStore.config.devices.first?.width == 2048,
+                     "updateIf 写盘失败回滚时必须返回 false 而绝不返回闭包中的 true")
+        // saveCurrentSpec 在只读目录写盘失败回滚时同样返回 false，且不污染内存设备列表与记忆
+        let saveSpecReturnedOK = roStore.updateIf { cfg in
+            cfg.saveCurrentSpec(width: 2880, height: 1800, hiDPI: true, for: "PersistTest")
+        }
+        precondition(!saveSpecReturnedOK && roStore.config.devices.first?.width == 2048 && roStore.config.rememberedChoice(for: "PersistTest") == nil,
+                     "saveCurrentSpec 写盘失败回滚时必须返回 false 且保持内存与磁盘一致")
+        let roDiskCfg = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: roConfigURL))
+        precondition(roDiskCfg.devices.first?.width == 2048, "磁盘文件应仍保持 2048")
+
+        // 20. 增量脏行合并（mergeEditedDeviceRows）保护并发新增设备 B，且严格拦截 customEnabled == nil 旧电脑行的非法尺寸
+        let combinedURL = storeDir.appendingPathComponent("combined-edit-quickspec.json")
+        let combinedStore = ConfigStore(url: combinedURL)
+        precondition(combinedStore.update { cfg in
+            cfg.devices = [DeviceConfig(name: "DeviceA", kind: .computer, width: 1920, height: 1080, hiDPI: false, customEnabled: true)]
+            cfg.keepWarmDevice = "DeviceA"
+            _ = cfg.recordChoice(.custom(width: 1920, height: 1080, hiDPI: false, label: "DeviceA"), for: "DeviceA")
+        })
+        // 模拟设置窗仅载入 [DeviceA] 后，后台 Coordinator.saveCurrentSpec 并发写入新设备 DeviceB（磁盘变为 [DeviceA, DeviceB]）
+        precondition(combinedStore.updateIf { cfg in
+            cfg.saveCurrentSpec(width: 2560, height: 1440, hiDPI: true, for: "DeviceB")
+        })
+        precondition(combinedStore.config.devices.map(\.name) == ["DeviceA", "DeviceB"])
+
+        // 20a. 场景 1~4：无脏行编辑时执行「增/删/重置快捷规格」与「忘记 DeviceA」，均绝不覆盖并发写入的 DeviceB
+        let addedSpec = CustomQuickSpec(title: "自定义3:2", width: 2160, height: 1440, hiDPI: true)
+        precondition(combinedStore.update { cfg in
+            cfg.mergeEditedDeviceRows([])
+            var list = cfg.effectiveQuickSpecs
+            list.append(addedSpec)
+            cfg.customQuickSpecs = list
+        })
+        precondition(combinedStore.config.devices.map(\.name) == ["DeviceA", "DeviceB"], "新增快捷规格绝不能清掉并发设备 DeviceB")
+
+        precondition(combinedStore.update { cfg in
+            cfg.mergeEditedDeviceRows([])
+            var list = cfg.effectiveQuickSpecs
+            list.removeAll { $0.id == addedSpec.id }
+            cfg.customQuickSpecs = list.isEmpty ? nil : list
+        })
+        precondition(combinedStore.config.devices.map(\.name) == ["DeviceA", "DeviceB"], "删除快捷规格绝不能清掉并发设备 DeviceB")
+
+        precondition(combinedStore.update { cfg in
+            cfg.mergeEditedDeviceRows([])
+            cfg.customQuickSpecs = nil
+        })
+        precondition(combinedStore.config.devices.map(\.name) == ["DeviceA", "DeviceB"], "重置快捷规格绝不能清掉并发设备 DeviceB")
+
+        precondition(combinedStore.update { cfg in
+            cfg.mergeEditedDeviceRows([])
+            _ = cfg.forgetRememberedChoice(for: "DeviceA")
+        })
+        precondition(combinedStore.config.devices.map(\.name) == ["DeviceA", "DeviceB"] && combinedStore.config.rememberedChoice(for: "DeviceA") == nil,
+                     "忘记 DeviceA 记忆绝不能清掉并发设备 DeviceB")
+
+        // 20b. 场景 5：编辑 DeviceA 为 2160 后 0.8s 内新增快捷规格 -> 仅增量合并脏行 DeviceA(2160)，同时完整保留 DeviceB
+        let dirtyRowA = DeviceConfig(name: "DeviceA", kind: .computer, width: 2160, height: 1440, hiDPI: true, customEnabled: true)
+        precondition(combinedStore.update { cfg in
+            cfg.mergeEditedDeviceRows([dirtyRowA])
+            var list = cfg.effectiveQuickSpecs
+            list.append(addedSpec)
+            cfg.customQuickSpecs = list
+        })
+        let combinedDisk = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: combinedURL))
+        precondition(combinedDisk.devices.map(\.name) == ["DeviceA", "DeviceB"],
+                     "编辑 DeviceA 并添加快捷规格后必须同时保留 DeviceA 与并发设备 DeviceB，实际 \(combinedDisk.devices.map(\.name))")
+        precondition(combinedDisk.deviceConfig(named: "DeviceA")?.width == 2160 && combinedDisk.deviceConfig(named: "DeviceB")?.width == 2560,
+                     "DeviceA 应落盘为 2160 且 DeviceB 保持 2560")
+        precondition(combinedDisk.keepWarmDevice == "DeviceA")
+        precondition(combinedDisk.effectiveQuickSpecs.contains(where: { $0.title == "自定义3:2" && $0.width == 2160 }))
+
+        // 20c. 将 keepWarmDevice 对应设备改为显式不指定时，mergeEditedDeviceRows 在同一次原子写盘内清理失效的 keepWarmDevice
+        let disableWarmA = DeviceConfig(name: "DeviceA", kind: .computer, width: 2160, height: 1440, hiDPI: true, customEnabled: false)
+        precondition(combinedStore.update { cfg in
+            _ = cfg.mergeEditedDeviceRows([disableWarmA])
+        })
+        let prunedDisk = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: combinedURL))
+        precondition(prunedDisk.keepWarmDevice == nil && prunedDisk.devices.map(\.name) == ["DeviceA", "DeviceB"],
+                     "失效的 keepWarmDevice 应被原子清空且保留并发设备 DeviceB")
+
+        // 20d. customEnabled == nil 的旧电脑行（1920×1080）改宽为非法值 150 / 0 / 20000 后提交：绝不写入非法宽，绝不清空 keepWarmDevice
+        let legacyRowURL = storeDir.appendingPathComponent("legacy-nil-custom-enabled.json")
+        let legacyRowStore = ConfigStore(url: legacyRowURL)
+        precondition(legacyRowStore.update { cfg in
+            cfg.devices = [DeviceConfig(name: "LegacyPC", kind: .computer, width: 1920, height: 1080, hiDPI: false, customEnabled: nil)]
+            cfg.keepWarmDevice = "LegacyPC"
+        })
+        for illegalWidth in [150, 0, 20000] {
+            let badRow = DeviceConfig(name: "LegacyPC", kind: .computer, width: illegalWidth, height: 1080, hiDPI: false, customEnabled: nil)
+            precondition(!badRow.isRowValidForSave, "customEnabled==nil 旧电脑行非法宽 \(illegalWidth)×1080 必须被 isRowValidForSave 拦截")
+            precondition(legacyRowStore.update { cfg in
+                cfg.mergeEditedDeviceRows([badRow])
+                var list = cfg.effectiveQuickSpecs
+                list.removeAll { $0.title == "Quick-\(illegalWidth)" }
+                list.append(CustomQuickSpec(title: "Quick-\(illegalWidth)", width: 2048, height: 1280, hiDPI: true))
+                cfg.customQuickSpecs = list
+            })
+            let diskAfterBad = try! JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: legacyRowURL))
+            precondition(diskAfterBad.deviceConfig(named: "LegacyPC")?.width == 1920 && diskAfterBad.deviceConfig(named: "LegacyPC")?.height == 1080,
+                         "旧电脑行非法宽 \(illegalWidth) 绝不能写入磁盘，必须保留 1920×1080，实际 \(String(describing: diskAfterBad.deviceConfig(named: "LegacyPC")))")
+            precondition(diskAfterBad.keepWarmDevice == "LegacyPC",
+                         "旧电脑行非法宽 \(illegalWidth) 绝不能清空 keepWarmDevice，实际 \(String(describing: diskAfterBad.keepWarmDevice))")
+        }
+
+        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile strict validation, legacy v1 lossless load, DisconnectGraceState, ConfigStore atomic update/IO rollback, no-truncation prefix guard & slot-17 failure semantics")
     }
 }

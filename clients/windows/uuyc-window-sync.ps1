@@ -267,7 +267,13 @@ function Send-FitWindow {
     }
 
     try {
-        $resp = Invoke-RestMethod -Uri $endpoint -Method Post -Headers $headers -ContentType "application/json; charset=utf-8" -Body $json -TimeoutSec 5
+        $resp = Invoke-RestMethod -Uri $endpoint -Method Post -Headers $headers -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 5
+        if ($null -eq $resp -or -not ($resp.PSObject.Properties.Name -contains "ok") -or -not [bool]$resp.ok) {
+            $errCode = if ($null -ne $resp -and $resp.PSObject.Properties.Name -contains "error") { [string]$resp.error } else { "ok=false" }
+            $errDetail = if ($null -ne $resp -and $resp.PSObject.Properties.Name -contains "detail" -and -not [string]::IsNullOrWhiteSpace([string]$resp.detail)) { " ($($resp.detail))" } else { "" }
+            Write-Warning ("同步被拒绝：{0}{1}" -f $errCode, $errDetail)
+            return $false
+        }
         Write-Host ("[{0}] 已同步 {1}x{2} (scale={3}, hiDPI={4}) -> ok={5} saved={6}" -f (Get-Date -Format "HH:mm:ss"), $Size.Width, $Size.Height, $Size.Scale, $Size.HiDPI, $resp.ok, $resp.saved) -ForegroundColor Green
         return $true
     }

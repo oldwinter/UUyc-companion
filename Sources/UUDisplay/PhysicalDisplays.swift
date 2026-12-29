@@ -237,21 +237,34 @@ enum PhysicalDisplays {
     static var builtInRecoveryAlerts: [DisabledDisplayRecord] { builtInRecoveryAlerts(from: markerURL) }
     static var hasBuiltInRecoveryAlert: Bool { !builtInRecoveryAlerts.isEmpty }
 
-    static func pendingRecords(
+    private enum StrictMarkerLoadResult {
+        case missing
+        case loaded([DisabledDisplayRecord])
+        case failed(String)
+    }
+
+    private static func loadRecordsStrict(
         from url: URL,
         isOnlineLookup: (CGDirectDisplayID) -> Bool = { CGDisplayIsOnline($0) != 0 },
         isBuiltInLookup: (CGDirectDisplayID) -> Bool = { isBuiltIn($0) },
         vendorLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayVendorNumber($0) },
         modelLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayModelNumber($0) }
-    ) -> [DisabledDisplayRecord]? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+    ) -> StrictMarkerLoadResult {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch where isNoSuchFileError(error) {
+            return .missing
+        } catch {
+            return .failed("读取 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
+        }
         if let records = try? JSONDecoder().decode([DisabledDisplayRecord].self, from: data) {
-            return records.isEmpty ? nil : records
+            return .loaded(records)
         }
         // 向后兼容旧版 [UInt32] 数组格式：
         // 若目标 ID 已离线，CGDisplayIsBuiltin(离线ID) 会返回 false，绝不能误信任其为非内建屏，保守标记 identityUnknown=true
-        if let legacyIDs = try? JSONDecoder().decode([CGDirectDisplayID].self, from: data), !legacyIDs.isEmpty {
-            return legacyIDs.map { id in
+        if let legacyIDs = try? JSONDecoder().decode([CGDirectDisplayID].self, from: data) {
+            let migrated = legacyIDs.map { id in
                 let online = isOnlineLookup(id)
                 let builtIn = isBuiltInLookup(id)
                 let unknown = !online && !builtIn
@@ -264,12 +277,44 @@ enum PhysicalDisplays {
                     identityUnknown: unknown ? true : nil
                 )
             }
+            return .loaded(migrated)
         }
-        return nil
+        return .failed("解析 \(url.lastPathComponent) 失败（文件内容异常）")
+    }
+
+    static func pendingRecords(
+        from url: URL,
+        isOnlineLookup: (CGDirectDisplayID) -> Bool = { CGDisplayIsOnline($0) != 0 },
+        isBuiltInLookup: (CGDirectDisplayID) -> Bool = { isBuiltIn($0) },
+        vendorLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayVendorNumber($0) },
+        modelLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayModelNumber($0) }
+    ) -> [DisabledDisplayRecord]? {
+        guard case .loaded(let records) = loadRecordsStrict(
+            from: url,
+            isOnlineLookup: isOnlineLookup,
+            isBuiltInLookup: isBuiltInLookup,
+            vendorLookup: vendorLookup,
+            modelLookup: modelLookup
+        ), !records.isEmpty else {
+            return nil
+        }
+        return records
     }
 
     static func pending(from url: URL) -> [CGDirectDisplayID]? {
         pendingRecords(from: url)?.map(\.id)
+    }
+
+    /// 磁盘是否存在任何物理屏恢复标记（或因 EACCES/解析异常无法确认已清空）
+    static func hasAnyMarkerOrReadError(at url: URL) -> Bool {
+        switch loadRecordsStrict(from: url) {
+        case .missing:
+            return false
+        case .loaded(let records):
+            return !records.isEmpty
+        case .failed:
+            return true
+        }
     }
 
     static func hasRetryablePending(from url: URL) -> Bool {
@@ -281,28 +326,91 @@ enum PhysicalDisplays {
         (pendingRecords(from: url) ?? []).filter { $0.requiresBuiltInGuard && $0.isRecoveryRequired }
     }
 
-    static func clearMarker(at url: URL = markerURL) {
-        try? FileManager.default.removeItem(at: url)
+    /// 严格区分文件确实不存在（ENOENT）与无权限（EACCES）/其他 I/O 错误，避免父目录 0000 时误判文件缺失
+    static func isNoSuchFileError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        if nsErr.domain == NSCocoaErrorDomain &&
+            (nsErr.code == NSFileNoSuchFileError || nsErr.code == NSFileReadNoSuchFileError) {
+            return true
+        }
+        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOENT)
+        }
+        return false
     }
 
-    /// 仅清理已确认恢复的内建屏/未知离线屏告警（保留仍待恢复的普通物理屏记录）
-    static func clearBuiltInRecoveryAlerts(at url: URL = markerURL) {
-        guard let records = pendingRecords(from: url) else { return }
-        let kept = records.filter { !($0.requiresBuiltInGuard && $0.isRecoveryRequired) }
-        saveRecords(kept, to: url)
+    @discardableResult
+    static func clearMarker(at url: URL = markerURL) -> Bool {
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch where isNoSuchFileError(error) {
+            return true
+        } catch {
+            Log.info("❌ 清理 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// 仅清理已确认恢复的内建屏/未知离线屏告警（保留仍待恢复的普通物理屏记录）。
+    /// 直接尝试读取而非先用 fileExists 探测，严格区分 ENOENT（确已缺失）与 EACCES/其他读取失败，
+    /// 读取或解析标记文件失败时绝不删文件，避免丢失可能共存的其他物理屏待恢复记录。
+    @discardableResult
+    static func clearBuiltInRecoveryAlerts(at url: URL = markerURL) -> Bool {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch where isNoSuchFileError(error) {
+            return true
+        } catch {
+            Log.info("❌ 读取 \(url.lastPathComponent) 失败，拒绝删除以防丢失其他待恢复记录：\(error.localizedDescription)")
+            return false
+        }
+        if let records = try? JSONDecoder().decode([DisabledDisplayRecord].self, from: data) {
+            if records.isEmpty {
+                return saveRecords([], to: url)
+            }
+            let kept = records.filter { !($0.requiresBuiltInGuard && $0.isRecoveryRequired) }
+            if kept == records {
+                return true
+            }
+            return saveRecords(kept, to: url)
+        }
+        // 旧版 [UInt32] 数组格式不含内建屏告警标记，保留原文件供物理屏恢复流程处理
+        if (try? JSONDecoder().decode([CGDirectDisplayID].self, from: data)) != nil {
+            return true
+        }
+        Log.info("⚠️ 解析 \(url.lastPathComponent) 失败，无法确认内容为空或无混合待恢复记录，拒绝删除该文件")
+        return false
     }
 
     @discardableResult
     private static func saveRecords(_ records: [DisabledDisplayRecord], to url: URL) -> Bool {
         if records.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-            return true
+            do {
+                try FileManager.default.removeItem(at: url)
+                return true
+            } catch where isNoSuchFileError(error) {
+                return true
+            } catch {
+                Log.info("❌ 清理 disabled-displays.json 失败：\(error.localizedDescription)")
+                return false
+            }
         }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? enc.encode(records) else { return false }
-        return (try? data.write(to: url, options: .atomic)) != nil
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try enc.encode(records)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            Log.info("❌ 写入 disabled-displays.json 失败：\(error.localizedDescription)")
+            return false
+        }
     }
 
     /// 先记账再禁用。自动过滤虚拟屏与无头占位屏；allowBuiltIn=false 时默认跳过内建屏。须在后台队列调用
@@ -504,7 +612,19 @@ enum PhysicalDisplays {
         retryAlertedBuiltIn: Bool = false,
         markerURL: URL = PhysicalDisplays.markerURL
     ) -> Bool {
-        guard let records = pendingRecords(from: markerURL), !records.isEmpty else { return true }
+        let records: [DisabledDisplayRecord]
+        switch loadRecordsStrict(from: markerURL) {
+        case .missing:
+            return true
+        case .failed(let detail):
+            Log.info("❌ 无法读取物理屏恢复标记（\(reason)）：\(detail)")
+            return false
+        case .loaded(let loaded):
+            if loaded.isEmpty {
+                return saveRecords([], to: markerURL)
+            }
+            records = loaded
+        }
         guard let setEnabled else { return false }
 
         let result = restoreRecords(
@@ -532,7 +652,10 @@ enum PhysicalDisplays {
 
         let toPersist = (result.remaining + result.builtInRecoveryRequired).sorted { $0.id < $1.id }
         if toPersist.isEmpty {
-            try? FileManager.default.removeItem(at: markerURL)
+            guard saveRecords([], to: markerURL) else {
+                Log.info("❌ 物理屏已处理完成但清理 disabled-displays.json 失败（\(reason)），保留待恢复状态避免无限清零重试")
+                return false
+            }
             var parts: [String] = []
             if !result.restored.isEmpty { parts.append("已恢复 \(result.restored.map(\.id))") }
             if !result.alreadyActive.isEmpty { parts.append("已在线 \(result.alreadyActive.map(\.id))") }
@@ -543,7 +666,10 @@ enum PhysicalDisplays {
         }
 
         if toPersist != records {
-            _ = saveRecords(toPersist, to: markerURL)
+            guard saveRecords(toPersist, to: markerURL) else {
+                Log.info("❌ 更新 disabled-displays.json 失败（\(reason)），避免误报持久化成功")
+                return false
+            }
         }
 
         if !result.builtInRecoveryRequired.isEmpty {

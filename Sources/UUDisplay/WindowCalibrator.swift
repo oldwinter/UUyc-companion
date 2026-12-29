@@ -37,7 +37,7 @@ final class WindowCalibratorModel: ObservableObject {
     @Published var statusNote: String?
 
     var onApplyPreview: ((Int, Int, Bool) -> Void)?
-    var onSave: ((Int, Int, Bool, String?) -> Bool)?
+    var onSave: ((Int, Int, Bool, String?) -> (saved: Bool, message: String?))?
     var onClose: (() -> Void)?
 
     init(deviceName: String? = nil, width: Int = 2560, height: Int = 1440, hiDPI: Bool = true) {
@@ -123,15 +123,16 @@ final class WindowCalibratorModel: ObservableObject {
 
     func saveToDevice() {
         let ep = effectivePixels
-        let cleanSlot = slotName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ok = onSave?(ep.width, ep.height, hiDPI, cleanSlot.isEmpty ? nil : cleanSlot) ?? false
-        if ok {
+        let rawSlot = slotName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let res = onSave?(ep.width, ep.height, hiDPI, rawSlot.isEmpty ? nil : rawSlot) ?? (saved: false, message: nil)
+        if res.saved {
             savedHint = true
-            statusNote = cleanSlot.isEmpty
+            statusNote = res.message ?? (rawSlot.isEmpty
                 ? "已保存为「\(deviceName ?? "当前设备")」默认记忆"
-                : "已保存到槽位「\(cleanSlot)」并设为当前记忆"
+                : "已保存到槽位「\(rawSlot)」")
         } else {
-            statusNote = "已应用当前尺寸（未识别到控制端设备名，暂仅本次生效）"
+            savedHint = false
+            statusNote = res.message ?? "未能保存当前尺寸（请检查设备名与槽位数量/长度限制）"
         }
     }
 
@@ -435,7 +436,7 @@ final class WindowCalibratorController {
             coordinator?.applyCalibrationPreview(width: w, height: h, hiDPI: hiDPI)
         }
         m.onSave = { [weak coordinator] w, h, hiDPI, slotName in
-            guard let coordinator else { return false }
+            guard let coordinator else { return (false, "当前会话不可用") }
             let result = coordinator.applyWindowFit(
                 device: coordinator.controllerName,
                 width: w,
@@ -444,7 +445,18 @@ final class WindowCalibratorController {
                 save: true,
                 slotName: slotName
             )
-            return result.saved
+            if result.ok && result.saved {
+                let note: String
+                if let savedSlot = result.slotName {
+                    note = result.remembered
+                        ? "已保存到槽位「\(savedSlot)」并设为当前记忆"
+                        : "已保存到槽位「\(savedSlot)」（未开启自动记忆）"
+                } else {
+                    note = "已保存为「\(result.device ?? "当前设备")」默认记忆"
+                }
+                return (true, note)
+            }
+            return (false, result.errorMessage ?? "未能保存当前尺寸")
         }
         m.onClose = { [weak self] in
             self?.close()

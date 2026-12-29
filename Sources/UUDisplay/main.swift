@@ -146,7 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         diagnostics.onClearMarkers = { [weak self] in
             self?.coordinator.clearResidualRecovery() ?? (false, "当前状态不可用")
         }
-        diagnostics.onClearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() }
+        diagnostics.onClearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() ?? false }
 
         coordinator.display.onVirtualDisplayChange = { [weak self] displayID, _ in
             MainActor.assumeIsolated {
@@ -170,12 +170,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.onConfigChanged = { [weak self] in self?.coordinator.configChanged() }
         settings.onPaneChanged = { [weak self] in self?.coordinator.lastOpenedSettingsPane = $0 }
         settings.onWatchdogEnabled = { [weak self] in self?.beatHeartbeatIfNeeded(force: true) }
-        settings.setDisablePhysical = { [weak self] in self?.coordinator.setDisablePhysical($0) }
-        settings.setAllowDisableBuiltIn = { [weak self] in self?.coordinator.setAllowDisableBuiltIn($0) }
-        settings.setDimBuiltInDisplay = { [weak self] in self?.coordinator.setDimBuiltInDisplay($0) }
-        settings.setPaused = { [weak self] in self?.coordinator.setPaused($0) }
+        settings.setDisablePhysical = { [weak self] in self?.coordinator.setDisablePhysical($0) ?? false }
+        settings.setAllowDisableBuiltIn = { [weak self] in self?.coordinator.setAllowDisableBuiltIn($0) ?? false }
+        settings.setDimBuiltInDisplay = { [weak self] in self?.coordinator.setDimBuiltInDisplay($0) ?? false }
+        settings.setPaused = { [weak self] in self?.coordinator.setPaused($0) ?? false }
         settings.restorePhysical = { [weak self] in self?.coordinator.restorePhysical() }
-        settings.clearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() }
+        settings.clearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() ?? false }
         settings.openTour = { [weak self] in self?.tour.show() }
         settings.windowSyncServer = windowSyncServer
         settings.onWindowSyncConfigChanged = { [weak self] in self?.syncWindowSyncServerState() }
@@ -297,7 +297,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         windowSyncServer.fitWindowHandler = { [weak self] req, width, height, hiDPI in
             guard let self else {
-                return FitWindowResponse(ok: false, device: req.device, width: width, height: height, logicalWidth: width, logicalHeight: height, hiDPI: hiDPI, saved: false, slotName: req.slotName)
+                return FitWindowResponse(
+                    ok: false,
+                    device: AppConfig.sanitizeDeviceName(req.device),
+                    width: width,
+                    height: height,
+                    logicalWidth: hiDPI ? width / 2 : width,
+                    logicalHeight: hiDPI ? height / 2 : height,
+                    hiDPI: hiDPI,
+                    saved: false,
+                    slotName: AppConfig.sanitizeSlotName(req.slotName),
+                    error: "unavailable",
+                    detail: "coordinator unavailable"
+                )
             }
             let applied = self.coordinator.applyWindowFit(
                 device: req.device,
@@ -308,7 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 slotName: req.slotName
             )
             return FitWindowResponse(
-                ok: true,
+                ok: applied.ok,
                 device: applied.device,
                 width: applied.width,
                 height: applied.height,
@@ -316,7 +328,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 logicalHeight: applied.logicalHeight,
                 hiDPI: applied.hiDPI,
                 saved: applied.saved,
-                slotName: req.slotName
+                slotName: applied.slotName,
+                error: applied.errorCode?.rawValue,
+                detail: applied.errorMessage
             )
         }
     }

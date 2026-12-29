@@ -169,12 +169,11 @@ enum Diagnostics {
         return Array(text.split(separator: "\n", omittingEmptySubsequences: false).suffix(maxLines).map(String.init))
     }
 
-    static func collectSnapshot() -> DiagnosticSnapshot {
+    static func collectSnapshot(config: AppConfig = ConfigStore.shared.config) -> DiagnosticSnapshot {
         var lines: [String] = []
         let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.5.0"
         let buildPath = Bundle.main.bundlePath
         let os = ProcessInfo.processInfo.operatingSystemVersionString
-        let config = ConfigStore.shared.config
         let hostProfile = PhysicalDisplays.currentHostProfile()
         let builtInAlerts = PhysicalDisplays.builtInRecoveryAlerts
 
@@ -317,15 +316,16 @@ final class DiagnosticsModel: ObservableObject {
     @Published var actionMessage: String?
 
     var onClearMarkers: (() -> (cleared: Bool, message: String))?
-    var onClearBuiltInAlert: (() -> Void)?
+    var onClearBuiltInAlert: (() -> Bool)?
     private var refreshGeneration = 0
 
     func refresh() {
         refreshGeneration += 1
         let gen = refreshGeneration
         isRefreshing = true
+        let configSnapshot = ConfigStore.shared.config
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let snap = Diagnostics.collectSnapshot()
+            let snap = Diagnostics.collectSnapshot(config: configSnapshot)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.refreshGeneration == gen else { return }
                 self.isRefreshing = false
@@ -405,8 +405,10 @@ final class DiagnosticsModel: ObservableObject {
     }
 
     func clearBuiltInAlert() {
-        onClearBuiltInAlert?()
-        actionMessage = "已清理内建屏恢复告警。"
+        let ok = onClearBuiltInAlert?() ?? false
+        actionMessage = ok
+            ? "已清理内建屏恢复告警。"
+            : "清理内建屏恢复告警失败，请检查配置目录写入权限。"
         refresh()
     }
 }
@@ -514,7 +516,7 @@ final class DiagnosticsWindowController {
     private var window: NSWindow?
     private var model: DiagnosticsModel?
     var onClearMarkers: (() -> (cleared: Bool, message: String))?
-    var onClearBuiltInAlert: (() -> Void)?
+    var onClearBuiltInAlert: (() -> Bool)?
 
     func show() {
         if let window {

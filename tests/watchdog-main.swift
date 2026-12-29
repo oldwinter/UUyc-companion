@@ -78,7 +78,7 @@ import Foundation
         let u2 = uuEval.evaluate(now: baseNow.addingTimeInterval(6), hasPendingWork: true, heartbeat: idleHB, appProcessExists: true, uuActiveSignal: false)
         precondition(u2.killPid == nil && u2.restoreReason != nil, "UU 断开超 5 秒应触发兜底恢复且不杀健康主程序")
 
-        // 5. P0-1 回归测试：真实无关子进程（/bin/sleep 30）PID 写入模拟心跳并超时 -> 绝不 SIGKILL 该进程，仍触发兜底恢复
+        // 5. 回归测试：真实无关子进程（/bin/sleep 30）PID 写入模拟心跳并超时 -> 绝不 SIGKILL 该进程，仍触发兜底恢复
         let sleepProc = Process()
         sleepProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
         sleepProc.arguments = ["30"]

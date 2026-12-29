@@ -2,9 +2,19 @@
 import AppKit
 
 final class Coordinator {
-    let monitor = UUMonitor(isUURunning: { UUReader.app != nil })
-    let display = DisplayManager()
-    private let store = ConfigStore.shared
+    let monitor: UUMonitor
+    let display: DisplayManager
+    private let store: ConfigStore
+
+    init(
+        store: ConfigStore = .shared,
+        display: DisplayManager = DisplayManager(),
+        monitor: UUMonitor = UUMonitor(isUURunning: { UUReader.app != nil })
+    ) {
+        self.store = store
+        self.display = display
+        self.monitor = monitor
+    }
 
     /// 状态变化时通知菜单栏刷新
     var onChange: (() -> Void)?
@@ -249,6 +259,7 @@ final class Coordinator {
         uuWindowRetries = 0
         openingUUWindow = false
         swappedOrientation = false
+        display.clearPhysicalOverride()
 
         // 无论是否进入宽限期，断线瞬间立刻还原内建屏背光亮度，避免本地用户黑屏
         if display.builtInDimmed {
@@ -257,9 +268,6 @@ final class Coordinator {
 
         if !shuttingDown, !store.config.paused, let warm = keepWarmConfig() {
             graceState.cancel()
-            if display.physicalOff || PhysicalDisplays.hasRetryablePending || display.hasSavedStates {
-                display.restorePhysicalNow(override: false)
-            }
             if !display.matches(warm) {
                 display.create(warm)
             } else {
@@ -273,12 +281,8 @@ final class Coordinator {
         if !shuttingDown, !store.config.paused, graceSec > 0, display.isActive,
            graceState.begin(deviceName: previousController, config: display.current, graceSeconds: graceSec, now: Date()) {
             Log.info("进入断线复用宽限期（\(graceSec) 秒）：暂保留虚拟屏 \(display.current?.sizeLabel ?? "") 等待重连复用")
-            // 若软关了外接物理屏，宽限期先恢复物理屏并将主屏交还物理屏
-            if display.physicalOff || PhysicalDisplays.hasRetryablePending {
-                display.restorePhysicalNow(override: false)
-            } else {
-                display.syncSessionState()
-            }
+            // 若软关了外接物理屏，宽限期先通过 syncSessionState 触发恢复物理屏并将主屏交还物理屏（不重置已触顶的只读退避）
+            display.syncSessionState()
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 guard !self.connected, self.graceState.active else { return }
@@ -463,13 +467,15 @@ final class Coordinator {
     // MARK: - 记忆持久化与外部切屏捕获
 
     private func rememberIfEnabled(width: Int, height: Int, hiDPI: Bool, label: String, slotName: String? = nil, forDevice explicitDevice: String? = nil) {
-        guard store.config.shouldRememberLastResolution else { return }
         guard let targetName = explicitDevice ?? controllerName, !targetName.isEmpty else { return }
         let choice = RememberedDisplayChoice.custom(width: width, height: height, hiDPI: hiDPI, label: label, slotName: slotName)
-        var cfg = store.config
-        cfg.recordChoice(choice, for: targetName)
-        store.config = cfg
-        Log.info("已为「\(targetName)」记住上次分辨率：\(choice.sizeLabel)\(slotName.map { "（槽位：\($0)）" } ?? "")")
+        let saved = store.updateIf { cfg in
+            guard cfg.shouldRememberLastResolution else { return false }
+            return cfg.recordChoice(choice, for: targetName)
+        }
+        if saved {
+            Log.info("已为「\(targetName)」记住上次分辨率：\(choice.sizeLabel)\(slotName.map { "（槽位：\($0)）" } ?? "")")
+        }
     }
 
     private func handleExternalModeChange(pixelWidth: Int, pixelHeight: Int, hiDPI: Bool) {
@@ -487,8 +493,13 @@ final class Coordinator {
 
     // MARK: - 菜单、校准器与 HTTP 同步操作
 
-    func setPaused(_ paused: Bool) {
-        store.config.paused = paused
+    @discardableResult
+    func setPaused(_ paused: Bool) -> Bool {
+        guard store.update({ $0.paused = paused }) else {
+            Log.info("❌ 保存暂停状态失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            onChange?()
+            return false
+        }
         graceWorkItem?.cancel()
         graceWorkItem = nil
         graceState.cancel()
@@ -502,6 +513,7 @@ final class Coordinator {
             applyKeepWarmIfIdle()
         }
         onChange?()
+        return true
     }
 
     /// 菜单栏手动切换虚拟屏规格（传入 nil 则恢复自动按设备匹配）
@@ -563,21 +575,28 @@ final class Coordinator {
         graceWorkItem = nil
         graceState.cancel()
 
-        if remember && store.config.shouldRememberLastResolution, let name = controllerName {
-            var cfg = store.config
-            cfg.recordChoice(.noAdjust(), for: name)
-            store.config = cfg
-            Log.info("已为「\(name)」记住：使用本机屏幕（不调整）")
+        if remember, let name = controllerName {
+            let saved = store.updateIf { cfg in
+                guard cfg.shouldRememberLastResolution else { return false }
+                return cfg.recordChoice(.noAdjust(), for: name)
+            }
+            if saved {
+                Log.info("已为「\(name)」记住：使用本机屏幕（不调整）")
+            }
         }
         display.remove()
         onChange?()
     }
 
-    func forgetRememberedForCurrentDevice() {
-        guard let name = controllerName else { return }
-        var cfg = store.config
-        cfg.forgetRememberedChoice(for: name)
-        store.config = cfg
+    @discardableResult
+    func forgetRememberedForCurrentDevice() -> Bool {
+        guard let name = controllerName else { return false }
+        let saved = store.update { _ = $0.forgetRememberedChoice(for: name) }
+        guard saved else {
+            Log.info("❌ 忘记「\(name)」上次分辨率记忆失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            onChange?()
+            return false
+        }
         manualOverride = nil
         sessionNoAdjust = false
         Log.info("已忘记「\(name)」的上次分辨率记忆")
@@ -586,41 +605,37 @@ final class Coordinator {
         } else {
             onChange?()
         }
+        return true
     }
 
-    /// 未知设备连入并已有活跃虚拟屏时，一键保存当前规格为该设备配置与记忆
-    func saveCurrentSpecForCurrentDevice() {
-        guard let name = controllerName, let active = display.current, active.hasSize else { return }
+    /// 未知设备连入并已有活跃虚拟屏时，一键保存当前规格为该设备配置与记忆（写盘失败回滚时明确返回 false 并记录错误）
+    @discardableResult
+    func saveCurrentSpecForCurrentDevice() -> Bool {
+        guard let name = controllerName, let active = display.current, active.hasSize else { return false }
         let ep = active.effectivePixels
-        var cfg = store.config
-        if let idx = cfg.devices.firstIndex(where: { $0.name == name }) {
-            cfg.devices[idx].width = ep.width
-            cfg.devices[idx].height = ep.height
-            cfg.devices[idx].hiDPI = active.hiDPI
-            cfg.devices[idx].customEnabled = true
+        let saved = store.updateIf { cfg in
+            cfg.saveCurrentSpec(width: ep.width, height: ep.height, hiDPI: active.hiDPI, for: name)
+        }
+        if saved {
+            Log.info("已为「\(name)」保存当前虚拟屏规格：\(active.sizeLabel)")
         } else {
-            let guessedKind = Presets.guessKind(name: name, isComputerGroup: false)
-            cfg.devices.append(DeviceConfig(
-                name: name,
-                kind: guessedKind,
-                width: ep.width,
-                height: ep.height,
-                hiDPI: active.hiDPI,
-                customEnabled: true
-            ))
+            let detail = store.lastSaveError ?? "设备名无效或已达设备上限"
+            Log.info("❌ 保存「\(name)」当前虚拟屏规格失败（已回滚）：\(detail)")
         }
-        if cfg.shouldRememberLastResolution {
-            cfg.recordChoice(.custom(width: ep.width, height: ep.height, hiDPI: active.hiDPI, label: name), for: name)
-        }
-        store.config = cfg
-        Log.info("已为「\(name)」保存当前虚拟屏规格：\(active.sizeLabel)")
         onChange?()
+        return saved
     }
 
-    func setRememberLastResolution(_ on: Bool) {
-        store.config.rememberLastResolution = on
+    @discardableResult
+    func setRememberLastResolution(_ on: Bool) -> Bool {
+        guard store.update({ $0.rememberLastResolution = on }) else {
+            Log.info("❌ 保存自动记住分辨率设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            onChange?()
+            return false
+        }
         Log.info("设置：自动记住各设备上次分辨率 → \(on ? "开" : "关")")
         onChange?()
+        return true
     }
 
     func applySlot(_ slot: NamedDisplaySlot, for deviceName: String) {
@@ -636,7 +651,8 @@ final class Coordinator {
         applyManualOverride(cfg, remember: false)
     }
 
-    /// 校准器保存或 HTTP `POST /v1/fit-window` 调用：应用分辨率并按需持久化到 lastUsedByDevice / savedSlotsByDevice
+    /// 校准器保存或 HTTP `POST /v1/fit-window` 调用：校验输入、原子持久化并应用分辨率；
+    /// 命名槽位超限、超长、关机态或配置落盘失败明确返回 ok=false / saved=false，绝不静默截断、分裂内存与磁盘或误报已保存。
     @discardableResult
     func applyWindowFit(
         device: String?,
@@ -645,11 +661,56 @@ final class Coordinator {
         hiDPI: Bool,
         save: Bool,
         slotName: String?
-    ) -> (width: Int, height: Int, logicalWidth: Int, logicalHeight: Int, hiDPI: Bool, saved: Bool, device: String?) {
+    ) -> (ok: Bool, width: Int, height: Int, logicalWidth: Int, logicalHeight: Int, hiDPI: Bool, saved: Bool, remembered: Bool, device: String?, slotName: String?, errorCode: WindowFitErrorCode?, errorMessage: String?) {
         let alignedW = width & ~1
         let alignedH = height & ~1
-        let targetDevice = (device?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? device : nil) ?? controllerName
-        let displayName = targetDevice ?? "窗口适配"
+        let fallbackLogicalW = hiDPI ? alignedW / 2 : alignedW
+        let fallbackLogicalH = hiDPI ? alignedH / 2 : alignedH
+
+        guard !shuttingDown else {
+            return (
+                false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false, false,
+                AppConfig.sanitizeDeviceName(device) ?? AppConfig.sanitizeDeviceName(controllerName),
+                AppConfig.sanitizeSlotName(slotName),
+                .shuttingDown,
+                "服务正在退出，暂不接受窗口适配请求"
+            )
+        }
+
+        let currentController = controllerName
+        let outcome: WindowFitSaveOutcome
+        do {
+            outcome = try store.tryUpdate { appCfg in
+                appCfg.applyWindowFitPersistence(
+                    device: device,
+                    fallbackController: currentController,
+                    width: alignedW,
+                    height: alignedH,
+                    hiDPI: hiDPI,
+                    save: save,
+                    slotName: slotName
+                )
+            }
+        } catch {
+            Log.info("❌ 窗口适配配置落盘失败（已回滚内存状态）：\(error.localizedDescription)")
+            return (
+                false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false, false,
+                AppConfig.sanitizeDeviceName(device) ?? AppConfig.sanitizeDeviceName(currentController),
+                AppConfig.sanitizeSlotName(slotName),
+                .persistFailed,
+                error.localizedDescription
+            )
+        }
+
+        guard outcome.ok else {
+            Log.info("⚠️ 拒绝窗口适配请求：\(outcome.errorMessage ?? outcome.errorCode?.rawValue ?? "invalid_request")")
+            return (
+                false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false, false,
+                outcome.device, outcome.slotName, outcome.errorCode, outcome.errorMessage
+            )
+        }
+
+        let displayName = outcome.device ?? "窗口适配"
         let cfg = DeviceConfig(name: displayName, kind: .tablet, width: alignedW, height: alignedH, hiDPI: hiDPI, customEnabled: true)
 
         swappedOrientation = false
@@ -660,32 +721,13 @@ final class Coordinator {
         manualOverride = cfg
         display.create(cfg)
 
-        var didSave = false
-        let cleanSlot = slotName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveSlot = (cleanSlot?.isEmpty == false) ? cleanSlot : nil
-
-        if save, let devName = targetDevice {
-            var appCfg = store.config
-            if appCfg.shouldRememberLastResolution {
-                appCfg.recordChoice(
-                    .custom(width: alignedW, height: alignedH, hiDPI: hiDPI, label: effectiveSlot ?? "窗口适配", slotName: effectiveSlot),
-                    for: devName
-                )
-                didSave = true
-            }
-            if let sName = effectiveSlot {
-                appCfg.upsertSlot(NamedDisplaySlot(name: sName, width: alignedW, height: alignedH, hiDPI: hiDPI), for: devName)
-                didSave = true
-            }
-            if didSave {
-                store.config = appCfg
-            }
-        }
-
         let ls = cfg.logicalSize
-        Log.info("窗口适配应用：\(displayName) → \(cfg.sizeLabel)\(effectiveSlot.map { " [\($0)]" } ?? "")\(didSave ? "（已保存）" : "")")
+        Log.info("窗口适配应用：\(displayName) → \(cfg.sizeLabel)\(outcome.slotName.map { " [\($0)]" } ?? "")\(outcome.saved ? "（已保存）" : "")")
         onChange?()
-        return (alignedW, alignedH, ls.width, ls.height, hiDPI, didSave, targetDevice)
+        return (
+            true, alignedW, alignedH, ls.width, ls.height, hiDPI, outcome.saved, outcome.remembered,
+            outcome.device, outcome.slotName, nil, outcome.errorMessage
+        )
     }
 
     /// 配置变更后，若正在被控则按新配置重新应用；否则刷新待机保活
@@ -749,23 +791,40 @@ final class Coordinator {
         return res
     }
 
-    func clearBuiltInRecoveryAlert() {
-        display.clearBuiltInRecoveryAlert()
+    @discardableResult
+    func clearBuiltInRecoveryAlert() -> Bool {
+        let ok = display.clearBuiltInRecoveryAlert()
         onChange?()
+        return ok
     }
 
-    func setDisablePhysical(_ on: Bool) {
-        store.config.disablePhysical = on
+    @discardableResult
+    func setDisablePhysical(_ on: Bool) -> Bool {
+        let saved = store.update { $0.disablePhysical = on }
+        if !saved {
+            Log.info("❌ 保存关闭物理屏设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            if !on {
+                display.restorePhysicalNow(override: false)
+            }
+            onChange?()
+            return false
+        }
         if on {
             if physicalDisableAllowed { display.disablePhysicalIfNeeded() }
         } else {
             display.restorePhysicalNow(override: false)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.onChange?() }
+        return true
     }
 
-    func setAllowDisableBuiltIn(_ on: Bool) {
-        store.config.allowDisableBuiltIn = on
+    @discardableResult
+    func setAllowDisableBuiltIn(_ on: Bool) -> Bool {
+        guard store.update({ $0.allowDisableBuiltIn = on }) else {
+            Log.info("❌ 保存允许软关闭内建屏设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            onChange?()
+            return false
+        }
         Log.info("设置：允许软关闭内建屏 → \(on ? "开（高风险）" : "关（推荐）")")
         if on && physicalDisableAllowed {
             display.disablePhysicalIfNeeded()
@@ -773,16 +832,27 @@ final class Coordinator {
             display.syncSessionState()
         }
         onChange?()
+        return true
     }
 
-    func setDimBuiltInDisplay(_ on: Bool) {
-        store.config.dimBuiltInDisplay = on
+    @discardableResult
+    func setDimBuiltInDisplay(_ on: Bool) -> Bool {
+        let saved = store.update { $0.dimBuiltInDisplay = on }
+        if !saved {
+            Log.info("❌ 保存内建屏隐私暗屏设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            if !on {
+                display.restoreBuiltInBrightnessNow(reason: "关闭隐私暗屏")
+            }
+            onChange?()
+            return false
+        }
         Log.info("设置：内建屏隐私暗屏 → \(on ? "开" : "关")")
         if !on {
             display.restoreBuiltInBrightnessNow(reason: "关闭隐私暗屏")
         }
-        display.syncSessionState()
+        display.syncSessionState(resetDimPause: on)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.onChange?() }
+        return true
     }
 
     func shutdown(completion: @escaping () -> Void) {

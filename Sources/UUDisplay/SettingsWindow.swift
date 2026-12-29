@@ -40,26 +40,31 @@ final class SettingsModel: ObservableObject {
     @Published var windowSyncRunning = false
     @Published var windowSyncError: String?
     @Published var syncActionHint: String?
+    @Published var syncActionHintIsError = false
 
     let devices: WizardModel
     var onConfigChanged: (() -> Void)?
     var onPaneChanged: ((SettingsPane?) -> Void)?
     var onWatchdogEnabled: (() -> Void)?
-    var setDisablePhysical: ((Bool) -> Void)?
-    var setAllowDisableBuiltIn: ((Bool) -> Void)?
-    var setDimBuiltInDisplay: ((Bool) -> Void)?
-    var setPaused: ((Bool) -> Void)?
+    var setDisablePhysical: ((Bool) -> Bool)?
+    var setAllowDisableBuiltIn: ((Bool) -> Bool)?
+    var setDimBuiltInDisplay: ((Bool) -> Bool)?
+    var setPaused: ((Bool) -> Bool)?
     var restorePhysical: (() -> Void)?
-    var clearBuiltInAlert: (() -> Void)?
+    var clearBuiltInAlert: (() -> Bool)?
     var openPermissions: (() -> Void)?
     var openDiagnostics: (() -> Void)?
     var openTour: (() -> Void)?
     weak var windowSyncServer: WindowSyncServer?
     var onWindowSyncConfigChanged: (() -> Void)?
     private var timer: Timer?
-    private var store: ConfigStore { ConfigStore.shared }
+    private var savedHintWorkItem: DispatchWorkItem?
+    private var syncHintWorkItem: DispatchWorkItem?
+    private let injectedStore: ConfigStore?
+    private var store: ConfigStore { injectedStore ?? ConfigStore.shared }
 
-    init(forRenderSample: Bool = false) {
+    init(forRenderSample: Bool = false, store: ConfigStore? = nil) {
+        self.injectedStore = store
         if forRenderSample {
             autoVirtual = true
             disablePhysical = true
@@ -89,11 +94,12 @@ final class SettingsModel: ObservableObject {
             windowSyncPort = 18421
             windowSyncRunning = true
             windowSyncError = nil
-            devices = WizardModel(forRenderSample: true)
+            devices = WizardModel(forRenderSample: true, store: store)
             return
         }
 
-        let cfg = ConfigStore.shared.config
+        let activeStore = store ?? ConfigStore.shared
+        let cfg = activeStore.config
         autoVirtual = !cfg.paused
         disablePhysical = cfg.shouldDisablePhysical
         allowDisableBuiltIn = cfg.shouldAllowDisableBuiltIn
@@ -113,8 +119,9 @@ final class SettingsModel: ObservableObject {
         windowSyncEnabled = cfg.isWindowSyncEnabled
         windowSyncBindAll = cfg.shouldWindowSyncBindAll
         windowSyncPort = cfg.effectiveWindowSyncPort
-        devices = WizardModel()
+        devices = WizardModel(store: activeStore)
         devices.onSaved = { [weak self] in self?.devicesSaved() }
+        devices.onSaveFailed = { [weak self] in self?.devicesSaveFailed() }
     }
 
     var keepWarmCandidates: [DeviceConfig] {
@@ -152,7 +159,14 @@ final class SettingsModel: ObservableObject {
         timer = t
     }
 
-    func stop() { timer?.invalidate(); timer = nil }
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        savedHintWorkItem?.cancel()
+        savedHintWorkItem = nil
+        syncHintWorkItem?.cancel()
+        syncHintWorkItem = nil
+    }
 
     private func checkConflictAsync() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -197,26 +211,63 @@ final class SettingsModel: ObservableObject {
         onPaneChanged?(expanded)
     }
 
-    func devicesSaved() {
-        if !keepWarmDevice.isEmpty {
-            let stillValid = store.config.devices.contains {
-                $0.name == keepWarmDevice && $0.shouldApplyStaticResolution
-            }
-            if !stillValid {
-                keepWarmDevice = ""
-                store.config.keepWarmDevice = nil
-            }
+    private func clearSavedHint() {
+        savedHintWorkItem?.cancel()
+        savedHintWorkItem = nil
+        savedHint = false
+    }
+
+    private func clearSyncErrorHintIfNeeded() {
+        if syncActionHintIsError {
+            syncHintWorkItem?.cancel()
+            syncHintWorkItem = nil
+            syncActionHint = nil
+            syncActionHintIsError = false
         }
+    }
+
+    func devicesSaved() {
+        clearSavedHint()
+        let stillValid = keepWarmDevice.isEmpty || store.config.devices.contains {
+            $0.name == keepWarmDevice && $0.shouldApplyStaticResolution
+        }
+        var keepWarmUpdateOK = true
+        if !stillValid && store.config.keepWarmDevice != nil {
+            keepWarmUpdateOK = store.update { $0.keepWarmDevice = nil }
+        }
+        keepWarmDevice = store.config.keepWarmDevice ?? ""
+        // 设备变更已持久化提交，无论附属 keepWarm 清理是否成功都必须立即发出变更通知
         onConfigChanged?()
+        guard keepWarmUpdateOK else {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+            return
+        }
+        clearSyncErrorHintIfNeeded()
         savedHint = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.savedHint = false }
+        let work = DispatchWorkItem { [weak self] in
+            self?.savedHint = false
+            self?.savedHintWorkItem = nil
+        }
+        savedHintWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+    }
+
+    func devicesSaveFailed() {
+        clearSavedHint()
     }
 
     func setKeepWarmDevice(_ name: String) {
-        keepWarmDevice = name
-        store.config.keepWarmDevice = name.isEmpty ? nil : name
-        Log.info("设置：空闲时保持虚拟屏就绪 → \(name.isEmpty ? "关" : name)")
-        onConfigChanged?()
+        let target: String? = name.isEmpty ? nil : name
+        let ok = store.update { $0.keepWarmDevice = target }
+        keepWarmDevice = store.config.keepWarmDevice ?? ""
+        if ok {
+            clearSyncErrorHintIfNeeded()
+            Log.info("设置：空闲时保持虚拟屏就绪 → \(name.isEmpty ? "关" : name)")
+            onConfigChanged?()
+        } else {
+            Log.info("❌ 保存空闲保活设备设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+        }
     }
 
     func toggleLaunchAtLogin(_ on: Bool) {
@@ -231,9 +282,14 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleAutoVirtual(_ on: Bool) {
-        autoVirtual = on
-        setPaused?(!on)
-        Log.info("设置：自动启动虚拟屏 → \(on ? "开" : "关")")
+        let ok = setPaused?(!on) ?? false
+        autoVirtual = !store.config.paused
+        if ok {
+            clearSyncErrorHintIfNeeded()
+            Log.info("设置：自动启动虚拟屏 → \(on ? "开" : "关")")
+        } else {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+        }
         if !fallbackAvailable && expanded == .fallback {
             withAnimation { expanded = nil }
             onPaneChanged?(nil)
@@ -241,27 +297,50 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleRememberLastResolution(_ on: Bool) {
-        rememberLastResolution = on
-        store.config.rememberLastResolution = on
-        Log.info("设置：自动记住各设备上次分辨率 → \(on ? "开" : "关")")
-        onConfigChanged?()
+        let ok = store.update { $0.rememberLastResolution = on }
+        rememberLastResolution = store.config.shouldRememberLastResolution
+        if ok {
+            clearSyncErrorHintIfNeeded()
+            Log.info("设置：自动记住各设备上次分辨率 → \(on ? "开" : "关")")
+            onConfigChanged?()
+        } else {
+            Log.info("❌ 保存自动记住分辨率设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+        }
     }
 
     func setDisconnectGraceSeconds(_ seconds: Int) {
-        disconnectGraceSeconds = seconds
-        store.config.disconnectGraceSeconds = seconds
-        Log.info("设置：断线虚拟屏复用宽限期 → \(seconds) 秒")
+        let ok = store.update { $0.disconnectGraceSeconds = seconds }
+        disconnectGraceSeconds = store.config.effectiveDisconnectGraceSeconds
+        if ok {
+            clearSyncErrorHintIfNeeded()
+            Log.info("设置：断线虚拟屏复用宽限期 → \(seconds) 秒")
+        } else {
+            Log.info("❌ 保存断线宽限期设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+        }
     }
 
     func toggleFallbackToLastOnUnknown(_ on: Bool) {
-        fallbackToLastOnUnknown = on
-        store.config.fallbackToLastOnUnknown = on
-        Log.info("设置：未读到控制端名时回退最近一次规格 → \(on ? "开" : "关")")
+        let ok = store.update { $0.fallbackToLastOnUnknown = on }
+        fallbackToLastOnUnknown = store.config.shouldFallbackToLastOnUnknown
+        if ok {
+            clearSyncErrorHintIfNeeded()
+            Log.info("设置：未读到控制端名时回退最近一次规格 → \(on ? "开" : "关")")
+        } else {
+            Log.info("❌ 保存未知设备容错回退设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+        }
     }
 
     func toggleDimBuiltInDisplay(_ on: Bool) {
-        dimBuiltInDisplay = on
-        setDimBuiltInDisplay?(on)
+        let ok = setDimBuiltInDisplay?(on) ?? false
+        dimBuiltInDisplay = store.config.shouldDimBuiltInDisplay
+        if ok {
+            clearSyncErrorHintIfNeeded()
+        } else {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+        }
         if !fallbackAvailable && expanded == .fallback {
             withAnimation { expanded = nil }
             onPaneChanged?(nil)
@@ -269,9 +348,14 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleDisablePhysical(_ on: Bool) {
-        disablePhysical = on
-        setDisablePhysical?(on)
-        Log.info("设置：自动软关闭物理屏 → \(on ? "开" : "关")")
+        let ok = setDisablePhysical?(on) ?? false
+        disablePhysical = store.config.shouldDisablePhysical
+        if ok {
+            clearSyncErrorHintIfNeeded()
+            Log.info("设置：自动软关闭物理屏 → \(on ? "开" : "关")")
+        } else {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+        }
         if !fallbackAvailable && expanded == .fallback {
             withAnimation { expanded = nil }
             onPaneChanged?(nil)
@@ -279,23 +363,40 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleAllowDisableBuiltIn(_ on: Bool) {
-        allowDisableBuiltIn = on
-        setAllowDisableBuiltIn?(on)
+        let ok = setAllowDisableBuiltIn?(on) ?? false
+        allowDisableBuiltIn = store.config.shouldAllowDisableBuiltIn
+        if ok {
+            clearSyncErrorHintIfNeeded()
+        } else {
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+        }
     }
 
     func toggleWindowSyncEnabled(_ on: Bool) {
-        windowSyncEnabled = on
-        store.config.windowSyncEnabled = on
-        Log.info("设置：窗口尺寸同步服务 → \(on ? "开" : "关")")
-        onWindowSyncConfigChanged?()
+        let ok = store.update { $0.windowSyncEnabled = on }
+        windowSyncEnabled = store.config.isWindowSyncEnabled
+        if ok {
+            clearSyncErrorHintIfNeeded()
+            Log.info("设置：窗口尺寸同步服务 → \(on ? "开" : "关")")
+            onWindowSyncConfigChanged?()
+        } else {
+            Log.info("❌ 保存窗口同步服务开关失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh() }
     }
 
     func toggleWindowSyncBindAll(_ on: Bool) {
-        windowSyncBindAll = on
-        store.config.windowSyncBindAll = on
-        Log.info("设置：允许局域网/Tailscale 访问窗口同步服务 → \(on ? "开 (0.0.0.0)" : "关 (仅 127.0.0.1)")")
-        onWindowSyncConfigChanged?()
+        let ok = store.update { $0.windowSyncBindAll = on }
+        windowSyncBindAll = store.config.shouldWindowSyncBindAll
+        if ok {
+            clearSyncErrorHintIfNeeded()
+            Log.info("设置：允许局域网/Tailscale 访问窗口同步服务 → \(on ? "开 (0.0.0.0)" : "关 (仅 127.0.0.1)")")
+            onWindowSyncConfigChanged?()
+        } else {
+            Log.info("❌ 保存窗口同步监听地址设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh() }
     }
 
@@ -316,7 +417,7 @@ final class SettingsModel: ObservableObject {
         if updated != nil {
             showSyncHint("已重新生成 Bearer Token，旧客户端需更新 Token")
         } else {
-            showSyncHint("⚠️ 重置 Token 落盘失败，已保留原 Token 不变")
+            showSyncHint("⚠️ 重置 Token 落盘失败，已保留原 Token 不变", isError: true)
         }
     }
 
@@ -334,16 +435,33 @@ final class SettingsModel: ObservableObject {
         showSyncHint("已复制 Windows / macOS 控制端同步命令模板")
     }
 
-    private func showSyncHint(_ text: String) {
-        syncActionHint = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-            if self?.syncActionHint == text { self?.syncActionHint = nil }
+    private func showSyncHint(_ text: String, isError: Bool = false) {
+        if isError {
+            clearSavedHint()
         }
+        syncHintWorkItem?.cancel()
+        syncActionHintIsError = isError
+        syncActionHint = text
+        let work = DispatchWorkItem { [weak self] in
+            if self?.syncActionHint == text {
+                self?.syncActionHint = nil
+                self?.syncActionHintIsError = false
+            }
+            self?.syncHintWorkItem = nil
+        }
+        syncHintWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
     }
 
     func toggleWatchdog(_ on: Bool) {
-        watchdogEnabled = on
-        store.config.watchdogEnabled = on
+        let ok = store.update { $0.watchdogEnabled = on }
+        watchdogEnabled = store.config.shouldRunWatchdog
+        guard ok else {
+            Log.info("❌ 保存看门狗开关失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
+            return
+        }
+        clearSyncErrorHintIfNeeded()
         Log.info("设置：看门狗 → \(on ? "开" : "关")")
         if on {
             onWatchdogEnabled?()
@@ -355,8 +473,13 @@ final class SettingsModel: ObservableObject {
     }
 
     func clearBuiltInRecoveryAlertAction() {
-        clearBuiltInAlert?()
-        builtInRecoveryRequired = false
+        let ok = clearBuiltInAlert?() ?? false
+        if ok {
+            clearSyncErrorHintIfNeeded()
+            builtInRecoveryRequired = false
+        } else {
+            showSyncHint("⚠️ 清理内建屏恢复告警失败，请检查目录写入权限", isError: true)
+        }
         refresh()
     }
 
@@ -725,7 +848,7 @@ struct ControlledPanel: View {
                     }
                     .controlSize(.small)
 
-                    if let hint = model.syncActionHint {
+                    if let hint = model.syncActionHint, !model.syncActionHintIsError {
                         Text(hint).font(.caption).foregroundStyle(.green)
                     }
                 }
@@ -917,6 +1040,20 @@ struct SettingsView: View {
                 .background(Color.red.opacity(0.10))
             }
 
+            if let errHint = model.syncActionHint, model.syncActionHintIsError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                    Text(errHint)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 7)
+                .background(Color.red.opacity(0.08))
+            }
+
             Divider()
 
             // 上：工作原理图
@@ -1002,12 +1139,12 @@ final class SettingsWindowController {
     var onConfigChanged: (() -> Void)?
     var onPaneChanged: ((SettingsPane?) -> Void)?
     var onWatchdogEnabled: (() -> Void)?
-    var setDisablePhysical: ((Bool) -> Void)?
-    var setAllowDisableBuiltIn: ((Bool) -> Void)?
-    var setDimBuiltInDisplay: ((Bool) -> Void)?
-    var setPaused: ((Bool) -> Void)?
+    var setDisablePhysical: ((Bool) -> Bool)?
+    var setAllowDisableBuiltIn: ((Bool) -> Bool)?
+    var setDimBuiltInDisplay: ((Bool) -> Bool)?
+    var setPaused: ((Bool) -> Bool)?
     var restorePhysical: (() -> Void)?
-    var clearBuiltInAlert: (() -> Void)?
+    var clearBuiltInAlert: (() -> Bool)?
     weak var windowSyncServer: WindowSyncServer?
     var onWindowSyncConfigChanged: (() -> Void)?
 

@@ -208,7 +208,11 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
     }
 
     var isRowValidForSave: Bool {
-        !isCustomModeSelected || hasSize || (width == 0 && height == 0)
+        // 仅当显式切到「不指定」（customEnabled == false）时放行；
+        // 其余（customEnabled == true 或旧记录 customEnabled == nil）仅允许全 0（未指定）或合法像素范围，
+        // 避免旧电脑行（customEnabled == nil）将宽改为 150 / 0 / 20000 时因 isCustomModeSelected 翻转为 false 而绕过校验落盘
+        if customEnabled == false { return true }
+        return hasSize || (width == 0 && height == 0)
     }
 
     var sizeLabel: String {
@@ -372,11 +376,47 @@ struct CustomQuickSpec: Codable, Equatable, Hashable, Identifiable {
 
 enum PortableProfileError: Error, LocalizedError, Equatable {
     case unsupportedSchemaVersion(Int)
+    case invalidDeviceName(String, reason: InputLabelValidationError)
+    case invalidSlotName(device: String, slot: String, reason: InputLabelValidationError)
+    case duplicateNormalizedKey(section: String, key: String)
+    case slotLimitExceeded(device: String, count: Int, max: Int)
+    case deviceLimitExceeded(section: String, count: Int, max: Int)
 
     var errorDescription: String? {
         switch self {
         case .unsupportedSchemaVersion(let v):
             return "不支持的便携配置版本（schemaVersion=\(v)），当前仅支持版本 1。"
+        case .invalidDeviceName(let name, let reason):
+            switch reason {
+            case .empty:
+                return "便携配置包含空或仅含控制字符的设备名称，已拒绝导入以防覆盖现有配置。"
+            case .tooLong(let max):
+                return "便携配置设备名「\(name.prefix(24))…」超过 \(max) 字符上限，已拒绝导入以防数据丢失或覆盖。"
+            }
+        case .invalidSlotName(let device, let slot, let reason):
+            switch reason {
+            case .empty:
+                return "便携配置设备「\(device)」包含无效或纯控制字符的槽位名称，已拒绝导入。"
+            case .tooLong(let max):
+                return "便携配置设备「\(device)」的槽位名「\(slot.prefix(24))…」超过 \(max) 字符上限，已拒绝导入。"
+            }
+        case .duplicateNormalizedKey(let section, let key):
+            return "便携配置 \(section) 中存在规范化后冲突的键「\(key)」，已拒绝导入以防覆盖数据。"
+        case .slotLimitExceeded(let device, let count, let max):
+            return "便携配置设备「\(device)」包含 \(count) 个槽位，超过上限 \(max) 个，已拒绝导入以防静默丢槽。"
+        case .deviceLimitExceeded(let section, let count, let max):
+            return "便携配置 \(section) 包含 \(count) 台设备，超过上限 \(max) 台，已拒绝导入以防静默丢数据。"
+        }
+    }
+}
+
+enum ConfigStoreError: Error, LocalizedError, Equatable {
+    case persistFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .persistFailed(let detail):
+            return "保存配置文件失败：\(detail)"
         }
     }
 }
@@ -392,52 +432,138 @@ struct PortableProfile: Codable, Equatable {
     var savedSlotsByDevice: [String: [NamedDisplaySlot]]
     var customQuickSpecs: [CustomQuickSpec]
 
-    /// 校验 schemaVersion、按名称去重并过滤越界尺寸，防止重复设备名或脏数据导致保存崩溃
+    /// 先严格校验再规整（Validate-before-Commit）：
+    /// - 拒绝不支持的 schemaVersion、空/超长设备名或槽位名、以及不同原始键在规范化后发生碰撞的数据（绝不静默丢弃或静默覆盖现有配置）；
+    /// - 保留完全同名重复项去重与越界尺寸清洗，确保向后兼容合法旧便携文件。
     func sanitized() throws -> PortableProfile {
         guard schemaVersion == PortableProfile.currentSchemaVersion else {
             throw PortableProfileError.unsupportedSchemaVersion(schemaVersion)
         }
 
-        // 1. 设备列表按名称去重（保留靠后的最新项，同时保持首次出现顺序）并规整尺寸
+        // 1. 设备列表校验：拒绝空/超长名以及不同原始名规范化后碰撞；允许完全同名重复项保留后者
         var dedupedDevices: [DeviceConfig] = []
         var indexByName: [String: Int] = [:]
+        var rawDeviceByNormalized: [String: String] = [:]
         for var dev in devices {
-            let trimmedName = dev.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedName.isEmpty else { continue }
-            dev.name = trimmedName
+            let rawName = dev.name
+            let cleanName: String
+            switch AppConfig.validateDeviceName(rawName) {
+            case .success(let valid):
+                cleanName = valid
+            case .failure(let reason):
+                throw PortableProfileError.invalidDeviceName(rawName, reason: reason)
+            }
+            if let prevRaw = rawDeviceByNormalized[cleanName], prevRaw != rawName {
+                throw PortableProfileError.duplicateNormalizedKey(section: "devices", key: cleanName)
+            }
+            rawDeviceByNormalized[cleanName] = rawName
+            dev.name = cleanName
             if !(dev.width == 0 && dev.height == 0) && !dev.hasSize {
                 dev.width = 0
                 dev.height = 0
             }
-            if let existingIdx = indexByName[trimmedName] {
+            if let existingIdx = indexByName[cleanName] {
                 dedupedDevices[existingIdx] = dev
             } else {
-                indexByName[trimmedName] = dedupedDevices.count
+                indexByName[cleanName] = dedupedDevices.count
                 dedupedDevices.append(dev)
             }
         }
 
-        // 2. 按设备记忆过滤空键与非法尺寸
+        // 2. 按设备记忆校验：先对全部原始条目做完整前置校验（device、slotName 合法性/长度/纯控制符、键碰撞、设备上限），
+        //    绝不因尺寸无效而跳过 slotName 校验！
         var cleanRemembered: [String: RememberedDisplayChoice] = [:]
+        var rawRememberedByNormalized: [String: String] = [:]
         for (rawKey, choice) in lastUsedByDevice {
-            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty else { continue }
+            let key: String
+            switch AppConfig.validateDeviceName(rawKey) {
+            case .success(let valid):
+                key = valid
+            case .failure(let reason):
+                throw PortableProfileError.invalidDeviceName(rawKey, reason: reason)
+            }
+            if let prevRaw = rawRememberedByNormalized[key], prevRaw != rawKey {
+                throw PortableProfileError.duplicateNormalizedKey(section: "lastUsedByDevice", key: key)
+            }
+            rawRememberedByNormalized[key] = rawKey
+
+            let validatedSlot: String?
+            if let rawSlot = choice.slotName {
+                let hasControlOrNewline = rawSlot.unicodeScalars.contains {
+                    CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+                }
+                if rawSlot.isEmpty {
+                    validatedSlot = nil
+                } else if hasControlOrNewline && AppConfig.normalizeKey(rawSlot).isEmpty {
+                    throw PortableProfileError.invalidSlotName(device: key, slot: rawSlot, reason: .empty)
+                } else if rawSlot.trimmingCharacters(in: .whitespaces).isEmpty {
+                    validatedSlot = nil
+                } else {
+                    switch AppConfig.validateSlotName(rawSlot) {
+                    case .success(let validSlot):
+                        validatedSlot = validSlot
+                    case .failure(let reason):
+                        throw PortableProfileError.invalidSlotName(device: key, slot: rawSlot, reason: reason)
+                    }
+                }
+            } else {
+                validatedSlot = nil
+            }
+
             if choice.mode == .noAdjust || choice.hasValidSize {
-                cleanRemembered[key] = choice
+                var cleanChoice = choice
+                cleanChoice.slotName = validatedSlot
+                cleanChoice.label = AppConfig.cleanDisplayLabel(choice.label, fallback: choice.mode == .noAdjust ? "本机屏幕（不调整）" : "窗口适配")
+                cleanRemembered[key] = cleanChoice
             }
         }
+        if rawRememberedByNormalized.count > AppConfig.maxTrackedDevices {
+            throw PortableProfileError.deviceLimitExceeded(
+                section: "lastUsedByDevice",
+                count: rawRememberedByNormalized.count,
+                max: AppConfig.maxTrackedDevices
+            )
+        }
 
-        // 3. 命名槽位按名称去重并校验合法尺寸
+        // 3. 命名槽位校验：先对全部原始槽位名、键碰撞、每设备 <= 16 槽上限与总设备 <= 64 上限做完整前置校验，绝不静默丢槽
         var cleanSlots: [String: [NamedDisplaySlot]] = [:]
+        var rawSlotDeviceByNormalized: [String: String] = [:]
         for (rawKey, list) in savedSlotsByDevice {
-            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !key.isEmpty else { continue }
+            let key: String
+            switch AppConfig.validateDeviceName(rawKey) {
+            case .success(let valid):
+                key = valid
+            case .failure(let reason):
+                throw PortableProfileError.invalidDeviceName(rawKey, reason: reason)
+            }
+            if let prevRaw = rawSlotDeviceByNormalized[key], prevRaw != rawKey {
+                throw PortableProfileError.duplicateNormalizedKey(section: "savedSlotsByDevice", key: key)
+            }
+            rawSlotDeviceByNormalized[key] = rawKey
+
             var deduped: [NamedDisplaySlot] = []
             var slotIndex: [String: Int] = [:]
+            var rawSlotByNormalized: [String: String] = [:]
             for slot in list {
-                let sName = slot.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !sName.isEmpty,
-                      DeviceConfig.validSize.contains(slot.width),
+                let sName: String
+                switch AppConfig.validateSlotName(slot.name) {
+                case .success(let valid):
+                    sName = valid
+                case .failure(let reason):
+                    throw PortableProfileError.invalidSlotName(device: key, slot: slot.name, reason: reason)
+                }
+                if let prevRawSlot = rawSlotByNormalized[sName], prevRawSlot != slot.name {
+                    throw PortableProfileError.duplicateNormalizedKey(section: "savedSlotsByDevice[\(key)]", key: sName)
+                }
+                rawSlotByNormalized[sName] = slot.name
+                if rawSlotByNormalized.count > AppConfig.maxSlotsPerDevice {
+                    throw PortableProfileError.slotLimitExceeded(
+                        device: key,
+                        count: rawSlotByNormalized.count,
+                        max: AppConfig.maxSlotsPerDevice
+                    )
+                }
+                guard DeviceConfig.validSize.contains(slot.width),
                       DeviceConfig.validSize.contains(slot.height) else { continue }
                 let ep = slot.effectivePixels
                 let normalized = NamedDisplaySlot(name: sName, width: ep.width, height: ep.height, hiDPI: slot.hiDPI)
@@ -448,7 +574,16 @@ struct PortableProfile: Codable, Equatable {
                     deduped.append(normalized)
                 }
             }
-            if !deduped.isEmpty { cleanSlots[key] = deduped }
+            if !deduped.isEmpty {
+                cleanSlots[key] = deduped
+            }
+        }
+        if rawSlotDeviceByNormalized.count > AppConfig.maxTrackedDevices {
+            throw PortableProfileError.deviceLimitExceeded(
+                section: "savedSlotsByDevice",
+                count: rawSlotDeviceByNormalized.count,
+                max: AppConfig.maxTrackedDevices
+            )
         }
 
         // 4. 快捷规格按标题去重并校验合法尺寸
@@ -479,7 +614,43 @@ struct PortableProfile: Codable, Equatable {
     }
 }
 
-struct AppConfig: Codable {
+enum InputLabelValidationError: Error, Equatable {
+    case empty
+    case tooLong(maxLength: Int)
+}
+
+enum SlotSaveError: Error, Equatable {
+    case invalidDeviceName(InputLabelValidationError)
+    case invalidSlotName(InputLabelValidationError)
+    case invalidSize
+    case deviceLimitReached(max: Int)
+    case slotLimitReached(max: Int)
+}
+
+enum WindowFitErrorCode: String, Codable, Equatable {
+    case shuttingDown = "shutting_down"
+    case invalidSize = "size_out_of_range"
+    case invalidDeviceName = "invalid_device_name"
+    case deviceNameTooLong = "device_name_too_long"
+    case invalidSlotName = "invalid_slot_name"
+    case slotNameTooLong = "slot_name_too_long"
+    case slotLimitReached = "slot_limit_reached"
+    case deviceLimitReached = "device_limit_reached"
+    case deviceRequiredForSave = "device_required_for_save"
+    case persistFailed = "persist_failed"
+}
+
+struct WindowFitSaveOutcome: Equatable {
+    var ok: Bool
+    var saved: Bool
+    var remembered: Bool = false
+    var device: String?
+    var slotName: String?
+    var errorCode: WindowFitErrorCode?
+    var errorMessage: String?
+}
+
+struct AppConfig: Codable, Equatable {
     var devices: [DeviceConfig] = []
     var paused = false
     /// 远程时关闭物理屏（缺省关闭；默认跳过 MacBook 内建屏以防 M3 1001 不可恢复黑屏）
@@ -528,12 +699,145 @@ struct AppConfig: Codable {
         return (1024...65535).contains(p) ? p : 18421
     }
 
+    /// 统一规范化键名（移除控制符与换行、裁剪首尾空白；不施加长度截断，供兼容历史长键与读写查删统一匹配）
+    static func normalizeKey(_ raw: String) -> String {
+        stripControlsAndTrim(raw)
+    }
+
+    /// 磁盘既有 v1 配置加载时的无损键平滑迁移：
+    /// 1. 绝不因长度限制静默丢弃磁盘上既有的长设备名/记忆/槽位；
+    /// 2. 对未规范化键（如 `" PC "` 与 `"PC"`、`" 半屏 "` 与 `"半屏"`）做无损合并规范化，消除读写删分裂。
+    func migratedLegacyKeys() -> AppConfig {
+        var copy = self
+
+        // 1. devices：先两遍统计每个规范化名对应的不同原始名集合；仅当无其他不同原始名映射到同一规范名时才改写，
+        //    确保 `" PC "` 与 `"PC"` 同时存在时绝不会改写重名导致后续保存丢行，且完整保留历史长名设备
+        var rawDeviceNamesByNorm: [String: Set<String>] = [:]
+        for dev in copy.devices {
+            let norm = AppConfig.normalizeKey(dev.name)
+            if !norm.isEmpty {
+                rawDeviceNamesByNorm[norm, default: []].insert(dev.name)
+            }
+        }
+        copy.devices = copy.devices.map { dev in
+            var updated = dev
+            let norm = AppConfig.normalizeKey(dev.name)
+            if !norm.isEmpty, (rawDeviceNamesByNorm[norm]?.count ?? 0) == 1 {
+                updated.name = norm
+            }
+            return updated
+        }
+
+        // 2. lastUsedByDevice：合并规范化后相同的旧键（保留较新的 updatedAt），完整保留所有历史长名键
+        if let rawMem = copy.lastUsedByDevice {
+            var migratedMem: [String: RememberedDisplayChoice] = [:]
+            for (rawKey, rawChoice) in rawMem.sorted(by: { $0.key < $1.key }) {
+                let norm = AppConfig.normalizeKey(rawKey)
+                let targetKey = norm.isEmpty ? rawKey : norm
+                var choice = rawChoice
+                if let rawSlot = choice.slotName {
+                    let normSlot = AppConfig.normalizeKey(rawSlot)
+                    choice.slotName = normSlot.isEmpty ? nil : normSlot
+                }
+                if let existing = migratedMem[targetKey] {
+                    // 优先保留规范键本身或更新的记录
+                    if rawKey == targetKey && choice.updatedAt >= existing.updatedAt {
+                        migratedMem[targetKey] = choice
+                    } else if choice.updatedAt > existing.updatedAt {
+                        migratedMem[targetKey] = choice
+                    }
+                } else {
+                    migratedMem[targetKey] = choice
+                }
+            }
+            copy.lastUsedByDevice = migratedMem
+        }
+
+        // 3. savedSlotsByDevice：合并规范化后相同的设备键与槽位名，绝不因长度丢弃历史槽位
+        if let rawSlots = copy.savedSlotsByDevice {
+            var migratedSlots: [String: [NamedDisplaySlot]] = [:]
+            // 先处理已规范化的键，再合并遗留未规范化键，避免覆盖规范项
+            let orderedKeys = rawSlots.keys.sorted { a, b in
+                let aClean = (AppConfig.normalizeKey(a) == a)
+                let bClean = (AppConfig.normalizeKey(b) == b)
+                if aClean != bClean { return aClean }
+                return a < b
+            }
+            for rawKey in orderedKeys {
+                guard let list = rawSlots[rawKey] else { continue }
+                let normKey = AppConfig.normalizeKey(rawKey)
+                let targetKey = normKey.isEmpty ? rawKey : normKey
+                var merged = migratedSlots[targetKey] ?? []
+                for var slot in list {
+                    let normSlot = AppConfig.normalizeKey(slot.name)
+                    if !normSlot.isEmpty {
+                        slot.name = normSlot
+                    }
+                    if !merged.contains(where: { $0.name == slot.name || AppConfig.normalizeKey($0.name) == slot.name }) {
+                        merged.append(slot)
+                    }
+                }
+                if !merged.isEmpty {
+                    migratedSlots[targetKey] = merged
+                }
+            }
+            copy.savedSlotsByDevice = migratedSlots
+        }
+
+        return copy
+    }
+
+    /// 查找静态设备配置：一律优先匹配精确原始键，仅在精确键不存在时回退匹配规范化别名
+    func deviceConfig(named deviceName: String) -> DeviceConfig? {
+        if let exact = devices.first(where: { $0.name == deviceName }) {
+            return exact
+        }
+        let norm = AppConfig.normalizeKey(deviceName)
+        guard !norm.isEmpty else { return nil }
+        if let normalized = devices.first(where: { $0.name == norm }) {
+            return normalized
+        }
+        return devices.first(where: { AppConfig.normalizeKey($0.name) == norm })
+    }
+
     func rememberedChoice(for deviceName: String) -> RememberedDisplayChoice? {
-        lastUsedByDevice?[deviceName]
+        guard let map = lastUsedByDevice else { return nil }
+        if let exact = map[deviceName] { return exact }
+        let norm = AppConfig.normalizeKey(deviceName)
+        guard !norm.isEmpty else { return nil }
+        if let normalized = map[norm] { return normalized }
+        return map
+            .filter { AppConfig.normalizeKey($0.key) == norm }
+            .max { $0.value.updatedAt < $1.value.updatedAt }?
+            .value
     }
 
     func savedSlots(for deviceName: String) -> [NamedDisplaySlot] {
-        savedSlotsByDevice?[deviceName] ?? []
+        guard let map = savedSlotsByDevice else { return [] }
+        let norm = AppConfig.normalizeKey(deviceName)
+        guard !norm.isEmpty else { return map[deviceName] ?? [] }
+        // 优先匹配精确原始键，再按规范化键与遗留别名依次补齐并按规范化槽位名去重
+        var merged: [NamedDisplaySlot] = []
+        let matchedKeys = map.keys
+            .filter { $0 == deviceName || $0 == norm || AppConfig.normalizeKey($0) == norm }
+            .sorted { a, b in
+                let aExact = (a == deviceName)
+                let bExact = (b == deviceName)
+                if aExact != bExact { return aExact }
+                let aClean = (a == norm)
+                let bClean = (b == norm)
+                if aClean != bClean { return aClean }
+                return a < b
+            }
+        for key in matchedKeys {
+            for slot in map[key] ?? [] {
+                let sNorm = AppConfig.normalizeKey(slot.name)
+                if !merged.contains(where: { $0.name == slot.name || (!sNorm.isEmpty && AppConfig.normalizeKey($0.name) == sNorm) }) {
+                    merged.append(slot)
+                }
+            }
+        }
+        return merged
     }
 
     /// 查找最近一次被使用过的有效自定义规格（用于未知控制端容错回退）
@@ -545,46 +849,464 @@ struct AppConfig: Codable {
             .map { ($0.key, $0.value) }
     }
 
-    mutating func recordChoice(_ choice: RememberedDisplayChoice, for deviceName: String) {
+    static let maxDeviceNameLength = 64
+    static let maxSlotNameLength = 32
+    static let maxSlotsPerDevice = 16
+    static let maxTrackedDevices = 64
+
+    /// 剥离控制字符与换行符并裁剪首尾空白（供统一校验与纯展示标签清洗复用）
+    private static func stripControlsAndTrim(_ raw: String) -> String {
+        let strippedScalars = raw.unicodeScalars.filter { scalar in
+            !CharacterSet.controlCharacters.contains(scalar) && !CharacterSet.newlines.contains(scalar)
+        }
+        return String(String.UnicodeScalarView(strippedScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 清洗并严格校验外部输入的设备名/槽位名：
+    /// 剥离控制字符与换行符并裁剪首尾空白；为空返回 `.empty`，超过 `maxLength` 显式拒绝 `.tooLong`（绝不静默截断覆写同前缀键）。
+    static func validateLabel(_ raw: String?, maxLength: Int) -> Result<String, InputLabelValidationError> {
+        guard let raw, maxLength > 0 else { return .failure(.empty) }
+        let cleaned = stripControlsAndTrim(raw)
+        guard !cleaned.isEmpty else { return .failure(.empty) }
+        guard cleaned.count <= maxLength else {
+            return .failure(.tooLong(maxLength: maxLength))
+        }
+        return .success(cleaned)
+    }
+
+    static func validateDeviceName(_ raw: String?) -> Result<String, InputLabelValidationError> {
+        validateLabel(raw, maxLength: maxDeviceNameLength)
+    }
+
+    static func validateSlotName(_ raw: String?) -> Result<String, InputLabelValidationError> {
+        validateLabel(raw, maxLength: maxSlotNameLength)
+    }
+
+    static func sanitizeDeviceName(_ raw: String?) -> String? {
+        if case .success(let clean) = validateDeviceName(raw) { return clean }
+        return nil
+    }
+
+    static func sanitizeSlotName(_ raw: String?) -> String? {
+        if case .success(let clean) = validateSlotName(raw) { return clean }
+        return nil
+    }
+
+    static func cleanDisplayLabel(_ raw: String, fallback: String) -> String {
+        let cleaned = stripControlsAndTrim(raw)
+        return cleaned.isEmpty ? fallback : cleaned
+    }
+
+    @discardableResult
+    mutating func recordChoice(_ choice: RememberedDisplayChoice, for deviceName: String) -> Bool {
+        guard let cleanDevice = AppConfig.sanitizeDeviceName(deviceName) else { return false }
+        var cleanChoice = choice
+        if let rawSlot = choice.slotName {
+            switch AppConfig.validateSlotName(rawSlot) {
+            case .success(let cleanSlot):
+                cleanChoice.slotName = cleanSlot
+            case .failure(.empty):
+                cleanChoice.slotName = nil
+            case .failure(.tooLong):
+                return false
+            }
+        }
+        cleanChoice.label = AppConfig.cleanDisplayLabel(choice.label, fallback: choice.mode == .noAdjust ? "本机屏幕（不调整）" : "窗口适配")
         var map = lastUsedByDevice ?? [:]
-        map[deviceName] = choice
+        // 清理与 cleanDevice 规范化等价的所有遗留未规范化键（如 `" PC "`），杜绝分裂
+        for legacyKey in map.keys where legacyKey != cleanDevice && AppConfig.normalizeKey(legacyKey) == cleanDevice {
+            map.removeValue(forKey: legacyKey)
+        }
+        if map[cleanDevice] == nil && map.count >= AppConfig.maxTrackedDevices {
+            while map.count >= AppConfig.maxTrackedDevices {
+                guard let oldestKey = map.min(by: {
+                    if $0.value.updatedAt != $1.value.updatedAt {
+                        return $0.value.updatedAt < $1.value.updatedAt
+                    }
+                    return $0.key < $1.key
+                })?.key else { break }
+                map.removeValue(forKey: oldestKey)
+            }
+        }
+        map[cleanDevice] = cleanChoice
         lastUsedByDevice = map
+        return true
     }
 
-    mutating func forgetRememberedChoice(for deviceName: String) {
-        lastUsedByDevice?.removeValue(forKey: deviceName)
+    @discardableResult
+    mutating func forgetRememberedChoice(for deviceName: String) -> Bool {
+        guard var map = lastUsedByDevice else { return false }
+        let norm = AppConfig.normalizeKey(deviceName)
+        let matchingKeys = map.keys.filter {
+            $0 == deviceName || (!norm.isEmpty && ($0 == norm || AppConfig.normalizeKey($0) == norm))
+        }
+        guard !matchingKeys.isEmpty else { return false }
+        for k in matchingKeys {
+            map.removeValue(forKey: k)
+        }
+        lastUsedByDevice = map
+        return true
     }
 
-    mutating func upsertSlot(_ slot: NamedDisplaySlot, for deviceName: String) {
-        let trimmed = slot.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              DeviceConfig.validSize.contains(slot.width),
-              DeviceConfig.validSize.contains(slot.height) else { return }
+    mutating func upsertSlotWithResult(_ slot: NamedDisplaySlot, for deviceName: String) -> Result<NamedDisplaySlot, SlotSaveError> {
+        let cleanDevice: String
+        switch AppConfig.validateDeviceName(deviceName) {
+        case .success(let d): cleanDevice = d
+        case .failure(let err): return .failure(.invalidDeviceName(err))
+        }
+        let cleanSlot: String
+        switch AppConfig.validateSlotName(slot.name) {
+        case .success(let s): cleanSlot = s
+        case .failure(let err): return .failure(.invalidSlotName(err))
+        }
+        guard DeviceConfig.validSize.contains(slot.width),
+              DeviceConfig.validSize.contains(slot.height) else {
+            return .failure(.invalidSize)
+        }
         let normalized = NamedDisplaySlot(
-            name: trimmed,
+            name: cleanSlot,
             width: slot.effectivePixels.width,
             height: slot.effectivePixels.height,
             hiDPI: slot.hiDPI
         )
         var map = savedSlotsByDevice ?? [:]
-        var list = map[deviceName] ?? []
-        if let idx = list.firstIndex(where: { $0.name == trimmed }) {
+
+        // 合并与 cleanDevice 规范化等价的遗留键（如 `" PC "` 与 `"PC"`），并按规范化槽位名去重
+        let legacyKeys = map.keys
+            .filter { $0 != cleanDevice && AppConfig.normalizeKey($0) == cleanDevice }
+            .sorted()
+        var list = map[cleanDevice] ?? []
+        for legacyKey in legacyKeys {
+            for item in map.removeValue(forKey: legacyKey) ?? [] {
+                let itemNorm = AppConfig.normalizeKey(item.name)
+                if !list.contains(where: { $0.name == item.name || (!itemNorm.isEmpty && AppConfig.normalizeKey($0.name) == itemNorm) }) {
+                    list.append(item)
+                }
+            }
+        }
+
+        if map[cleanDevice] == nil && list.isEmpty && map.count >= AppConfig.maxTrackedDevices {
+            return .failure(.deviceLimitReached(max: AppConfig.maxTrackedDevices))
+        }
+
+        // 按规范化槽位名匹配已有项（优先精确键）：满 16 槽更新既有遗留未规范化槽位（如 `" 槽位1 "` -> `"槽位1"`）原地覆盖，绝不误判为第 17 槽
+        if let idx = list.firstIndex(where: { $0.name == cleanSlot })
+            ?? list.firstIndex(where: { AppConfig.normalizeKey($0.name) == cleanSlot }) {
             list[idx] = normalized
         } else {
+            guard list.count < AppConfig.maxSlotsPerDevice else {
+                return .failure(.slotLimitReached(max: AppConfig.maxSlotsPerDevice))
+            }
             list.append(normalized)
         }
-        map[deviceName] = list
+        map[cleanDevice] = list
         savedSlotsByDevice = map
+        return .success(normalized)
     }
 
-    mutating func removeSlot(named slotName: String, for deviceName: String) {
-        guard var list = savedSlotsByDevice?[deviceName] else { return }
-        list.removeAll { $0.name == slotName }
-        if list.isEmpty {
-            savedSlotsByDevice?.removeValue(forKey: deviceName)
-        } else {
-            savedSlotsByDevice?[deviceName] = list
+    @discardableResult
+    mutating func upsertSlot(_ slot: NamedDisplaySlot, for deviceName: String) -> Bool {
+        if case .success = upsertSlotWithResult(slot, for: deviceName) {
+            return true
         }
+        return false
+    }
+
+    @discardableResult
+    mutating func removeSlot(named slotName: String, for deviceName: String) -> Bool {
+        guard var map = savedSlotsByDevice else { return false }
+        let normDev = AppConfig.normalizeKey(deviceName)
+        let normSlot = AppConfig.normalizeKey(slotName)
+        let matchingDeviceKeys = map.keys.filter {
+            $0 == deviceName || (!normDev.isEmpty && ($0 == normDev || AppConfig.normalizeKey($0) == normDev))
+        }
+        var removedAny = false
+        for key in matchingDeviceKeys {
+            guard var list = map[key] else { continue }
+            let before = list.count
+            list.removeAll { item in
+                item.name == slotName || (!normSlot.isEmpty && (item.name == normSlot || AppConfig.normalizeKey(item.name) == normSlot))
+            }
+            if list.count != before {
+                removedAny = true
+                if list.isEmpty {
+                    map.removeValue(forKey: key)
+                } else {
+                    map[key] = list
+                }
+            }
+        }
+        if removedAny {
+            savedSlotsByDevice = map
+        }
+        return removedAny
+    }
+
+    /// 统一校验并执行窗口适配持久化：
+    /// 1. 显式提供的超长/非法 `device` 或 `slotName` 直接拒绝（绝不静默截断覆写）；
+    /// 2. 明确区分「命名槽位保存」与「记住最近分辨率」：请求保存命名槽位时若因 16 槽位上限/设备上限/非法名被拒绝，
+    ///    返回 `ok: false, saved: false` 且不写入部分状态，避免校准器或客户端误报成功。
+    mutating func applyWindowFitPersistence(
+        device: String?,
+        fallbackController: String?,
+        width: Int,
+        height: Int,
+        hiDPI: Bool,
+        save: Bool,
+        slotName: String?
+    ) -> WindowFitSaveOutcome {
+        let alignedW = width & ~1
+        let alignedH = height & ~1
+
+        let targetDevice: String?
+        if let rawDev = device, !rawDev.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            switch AppConfig.validateDeviceName(rawDev) {
+            case .success(let clean):
+                targetDevice = clean
+            case .failure(.tooLong(let max)):
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: nil, slotName: nil,
+                    errorCode: .deviceNameTooLong,
+                    errorMessage: "设备名称不能超过 \(max) 个字符"
+                )
+            case .failure(.empty):
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: nil, slotName: nil,
+                    errorCode: .invalidDeviceName,
+                    errorMessage: "设备名称包含无效控制字符"
+                )
+            }
+        } else {
+            targetDevice = AppConfig.sanitizeDeviceName(fallbackController)
+        }
+
+        let effectiveSlot: String?
+        if let rawSlot = slotName, !rawSlot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            switch AppConfig.validateSlotName(rawSlot) {
+            case .success(let clean):
+                effectiveSlot = clean
+            case .failure(.tooLong(let max)):
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: targetDevice, slotName: nil,
+                    errorCode: .slotNameTooLong,
+                    errorMessage: "槽位名称不能超过 \(max) 个字符"
+                )
+            case .failure(.empty):
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: targetDevice, slotName: nil,
+                    errorCode: .invalidSlotName,
+                    errorMessage: "槽位名称包含无效控制字符"
+                )
+            }
+        } else {
+            effectiveSlot = nil
+        }
+
+        guard DeviceConfig.validSize.contains(alignedW),
+              DeviceConfig.validSize.contains(alignedH) else {
+            return WindowFitSaveOutcome(
+                ok: false, saved: false, device: targetDevice, slotName: effectiveSlot,
+                errorCode: .invalidSize,
+                errorMessage: "分辨率超出有效范围（\(DeviceConfig.validSize.lowerBound)...\(DeviceConfig.validSize.upperBound)）"
+            )
+        }
+
+        guard save else {
+            return WindowFitSaveOutcome(ok: true, saved: false, device: targetDevice, slotName: effectiveSlot, errorCode: nil, errorMessage: nil)
+        }
+
+        if let sName = effectiveSlot {
+            guard let devName = targetDevice else {
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: nil, slotName: sName,
+                    errorCode: .deviceRequiredForSave,
+                    errorMessage: "未识别到控制端设备名，无法保存命名槽位「\(sName)」"
+                )
+            }
+            let slotResult = upsertSlotWithResult(
+                NamedDisplaySlot(name: sName, width: alignedW, height: alignedH, hiDPI: hiDPI),
+                for: devName
+            )
+            switch slotResult {
+            case .success(let savedSlot):
+                let didRemember: Bool
+                if shouldRememberLastResolution {
+                    didRemember = recordChoice(
+                        .custom(width: alignedW, height: alignedH, hiDPI: hiDPI, label: savedSlot.name, slotName: savedSlot.name),
+                        for: devName
+                    )
+                } else {
+                    didRemember = false
+                }
+                return WindowFitSaveOutcome(
+                    ok: true, saved: true, remembered: didRemember,
+                    device: devName, slotName: savedSlot.name, errorCode: nil, errorMessage: nil
+                )
+            case .failure(.slotLimitReached(let max)):
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: devName, slotName: sName,
+                    errorCode: .slotLimitReached,
+                    errorMessage: "该设备已达到命名槽位上限（最多 \(max) 个），无法保存「\(sName)」"
+                )
+            case .failure(.deviceLimitReached(let max)):
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: devName, slotName: sName,
+                    errorCode: .deviceLimitReached,
+                    errorMessage: "已保存槽位的设备数已达上限（最多 \(max) 台），无法保存「\(sName)」"
+                )
+            case .failure(.invalidSlotName(.tooLong(let max))):
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: devName, slotName: nil,
+                    errorCode: .slotNameTooLong,
+                    errorMessage: "槽位名称不能超过 \(max) 个字符"
+                )
+            case .failure(.invalidSlotName(.empty)):
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: devName, slotName: nil,
+                    errorCode: .invalidSlotName,
+                    errorMessage: "槽位名称无效"
+                )
+            case .failure(.invalidDeviceName(.tooLong(let max))):
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: nil, slotName: sName,
+                    errorCode: .deviceNameTooLong,
+                    errorMessage: "设备名称不能超过 \(max) 个字符"
+                )
+            case .failure(.invalidDeviceName(.empty)):
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: nil, slotName: sName,
+                    errorCode: .invalidDeviceName,
+                    errorMessage: "设备名称无效"
+                )
+            case .failure(.invalidSize):
+                return WindowFitSaveOutcome(
+                    ok: false, saved: false, device: devName, slotName: sName,
+                    errorCode: .invalidSize,
+                    errorMessage: "分辨率超出有效范围"
+                )
+            }
+        }
+
+        guard let devName = targetDevice else {
+            return WindowFitSaveOutcome(
+                ok: true, saved: false, device: nil, slotName: nil,
+                errorCode: nil,
+                errorMessage: "已应用当前尺寸（未识别到控制端设备名，暂仅本次生效）"
+            )
+        }
+        guard shouldRememberLastResolution else {
+            return WindowFitSaveOutcome(
+                ok: true, saved: false, device: devName, slotName: nil,
+                errorCode: nil,
+                errorMessage: "已应用当前尺寸（已关闭自动记住分辨率，暂仅本次生效）"
+            )
+        }
+        let recorded = recordChoice(
+            .custom(width: alignedW, height: alignedH, hiDPI: hiDPI, label: "窗口适配", slotName: nil),
+            for: devName
+        )
+        return WindowFitSaveOutcome(ok: true, saved: recorded, remembered: recorded, device: devName, slotName: nil, errorCode: nil, errorMessage: nil)
+    }
+
+    /// 按行增量合并 UI 编辑过的脏设备行到最新 `devices` 中（绝不用窗口旧快照整表覆盖 `devices`）：
+    /// 完整保留外部并发写入（如菜单栏一键保存）的其他设备；非法半途尺寸回退保留既有记录，不写入非法值也不误清 `keepWarmDevice`。
+    @discardableResult
+    mutating func mergeEditedDeviceRows(_ dirtyRows: [DeviceConfig]) -> Bool {
+        guard !dirtyRows.isEmpty else { return false }
+        var changed = false
+        for row in dirtyRows {
+            if let idx = devices.firstIndex(where: { $0.name == row.name }) {
+                let resolved = row.isRowValidForSave ? row : devices[idx]
+                if resolved != devices[idx] {
+                    devices[idx] = resolved
+                    changed = true
+                }
+            } else {
+                let resolved: DeviceConfig
+                if row.isRowValidForSave {
+                    resolved = row
+                } else {
+                    var cleared = row
+                    cleared.width = 0
+                    cleared.height = 0
+                    resolved = cleared
+                }
+                devices.append(resolved)
+                changed = true
+            }
+        }
+        if changed, let warm = keepWarmDevice, !warm.isEmpty {
+            let stillValid = devices.contains {
+                $0.name == warm && $0.shouldApplyStaticResolution
+            }
+            if !stillValid {
+                keepWarmDevice = nil
+            }
+        }
+        return changed
+    }
+
+    /// 将完整设备列表（如从 UU「全部设备」刷新）合并写入配置，并同步清理已失效的 keepWarmDevice；返回是否发生实际变更
+    @discardableResult
+    mutating func applyEditedDevices(_ edited: [DeviceConfig]) -> Bool {
+        var changed = false
+        let merged = ConfigStore.mergeValidDevices(edited: edited, previous: devices)
+        if merged != devices {
+            devices = merged
+            changed = true
+        }
+        if changed, let warm = keepWarmDevice, !warm.isEmpty {
+            let stillValid = devices.contains {
+                $0.name == warm && $0.shouldApplyStaticResolution
+            }
+            if !stillValid {
+                keepWarmDevice = nil
+            }
+        }
+        return changed
+    }
+
+    /// 将指定设备的当前活跃虚拟屏规格写入静态设备列表并按设置同步记忆（优先精确匹配已有设备键）
+    mutating func saveCurrentSpec(width: Int, height: Int, hiDPI: Bool, for deviceName: String) -> Bool {
+        guard DeviceConfig.validSize.contains(width),
+              DeviceConfig.validSize.contains(height) else {
+            return false
+        }
+        let targetName: String
+        if let idx = devices.firstIndex(where: { $0.name == deviceName }) {
+            devices[idx].width = width
+            devices[idx].height = height
+            devices[idx].hiDPI = hiDPI
+            devices[idx].customEnabled = true
+            targetName = deviceName
+        } else {
+            guard case .success(let clean) = AppConfig.validateDeviceName(deviceName) else {
+                return false
+            }
+            if let idx = devices.firstIndex(where: { $0.name == clean }) {
+                devices[idx].width = width
+                devices[idx].height = height
+                devices[idx].hiDPI = hiDPI
+                devices[idx].customEnabled = true
+            } else {
+                guard devices.count < AppConfig.maxTrackedDevices else { return false }
+                let guessedKind = Presets.guessKind(name: clean, isComputerGroup: false)
+                devices.append(DeviceConfig(
+                    name: clean,
+                    kind: guessedKind,
+                    width: width,
+                    height: height,
+                    hiDPI: hiDPI,
+                    customEnabled: true
+                ))
+            }
+            targetName = clean
+        }
+        if shouldRememberLastResolution {
+            _ = recordChoice(.custom(width: width, height: height, hiDPI: hiDPI, label: targetName), for: targetName)
+        }
+        return true
     }
 
     func exportPortableProfile(now: Date = Date()) -> PortableProfile {
@@ -646,14 +1368,14 @@ enum DisplayResolutionResolver {
                 case .noAdjust:
                     return .noAdjust(reason: "已记住「\(name)」使用本机屏幕（不调整）")
                 case .custom:
-                    let existingKind = config.devices.first(where: { $0.name == name })?.kind ?? .tablet
+                    let existingKind = config.deviceConfig(named: name)?.kind ?? .tablet
                     if let cfg = remembered.toDeviceConfig(deviceName: name, kind: existingKind) {
                         return .useConfig(cfg, source: .rememberedLastUsed)
                     }
                 }
             }
 
-            if let staticCfg = config.devices.first(where: { $0.name == name }) {
+            if let staticCfg = config.deviceConfig(named: name) {
                 if staticCfg.shouldApplyStaticResolution {
                     return .useConfig(staticCfg, source: .staticDeviceConfig)
                 }
@@ -737,22 +1459,123 @@ final class ConfigStore {
 
     static let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("UUDisplay", isDirectory: true)
-    private let url = ConfigStore.dir.appendingPathComponent("config.json")
+    private let url: URL
+    private let lock = NSLock()
+    private var _config: AppConfig
+    private var _lastSaveError: String?
+
+    var lastSaveError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastSaveError
+    }
 
     var config: AppConfig {
-        didSet { save() }
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _config
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            let previous = _config
+            do {
+                try saveLocked(newValue)
+                _config = newValue
+                _lastSaveError = nil
+            } catch {
+                _config = previous
+                _lastSaveError = error.localizedDescription
+            }
+        }
+    }
+
+    /// 原子读改写更新（可抛出落盘失败错误）：
+    /// 在单次加锁内完成读取、修改与变更时原子落盘；若落盘失败自动回滚内存状态为写入前快照，杜绝内存与磁盘状态分裂。
+    /// 注意：mutate 闭包内禁止再次访问 `ConfigStore.shared` / `self.config`，避免非递归锁重入死锁。
+    @discardableResult
+    func tryUpdate<T>(_ mutate: (inout AppConfig) throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        let previous = _config
+        var next = previous
+        let result = try mutate(&next)
+        if next != previous {
+            do {
+                try saveLocked(next)
+                _config = next
+                _lastSaveError = nil
+            } catch {
+                _config = previous
+                _lastSaveError = error.localizedDescription
+                throw ConfigStoreError.persistFailed(error.localizedDescription)
+            }
+        }
+        return result
+    }
+
+    /// 非抛出原子更新：返回 true 表示成功（已落盘或无变更）；落盘失败时回滚内存状态、记录 `lastSaveError` 并明确返回 false。
+    @discardableResult
+    func update(_ mutate: (inout AppConfig) -> Void) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let previous = _config
+        var next = previous
+        mutate(&next)
+        if next != previous {
+            do {
+                try saveLocked(next)
+                _config = next
+                _lastSaveError = nil
+            } catch {
+                _config = previous
+                _lastSaveError = error.localizedDescription
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 带条件返回值的原子更新：仅当 mutate 返回 true 且落盘成功（或无变更）时返回 true；
+    /// 若落盘失败触发内存回滚，一律返回 false，绝不向调用方误报成功。
+    @discardableResult
+    func updateIf(_ mutate: (inout AppConfig) -> Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let previous = _config
+        var next = previous
+        let ok = mutate(&next)
+        if next != previous {
+            do {
+                try saveLocked(next)
+                _config = next
+                _lastSaveError = nil
+            } catch {
+                _config = previous
+                _lastSaveError = error.localizedDescription
+                return false
+            }
+        }
+        return ok
     }
 
     var isConfigured: Bool { !config.devices.isEmpty }
 
-    private init() {
-        try? FileManager.default.createDirectory(at: ConfigStore.dir, withIntermediateDirectories: true)
-        config = (try? JSONDecoder().decode(AppConfig.self, from: Data(contentsOf: url))) ?? AppConfig()
+    init(url: URL = ConfigStore.dir.appendingPathComponent("config.json")) {
+        self.url = url
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(AppConfig.self, from: data) {
+            self._config = decoded.migratedLegacyKeys()
+        } else {
+            self._config = AppConfig()
+        }
     }
 
     func device(named name: String?) -> DeviceConfig? {
         guard let name else { return nil }
-        return config.devices.first { $0.name == name }
+        return config.deviceConfig(named: name)
     }
 
     /// 合并编辑中的设备列表：有效行立即保存；正在半途输入的单行回退保留其上次已保存值，避免互相阻塞（兼容重复名称防崩溃）
@@ -782,9 +1605,11 @@ final class ConfigStore {
         return result
     }
 
-    private func save() {
+    private func saveLocked(_ snapshot: AppConfig) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? enc.encode(config).write(to: url, options: .atomic)
+        let data = try enc.encode(snapshot)
+        try data.write(to: url, options: .atomic)
     }
 }

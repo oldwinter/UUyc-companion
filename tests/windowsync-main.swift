@@ -1,6 +1,60 @@
 // WindowSyncServer 真实 localhost 端到端 HTTP 测试 + Token 0600 权限 + 常量时间比对 + WindowSyncClient 纯逻辑测试
 import CoreGraphics
+import Darwin
 import Foundation
+
+private func rawTCPExchange(port: UInt16, requestText: String) -> String {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    precondition(fd >= 0, "创建测试 TCP socket 失败")
+    defer { _ = Darwin.close(fd) }
+
+    var timeout = timeval(tv_sec: 3, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+    let connectRC = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    precondition(connectRC == 0, "连接 127.0.0.1:\(port) 失败，errno=\(errno)")
+
+    let reqData = Data(requestText.utf8)
+    reqData.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var sent = 0
+        while sent < raw.count {
+            let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+            if n > 0 {
+                sent += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+    }
+
+    var response = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let n = Darwin.recv(fd, &buf, buf.count, 0)
+        if n > 0 {
+            response.append(buf, count: n)
+        } else if n < 0 && errno == EINTR {
+            continue
+        } else {
+            break
+        }
+    }
+    return String(data: response, encoding: .utf8) ?? ""
+}
 
 private func httpRequest(
     port: UInt16,
@@ -83,21 +137,68 @@ private func httpRequest(
         }
         server.fitWindowHandler = { req, w, h, hiDPI in
             precondition(Thread.isMainThread, "fitWindowHandler 必须在主线程执行")
+            let normalizedDevice = AppConfig.sanitizeDeviceName(req.device) ?? "Windows PC"
+            let effectiveSlot = AppConfig.sanitizeSlotName(req.slotName)
+            if effectiveSlot == "触发槽位满" {
+                return FitWindowResponse(
+                    ok: false,
+                    device: normalizedDevice,
+                    width: w,
+                    height: h,
+                    logicalWidth: hiDPI ? w / 2 : w,
+                    logicalHeight: hiDPI ? h / 2 : h,
+                    hiDPI: hiDPI,
+                    saved: false,
+                    slotName: effectiveSlot,
+                    error: WindowFitErrorCode.slotLimitReached.rawValue,
+                    detail: "该设备已达到命名槽位上限（最多 16 个）"
+                )
+            }
+            if normalizedDevice == "TriggerPersistFail" {
+                return FitWindowResponse(
+                    ok: false,
+                    device: normalizedDevice,
+                    width: w,
+                    height: h,
+                    logicalWidth: hiDPI ? w / 2 : w,
+                    logicalHeight: hiDPI ? h / 2 : h,
+                    hiDPI: hiDPI,
+                    saved: false,
+                    slotName: effectiveSlot,
+                    error: WindowFitErrorCode.persistFailed.rawValue,
+                    detail: "保存配置文件失败：只读目录"
+                )
+            }
+            if normalizedDevice == "TriggerShutdown" {
+                return FitWindowResponse(
+                    ok: false,
+                    device: normalizedDevice,
+                    width: w,
+                    height: h,
+                    logicalWidth: hiDPI ? w / 2 : w,
+                    logicalHeight: hiDPI ? h / 2 : h,
+                    hiDPI: hiDPI,
+                    saved: false,
+                    slotName: effectiveSlot,
+                    error: WindowFitErrorCode.shuttingDown.rawValue,
+                    detail: "服务正在退出"
+                )
+            }
             fitCallCount += 1
             lastFitWidth = w
             lastFitHeight = h
             lastFitHiDPI = hiDPI
-            lastFitSlot = req.slotName
+            lastFitSlot = effectiveSlot
             return FitWindowResponse(
                 ok: true,
-                device: req.device ?? "Windows PC",
+                device: normalizedDevice,
                 width: w,
                 height: h,
                 logicalWidth: hiDPI ? w / 2 : w,
                 logicalHeight: hiDPI ? h / 2 : h,
                 hiDPI: hiDPI,
                 saved: req.save ?? false,
-                slotName: req.slotName
+                slotName: effectiveSlot
             )
         }
 
@@ -145,22 +246,107 @@ private func httpRequest(
             let rHugeSize = httpRequest(port: boundPort, method: "POST", path: "/v1/fit-window", token: token, body: hugeSizeBody)
             if rHugeSize.status != 400 { testFailure = "超大尺寸应返回 400，实际 \(rHugeSize)"; return }
 
-            // 2e. 200 POST /v1/fit-window（奇数像素应自动偶数对齐，并推断 HiDPI）
-            let goodBody = #"{"device":"Windows PC","width":1921,"height":1081,"scale":2.0,"save":true,"slotName":"半屏"}"#.data(using: .utf8)!
+            // 2e. 200 POST /v1/fit-window（奇数像素应自动偶数对齐，并推断 HiDPI；验证 device / slotName 清洗与归一化返回）
+            let goodBody = #"{"device":"  Windows PC\r\n  ","width":1921,"height":1081,"scale":2.0,"save":true,"slotName":"  半屏\n "}"#.data(using: .utf8)!
             let rFit = httpRequest(port: boundPort, method: "POST", path: "/v1/fit-window", token: token, body: goodBody)
             if rFit.status != 200 { testFailure = "POST /v1/fit-window 应返回 200，实际 \(rFit)"; return }
             guard let fitData = rFit.bodyText.data(using: .utf8),
                   let fitResp = try? JSONDecoder().decode(FitWindowResponse.self, from: fitData),
-                  fitResp.ok, fitResp.width == 1920, fitResp.height == 1080,
+                  fitResp.ok, fitResp.device == "Windows PC", fitResp.width == 1920, fitResp.height == 1080,
                   fitResp.logicalWidth == 960, fitResp.logicalHeight == 540,
                   fitResp.hiDPI == true, fitResp.saved == true, fitResp.slotName == "半屏" else {
                 testFailure = "POST /v1/fit-window 返回不符：\(rFit.bodyText)"
                 return
             }
 
+            // 2e-2. 纯空白/控制字符 slotName 应归一化为 nil
+            let blankSlotBody = #"{"device":"测试电脑","width":1920,"height":1080,"scale":1.0,"save":false,"slotName":"  \r\n\t  "}"#.data(using: .utf8)!
+            let rBlankSlot = httpRequest(port: boundPort, method: "POST", path: "/v1/fit-window", token: token, body: blankSlotBody)
+            if rBlankSlot.status != 200 { testFailure = "空白 slotName 请求应返回 200，实际 \(rBlankSlot)"; return }
+            guard let blankData = rBlankSlot.bodyText.data(using: .utf8),
+                  let blankResp = try? JSONDecoder().decode(FitWindowResponse.self, from: blankData),
+                  blankResp.ok, blankResp.device == "测试电脑", blankResp.slotName == nil else {
+                testFailure = "空白 slotName 应归一化为 nil，实际 \(rBlankSlot.bodyText)"
+                return
+            }
+
             // 2f. 404 未知路由
             let rNotFound = httpRequest(port: boundPort, method: "GET", path: "/v1/nope", token: token)
             if rNotFound.status != 404 { testFailure = "未知路由应返回 404，实际 \(rNotFound)"; return }
+
+            // 2g. 回归测试：未认证超大 Content-Length: Int.max 绝不触发整数溢出崩溃，返回 HTTP 413 且服务保持存活
+            let overflowTCP = rawTCPExchange(
+                port: boundPort,
+                requestText: "POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9223372036854775807\r\n\r\n"
+            )
+            if !overflowTCP.hasPrefix("HTTP/1.1 413 ") || !overflowTCP.contains("payload_too_large") {
+                testFailure = "未认证 Content-Length=Int.max 必须返回 HTTP 413 payload_too_large，实际 \(overflowTCP)"
+                return
+            }
+
+            // 2h. 重复 Content-Length 请求头返回 HTTP 400 duplicate_content_length
+            let dupCLTCP = rawTCPExchange(
+                port: boundPort,
+                requestText: "POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n"
+            )
+            if !dupCLTCP.hasPrefix("HTTP/1.1 400 ") || !dupCLTCP.contains("duplicate_content_length") {
+                testFailure = "重复 Content-Length 请求头必须返回 HTTP 400 duplicate_content_length，实际 \(dupCLTCP)"
+                return
+            }
+
+            // 2i. 超长 device/slotName 返回 400；ok=false 按语义返回 409 / 500 / 503 且客户端判定失败
+            let tooLongDevice = String(repeating: "D", count: AppConfig.maxDeviceNameLength + 1)
+            let tooLongDevBody = try! JSONEncoder().encode(FitWindowRequest(device: tooLongDevice, width: 1920, height: 1080, scale: 1.0, hiDPI: false, save: true, slotName: nil))
+            let rTooLongDev = httpRequest(port: boundPort, method: "POST", path: "/v1/fit-window", token: token, body: tooLongDevBody)
+            if rTooLongDev.status != 400 || !rTooLongDev.bodyText.contains("device_name_too_long") {
+                testFailure = "超长 device 必须返回 400 device_name_too_long，实际 \(rTooLongDev)"
+                return
+            }
+
+            let tooLongSlot = String(repeating: "槽", count: AppConfig.maxSlotNameLength + 1)
+            let tooLongSlotBody = try! JSONEncoder().encode(FitWindowRequest(device: "Windows PC", width: 1920, height: 1080, scale: 1.0, hiDPI: false, save: true, slotName: tooLongSlot))
+            let rTooLongSlot = httpRequest(port: boundPort, method: "POST", path: "/v1/fit-window", token: token, body: tooLongSlotBody)
+            if rTooLongSlot.status != 400 || !rTooLongSlot.bodyText.contains("slot_name_too_long") {
+                testFailure = "超长 slotName 必须返回 400 slot_name_too_long，实际 \(rTooLongSlot)"
+                return
+            }
+
+            let fitURL = URL(string: "http://127.0.0.1:\(boundPort)/v1/fit-window")!
+            let slotFullRes = WindowSyncClient.sendFit(
+                url: fitURL,
+                token: token,
+                payload: FitWindowRequest(device: "Windows PC", width: 1920, height: 1080, scale: 1.0, hiDPI: false, save: true, slotName: "触发槽位满")
+            )
+            if slotFullRes.ok || slotFullRes.statusCode != 409 || !slotFullRes.message.contains("slot_limit_reached") {
+                testFailure = "槽位上限拒绝必须返回 HTTP 409 且客户端判定 ok=false，实际 \(slotFullRes)"
+                return
+            }
+
+            let persistFailRes = WindowSyncClient.sendFit(
+                url: fitURL,
+                token: token,
+                payload: FitWindowRequest(device: "TriggerPersistFail", width: 1920, height: 1080, scale: 1.0, hiDPI: false, save: true, slotName: nil)
+            )
+            if persistFailRes.ok || persistFailRes.statusCode != 500 || !persistFailRes.message.contains("persist_failed") {
+                testFailure = "配置落盘失败必须返回 HTTP 500 且客户端判定 ok=false，实际 \(persistFailRes)"
+                return
+            }
+
+            let shutdownRes = WindowSyncClient.sendFit(
+                url: fitURL,
+                token: token,
+                payload: FitWindowRequest(device: "TriggerShutdown", width: 1920, height: 1080, scale: 1.0, hiDPI: false, save: false, slotName: nil)
+            )
+            if shutdownRes.ok || shutdownRes.statusCode != 503 || !shutdownRes.message.contains("shutting_down") {
+                testFailure = "shuttingDown 拒绝必须返回 HTTP 503 且客户端判定 ok=false，实际 \(shutdownRes)"
+                return
+            }
+
+            let rAlive = httpRequest(port: boundPort, method: "GET", path: "/v1/status", token: token)
+            if rAlive.status != 200 {
+                testFailure = "遭遇异常请求后服务进程必须继续存活并正常返回 200，实际 \(rAlive)"
+                return
+            }
         }
 
         let deadline = Date().addingTimeInterval(10.0)
@@ -173,9 +359,9 @@ private func httpRequest(
         if let testFailure {
             preconditionFailure(testFailure)
         }
-        precondition(fitCallCount == 1 && lastFitWidth == 1920 && lastFitHeight == 1080 && lastFitHiDPI && lastFitSlot == "半屏")
+        precondition(fitCallCount == 2 && lastFitWidth == 1920 && lastFitHeight == 1080 && !lastFitHiDPI && lastFitSlot == nil)
 
-        // 3. P1-1 回归测试：原子 0600 落盘 + 不可写路径 resetToken 失败时不覆盖内存旧 Token
+        // 3. 回归测试：原子 0600 落盘 + 不可写路径 resetToken 失败时不覆盖内存旧 Token
         let blockedDir = tempDir.appendingPathComponent("readonly-parent")
         try! FileManager.default.createDirectory(at: blockedDir, withIntermediateDirectories: true)
         let lockedTokenURL = blockedDir.appendingPathComponent("window-sync-token")
@@ -189,7 +375,7 @@ private func httpRequest(
         precondition(resetResult == nil, "父目录只读时 resetToken 必须返回 nil")
         precondition(lockedServer.token == origToken, "落盘失败时绝不能覆盖内存中的旧有效 Token")
 
-        // 4. P1-2 回归测试：主线程慢处理 + 短超时并发竞态（绝不数据竞争或双发响应，超时后返回 408 且后续请求仍正常）
+        // 4. 回归测试：主线程慢处理 + 短超时并发竞态（绝不数据竞争或双发响应，超时后返回 408 且后续请求仍正常）
         let raceTokenURL = tempDir.appendingPathComponent("race-token")
         let slowServer = WindowSyncServer(tokenURL: raceTokenURL, readTimeoutSeconds: 0.25)
         let slowToken = slowServer.token
@@ -242,9 +428,17 @@ private func httpRequest(
         slowServer.stop()
         if let raceError { preconditionFailure(raceError) }
 
-        // 5. 请求大小超 16KB 拦截测试
+        // 5. 请求大小超 16KB、Content-Length 整数溢出与重复 Content-Length 请求头拦截测试
         let oversized = Data(repeating: 0x41, count: WindowSyncHTTP.maxRequestBytes + 1)
         precondition(WindowSyncHTTP.parseRequest(from: oversized) == .payloadTooLarge)
+        let overflowReq = Data("POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \(Int.max)\r\n\r\n".utf8)
+        precondition(WindowSyncHTTP.parseRequest(from: overflowReq) == .payloadTooLarge, "Content-Length=Int.max 必须返回 .payloadTooLarge 而非溢出崩溃")
+        let nearOverflowReq = Data("POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \(Int.max - 10)\r\n\r\n".utf8)
+        precondition(WindowSyncHTTP.parseRequest(from: nearOverflowReq) == .payloadTooLarge, "接近 Int.max 的 Content-Length 必须返回 .payloadTooLarge")
+        let dupCLDiff = Data("POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\ncontent-length: 10\r\n\r\n12345".utf8)
+        precondition(WindowSyncHTTP.parseRequest(from: dupCLDiff) == .badRequest("duplicate_content_length"), "重复 Content-Length（不同值/大小写混合）必须返回 badRequest")
+        let dupCLSame = Data("POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".utf8)
+        precondition(WindowSyncHTTP.parseRequest(from: dupCLSame) == .badRequest("duplicate_content_length"), "重复 Content-Length（相同值）必须返回 badRequest")
 
         // 6. macOS WindowSyncClient 纯逻辑测试（参数解析、UURemote 窗口筛选、标题栏扣除与全屏豁免）
         let parsedArgs = WindowSyncClient.parseArgs([
@@ -285,6 +479,119 @@ private func httpRequest(
         )
         precondition(pxFull?.width == 2880 && pxFull?.height == 1800 && pxFull?.hiDPI == true)
 
-        print("PASS: WindowSyncServer real localhost HTTP (401/400/200/404/408-race, atomic 0600 token, 16KB limit) & WindowSyncClient logic")
+        // 7. 回归测试：WindowSyncClient.sendFit 超时返回时取消在途 task 并锁保护 result，绝不挂死或数据竞争
+        let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        precondition(listenFD >= 0)
+        defer { _ = Darwin.close(listenFD) }
+        var reuse: Int32 = 1
+        _ = setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var bindAddr = sockaddr_in()
+        bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        bindAddr.sin_family = sa_family_t(AF_INET)
+        bindAddr.sin_port = 0
+        bindAddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRC = withUnsafePointer(to: &bindAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(listenFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        precondition(bindRC == 0 && Darwin.listen(listenFD, 4) == 0)
+        var actualAddr = sockaddr_in()
+        var actualLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRC = withUnsafeMutablePointer(to: &actualAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(listenFD, sa, &actualLen)
+            }
+        }
+        precondition(nameRC == 0)
+        let silentPort = UInt16(bigEndian: actualAddr.sin_port)
+
+        let peerClosedSema = DispatchSemaphore(value: 0)
+        var peerSawClose = false
+        DispatchQueue.global(qos: .utility).async {
+            defer { peerClosedSema.signal() }
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            guard clientFD >= 0 else { return }
+            defer { _ = Darwin.close(clientFD) }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var buf = [UInt8](repeating: 0, count: 1024)
+            // 先读走请求，再阻塞等待客户端 task.cancel() 关闭连接产生 EOF / RST
+            while true {
+                let n = Darwin.recv(clientFD, &buf, buf.count, 0)
+                if n == 0 {
+                    peerSawClose = true
+                    break
+                } else if n < 0 {
+                    if errno == EINTR { continue }
+                    if errno == ECONNRESET { peerSawClose = true }
+                    break
+                }
+            }
+        }
+
+        let startAt = Date()
+        let timeoutRes = WindowSyncClient.sendFit(
+            url: URL(string: "http://127.0.0.1:\(silentPort)/v1/fit-window")!,
+            token: token,
+            payload: FitWindowRequest(device: "TimeoutPC", width: 1920, height: 1080, scale: 1.0, hiDPI: false, save: false, slotName: nil),
+            requestTimeout: 5.0,
+            waitTimeout: 0.25
+        )
+        let elapsed = Date().timeIntervalSince(startAt)
+        precondition(!timeoutRes.ok && timeoutRes.statusCode == 0, "超时必须返回失败，实际 \(timeoutRes)")
+        precondition(elapsed < 1.5, "sendFit 应在 waitTimeout 附近返回而非等待 requestTimeout，实际 \(elapsed)s")
+        precondition(peerClosedSema.wait(timeout: .now() + 2.5) == .success && peerSawClose,
+                     "sendFit 超时返回时必须调用 task.cancel() 关闭在途连接")
+
+        // 8. 客户端响应体防御测试：HTTP 200 返回精简 {"ok":false,"error":"slot_limit_reached"} 时必须判定失败并透传错误码
+        let okFalseFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        precondition(okFalseFD >= 0)
+        defer { _ = Darwin.close(okFalseFD) }
+        var okFalseReuse: Int32 = 1
+        _ = setsockopt(okFalseFD, SOL_SOCKET, SO_REUSEADDR, &okFalseReuse, socklen_t(MemoryLayout<Int32>.size))
+        var okFalseAddr = sockaddr_in()
+        okFalseAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        okFalseAddr.sin_family = sa_family_t(AF_INET)
+        okFalseAddr.sin_port = 0
+        okFalseAddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let okFalseBindRC = withUnsafePointer(to: &okFalseAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(okFalseFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        precondition(okFalseBindRC == 0 && Darwin.listen(okFalseFD, 4) == 0)
+        var okFalseBound = sockaddr_in()
+        var okFalseLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &okFalseBound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(okFalseFD, sa, &okFalseLen)
+            }
+        }
+        let okFalsePort = UInt16(bigEndian: okFalseBound.sin_port)
+        DispatchQueue.global(qos: .utility).async {
+            let cfd = Darwin.accept(okFalseFD, nil, nil)
+            guard cfd >= 0 else { return }
+            defer { _ = Darwin.close(cfd) }
+            var buf = [UInt8](repeating: 0, count: 2048)
+            _ = Darwin.recv(cfd, &buf, buf.count, 0)
+            let json = #"{"ok":false,"error":"slot_limit_reached"}"#
+            let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(json.utf8.count)\r\nConnection: close\r\n\r\n\(json)"
+            let data = Data(raw.utf8)
+            data.withUnsafeBytes { ptr in
+                if let base = ptr.baseAddress {
+                    _ = Darwin.send(cfd, base, data.count, 0)
+                }
+            }
+        }
+        let okFalseRes = WindowSyncClient.sendFit(
+            url: URL(string: "http://127.0.0.1:\(okFalsePort)/v1/fit-window")!,
+            token: token,
+            payload: FitWindowRequest(device: "LegacyPC", width: 1920, height: 1080, scale: 1.0, hiDPI: false, save: true, slotName: "半屏")
+        )
+        precondition(!okFalseRes.ok && okFalseRes.statusCode == 200 && okFalseRes.message.contains("slot_limit_reached"),
+                     "HTTP 200 返回精简 ok=false 载荷时 WindowSyncClient 必须判定失败并透传 error，实际 \(okFalseRes)")
+
+        print("PASS: WindowSyncServer real localhost HTTP (401/400/200/404/408-race/409/413-overflow/500/503/dup-CL, atomic 0600 token, 16KB limit, input normalization) & WindowSyncClient timeout-cancel/minimal-ok-false logic")
     }
 }

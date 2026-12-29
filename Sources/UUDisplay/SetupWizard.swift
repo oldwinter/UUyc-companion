@@ -6,11 +6,16 @@ import UniformTypeIdentifiers
 
 final class WizardModel: ObservableObject {
     @Published var rows: [DeviceConfig] = [] {
-        didSet { if !loading { scheduleSave() } }
+        didSet {
+            guard !loading else { return }
+            recordDirtyRows(from: oldValue, to: rows)
+            scheduleSave()
+        }
     }
     @Published var rememberedByDevice: [String: RememberedDisplayChoice] = [:]
     @Published var slotsByDevice: [String: [NamedDisplaySlot]] = [:]
     @Published var message: String?
+    @Published var hasErrorMessage = false
     @Published var trusted = false
     @Published var refreshing = false
     @Published var collapsedComputers = false
@@ -22,14 +27,20 @@ final class WizardModel: ObservableObject {
     @Published var newSpecHeight: Int? = nil
     @Published var newSpecHiDPI = true
 
-    /// 自动保存或导入配置后回调
+    /// 自动保存或导入配置成功后回调
     var onSaved: (() -> Void)?
+    /// 写盘失败回滚时回调（立即清掉外层“已自动保存”提示并取消旧定时器）
+    var onSaveFailed: (() -> Void)?
 
-    private var store: ConfigStore { ConfigStore.shared }
+    private let injectedStore: ConfigStore?
+    private var store: ConfigStore { injectedStore ?? ConfigStore.shared }
     private var loading = false
     private var saveWork: DispatchWorkItem?
+    /// 仅追踪在当前窗口中被用户实际编辑过的设备名，落盘时按行增量合并，绝不用窗口旧快照覆盖后台并发新增设备
+    private var dirtyDeviceNames: Set<String> = []
 
-    init(forRenderSample: Bool = false) {
+    init(forRenderSample: Bool = false, store: ConfigStore? = nil) {
+        self.injectedStore = store
         if forRenderSample {
             loading = true
             trusted = true
@@ -57,18 +68,72 @@ final class WizardModel: ObservableObject {
             return
         }
 
+        let activeStore = store ?? ConfigStore.shared
+        let cfg = activeStore.config
         loading = true
         trusted = UUReader.isTrusted
-        rows = store.config.devices
-        rememberedByDevice = store.config.lastUsedByDevice ?? [:]
-        slotsByDevice = store.config.savedSlotsByDevice ?? [:]
-        quickSpecs = store.config.effectiveQuickSpecs
+        rows = cfg.devices
+        rememberedByDevice = cfg.lastUsedByDevice ?? [:]
+        slotsByDevice = cfg.savedSlotsByDevice ?? [:]
+        quickSpecs = cfg.effectiveQuickSpecs
         loading = false
         updateDefaultCollapse()
         if rows.isEmpty && trusted {
             refreshFromUU()
         } else if !trusted {
-            message = "需要先完成授权，才能自动从 UU远程 读取设备列表。"
+            setStatusMessage("需要先完成授权，才能自动从 UU远程 读取设备列表。")
+        }
+    }
+
+    private func cancelPendingDebouncedSave() {
+        saveWork?.cancel()
+        saveWork = nil
+    }
+
+    private func recordDirtyRows(from oldRows: [DeviceConfig], to newRows: [DeviceConfig]) {
+        let oldByName = Dictionary(oldRows.map { ($0.name, $0) }, uniquingKeysWith: { _, latest in latest })
+        for row in newRows {
+            if oldByName[row.name] != row {
+                dirtyDeviceNames.insert(row.name)
+            }
+        }
+    }
+
+    private func currentDirtyRows() -> [DeviceConfig] {
+        guard !dirtyDeviceNames.isEmpty else { return [] }
+        return rows.filter { dirtyDeviceNames.contains($0.name) }
+    }
+
+    private func markCommittedDirtyRows(_ committedRows: [DeviceConfig]) {
+        for row in committedRows where row.isRowValidForSave {
+            dirtyDeviceNames.remove(row.name)
+        }
+    }
+
+    private func rollbackRowsFromStore() {
+        loading = true
+        rows = store.config.devices
+        loading = false
+        dirtyDeviceNames.removeAll()
+        reloadMetadataFromStore()
+    }
+
+    private func setStatusMessage(_ text: String?) {
+        hasErrorMessage = false
+        message = text
+    }
+
+    private func setErrorMessage(_ text: String) {
+        cancelPendingDebouncedSave()
+        hasErrorMessage = true
+        message = text
+        onSaveFailed?()
+    }
+
+    private func clearErrorMessageIfNeeded() {
+        if hasErrorMessage {
+            hasErrorMessage = false
+            message = nil
         }
     }
 
@@ -83,35 +148,81 @@ final class WizardModel: ObservableObject {
         guard !title.isEmpty,
               let w = newSpecWidth, let h = newSpecHeight,
               DeviceConfig.validSize.contains(w), DeviceConfig.validSize.contains(h) else {
+            hasErrorMessage = true
             message = "请输入快捷规格名称与有效像素（320–16384）。"
+            onSaveFailed?()
             return
         }
+        cancelPendingDebouncedSave()
+        onSaveFailed?()
+        let dirtyRows = currentDirtyRows()
         let spec = CustomQuickSpec(title: title, width: w, height: h, hiDPI: newSpecHiDPI)
-        var list = store.config.effectiveQuickSpecs
-        list.removeAll { $0.title == title }
-        list.append(spec)
-        store.config.customQuickSpecs = list
-        quickSpecs = list
-        newSpecTitle = ""
-        newSpecWidth = nil
-        newSpecHeight = nil
-        message = "已添加快捷规格「\(title)」。"
-        onSaved?()
+        let saved = store.update { cfg in
+            // 仅按行增量合并当前界面已编辑的脏行（无脏行时不触碰 cfg.devices），既保留刚改好的有效分辨率又绝不覆盖并发新增设备
+            cfg.mergeEditedDeviceRows(dirtyRows)
+            var list = cfg.effectiveQuickSpecs
+            list.removeAll { $0.title == title }
+            list.append(spec)
+            cfg.customQuickSpecs = list
+        }
+        quickSpecs = store.config.effectiveQuickSpecs
+        if saved {
+            markCommittedDirtyRows(dirtyRows)
+            newSpecTitle = ""
+            newSpecWidth = nil
+            newSpecHeight = nil
+            setStatusMessage("已添加快捷规格「\(title)」。")
+            onSaved?()
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 添加快捷规格保存失败（已回滚）：\(detail)")
+            rollbackRowsFromStore()
+            setErrorMessage("保存快捷规格失败（已恢复原配置）：\(detail)")
+        }
     }
 
     func removeCustomQuickSpec(_ spec: CustomQuickSpec) {
-        var list = store.config.effectiveQuickSpecs
-        list.removeAll { $0.id == spec.id }
-        store.config.customQuickSpecs = list.isEmpty ? nil : list
+        cancelPendingDebouncedSave()
+        onSaveFailed?()
+        let dirtyRows = currentDirtyRows()
+        let saved = store.update { cfg in
+            cfg.mergeEditedDeviceRows(dirtyRows)
+            var list = cfg.effectiveQuickSpecs
+            list.removeAll { $0.id == spec.id }
+            cfg.customQuickSpecs = list.isEmpty ? nil : list
+        }
         quickSpecs = store.config.effectiveQuickSpecs
-        onSaved?()
+        if saved {
+            markCommittedDirtyRows(dirtyRows)
+            clearErrorMessageIfNeeded()
+            onSaved?()
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 删除快捷规格保存失败（已回滚）：\(detail)")
+            rollbackRowsFromStore()
+            setErrorMessage("删除快捷规格失败（已恢复原配置）：\(detail)")
+        }
     }
 
     func resetQuickSpecsToDefaults() {
-        store.config.customQuickSpecs = nil
-        quickSpecs = CustomQuickSpec.defaults
-        message = "已恢复默认 4 项常用快捷规格。"
-        onSaved?()
+        cancelPendingDebouncedSave()
+        onSaveFailed?()
+        let dirtyRows = currentDirtyRows()
+        let saved = store.update { cfg in
+            cfg.mergeEditedDeviceRows(dirtyRows)
+            cfg.customQuickSpecs = nil
+        }
+        quickSpecs = store.config.effectiveQuickSpecs
+        if saved {
+            markCommittedDirtyRows(dirtyRows)
+            setStatusMessage("已恢复默认 4 项常用快捷规格。")
+            onSaved?()
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 重置快捷规格保存失败（已回滚）：\(detail)")
+            rollbackRowsFromStore()
+            setErrorMessage("重置快捷规格失败（已恢复原配置）：\(detail)")
+        }
     }
 
     /// 存在手机/平板且所有电脑端均未开启自定义且无历史记忆时，默认折叠电脑分组以突出移动设备
@@ -149,11 +260,24 @@ final class WizardModel: ObservableObject {
     }
 
     func forgetMemory(for deviceName: String) {
-        var cfg = store.config
-        cfg.forgetRememberedChoice(for: deviceName)
-        store.config = cfg
+        cancelPendingDebouncedSave()
+        onSaveFailed?()
+        let dirtyRows = currentDirtyRows()
+        let saved = store.update { cfg in
+            cfg.mergeEditedDeviceRows(dirtyRows)
+            _ = cfg.forgetRememberedChoice(for: deviceName)
+        }
         reloadMetadataFromStore()
-        onSaved?()
+        if saved {
+            markCommittedDirtyRows(dirtyRows)
+            clearErrorMessageIfNeeded()
+            onSaved?()
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 忘记「\(deviceName)」设备记忆写盘失败（已回滚）：\(detail)")
+            rollbackRowsFromStore()
+            setErrorMessage("忘记设备记忆失败（已恢复原配置）：\(detail)")
+        }
     }
 
     /// 导出多机共享便携配置（严格排除单机硬件策略与同步服务开关）
@@ -169,10 +293,10 @@ final class WizardModel: ObservableObject {
         do {
             let data = try enc.encode(profile)
             try data.write(to: url, options: .atomic)
-            message = "已导出 \(profile.devices.count) 台设备、\(profile.lastUsedByDevice.count) 条记忆与 \(profile.savedSlotsByDevice.values.reduce(0) { $0 + $1.count }) 个槽位。"
+            setStatusMessage("已导出 \(profile.devices.count) 台设备、\(profile.lastUsedByDevice.count) 条记忆与 \(profile.savedSlotsByDevice.values.reduce(0) { $0 + $1.count }) 个槽位。")
             Log.info("导出便携配置成功：\(profile.devices.count) 台设备")
         } catch {
-            message = "导出失败：\(error.localizedDescription)"
+            setErrorMessage("导出失败：\(error.localizedDescription)")
         }
     }
 
@@ -184,24 +308,37 @@ final class WizardModel: ObservableObject {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        cancelPendingDebouncedSave()
+        onSaveFailed?()
         do {
             let data = try Data(contentsOf: url)
             let profile = try JSONDecoder().decode(PortableProfile.self, from: data)
-            var cfg = store.config
-            try cfg.applyPortableProfile(profile)
-            store.config = cfg
+            let cfg: AppConfig = try store.tryUpdate { current in
+                try current.applyPortableProfile(profile)
+                // 单次原子更新内同步清理已失效的 keepWarmDevice，避免拆分二次写盘导致部分提交
+                if let warm = current.keepWarmDevice, !warm.isEmpty {
+                    let stillValid = current.devices.contains {
+                        $0.name == warm && $0.shouldApplyStaticResolution
+                    }
+                    if !stillValid {
+                        current.keepWarmDevice = nil
+                    }
+                }
+                return current
+            }
             loading = true
             rows = cfg.devices
             rememberedByDevice = cfg.lastUsedByDevice ?? [:]
             slotsByDevice = cfg.savedSlotsByDevice ?? [:]
             quickSpecs = cfg.effectiveQuickSpecs
             loading = false
+            dirtyDeviceNames.removeAll()
             updateDefaultCollapse()
-            message = "已导入 \(cfg.devices.count) 台设备与 \((cfg.lastUsedByDevice ?? [:]).count) 条记忆（已自动去重并保留本机硬件与守护策略）。"
+            setStatusMessage("已导入 \(cfg.devices.count) 台设备与 \((cfg.lastUsedByDevice ?? [:]).count) 条记忆（已自动去重并保留本机硬件与守护策略）。")
             Log.info("导入便携配置成功：\(cfg.devices.count) 台设备")
             onSaved?()
         } catch {
-            message = "导入失败，请确认文件为有效的便携配置 JSON：\(error.localizedDescription)"
+            setErrorMessage("导入失败，请确认文件为有效的便携配置 JSON：\(error.localizedDescription)")
         }
     }
 
@@ -239,28 +376,67 @@ final class WizardModel: ObservableObject {
                     cfg.platform = d.platform
                     return cfg
                 }
+                self.cancelPendingDebouncedSave()
                 self.loading = true
                 self.rows = merged
                 self.loading = false
+                self.dirtyDeviceNames.removeAll()
                 self.updateDefaultCollapse()
-                self.message = "已从 UU远程 同步 \(found.count) 台设备（不含这台 Mac），并已自动保存。"
-                self.save()
+                if self.saveInternal(isDebounced: false, replaceAll: true) {
+                    self.setStatusMessage("已从 UU远程 同步 \(found.count) 台设备（不含这台 Mac），并已自动保存。")
+                }
             }
         }
     }
 
     private func scheduleSave() {
-        saveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.save() }
+        cancelPendingDebouncedSave()
+        let work = DispatchWorkItem { [weak self] in
+            self?.saveWork = nil
+            _ = self?.saveInternal(isDebounced: true, replaceAll: false)
+        }
         saveWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
     }
 
-    func save() {
-        saveWork?.cancel()
-        let validMerged = ConfigStore.mergeValidDevices(edited: rows, previous: store.config.devices)
-        store.config.devices = validMerged
+    @discardableResult
+    func save() -> Bool {
+        saveInternal(isDebounced: false, replaceAll: false)
+    }
+
+    @discardableResult
+    private func saveInternal(isDebounced: Bool, replaceAll: Bool) -> Bool {
+        cancelPendingDebouncedSave()
+        let editedRows = rows
+        let dirtyRows = currentDirtyRows()
+        var didChange = false
+        let saved = store.update { cfg in
+            if replaceAll {
+                didChange = cfg.applyEditedDevices(editedRows)
+            } else {
+                // 常规行编辑按脏行增量合并，绝不用窗口旧快照整表覆盖后台并发新增的设备
+                didChange = cfg.mergeEditedDeviceRows(dirtyRows)
+            }
+        }
+        guard saved else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 保存设备配置失败（已回滚）：\(detail)")
+            rollbackRowsFromStore()
+            setErrorMessage("保存设备配置失败（已恢复原配置）：\(detail)")
+            return false
+        }
+        if replaceAll {
+            dirtyDeviceNames.removeAll()
+        } else {
+            markCommittedDirtyRows(dirtyRows)
+        }
+        // 无实际写入的空防抖回调绝不覆盖已有失败提示，也不虚闪「已自动保存」
+        if isDebounced && !didChange {
+            return true
+        }
+        clearErrorMessageIfNeeded()
         onSaved?()
+        return true
     }
 }
 
@@ -520,7 +696,7 @@ struct WizardView: View {
             HStack(alignment: .center, spacing: 8) {
                 Text("为 UU远程 已登录设备指定虚拟屏分辨率").font(.title3.bold())
                 Spacer()
-                if savedHint {
+                if savedHint && !model.hasErrorMessage {
                     Label("已自动保存", systemImage: "checkmark.circle.fill")
                         .font(.caption)
                         .foregroundStyle(.green)
@@ -532,7 +708,11 @@ struct WizardView: View {
                 Button(model.refreshing ? "正在读取…" : "从 UU 刷新") { model.refreshFromUU() }
                     .disabled(model.refreshing)
             }
-            if let m = model.message { Text(m).font(.callout).foregroundStyle(.secondary) }
+            if let m = model.message {
+                Text(m)
+                    .font(.callout)
+                    .foregroundStyle(model.hasErrorMessage ? .red : .secondary)
+            }
             if !model.trusted {
                 Button("去授权…") { openPermissions?() }
             }

@@ -257,8 +257,6 @@ final class WizardModel: ObservableObject {
         }
     }
 
-    func load() { refreshFromUU() }
-
     func openUUMainWindow() {
         guard trusted else {
             message = "需要先完成授权，才能唤醒 UU远程 主界面。"
@@ -328,15 +326,6 @@ final class WizardModel: ObservableObject {
             let profile = try JSONDecoder().decode(PortableProfile.self, from: data)
             let cfg: AppConfig = try store.tryUpdate { current in
                 try current.applyPortableProfile(profile)
-                // 单次原子更新内同步清理已失效的 keepWarmDevice，避免拆分二次写盘导致部分提交
-                if let warm = current.keepWarmDevice, !warm.isEmpty {
-                    let stillValid = current.devices.contains {
-                        $0.name == warm && $0.shouldApplyStaticResolution
-                    }
-                    if !stillValid {
-                        current.keepWarmDevice = nil
-                    }
-                }
                 return current
             }
             loading = true
@@ -717,7 +706,6 @@ struct DeviceGroupHeader: View {
 struct WizardView: View {
     @ObservedObject var model: WizardModel
     var openPermissions: (() -> Void)?
-    var embedded = false
     var savedHint = false
 
     var body: some View {
@@ -858,7 +846,6 @@ struct WizardView: View {
             }
             .frame(minHeight: 220)
         }
-        .padding(embedded ? 18 : 20)
-        .frame(minWidth: embedded ? nil : 820, minHeight: embedded ? nil : 460)
+        .padding(18)
     }
 }

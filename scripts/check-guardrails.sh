@@ -8,6 +8,7 @@
 #   G6. 禁止在 UI 退出入口（StatusBarController / SettingsWindow / menuQuitCompletely）抢在 coordinator.shutdown 之前调用 WatchdogAgent.stopForSession()（d2ae0da 事故：退屏失败时安全网已被卸载）
 #   G7. 校验 clients/windows/uuyc-window-sync.ps1 的 PowerShell 5.1 关键不变量（UTF-8 BOM、显式 UTF-8 字节发送 JSON、Add-Type 重复执行保护、Expect100Continue=$false、排除 UURemoteServer）
 #   G8. 校验 WindowSyncHTTP Content-Length 使用 addingReportingOverflow 防整数溢出（9ca3bf2 事故：未认证 SIGTRAP 崩溃）
+#   G9. 架构去熵防回归：校验 SettingsPane 唯一定义于 Config.swift（禁止领域→UI 反向依赖与单测重复桩）、MarkerIO/isNoSuchFileError 唯一真相源、以及已清除死垫片不回流
 set -euo pipefail
 
 ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -215,6 +216,82 @@ if [[ -n "$G8_ERRS" ]]; then
   fail "G8 (HTTP overflow guard): $G8_ERRS"
 else
   pass "G8: WindowSyncHTTP.parseRequest 已包含 Content-Length 整数溢出防护"
+fi
+
+# G9: 架构边界与去熵防回归检查（唯一 SettingsPane 声明、MarkerIO/isNoSuchFileError 单一真相源、已删死垫片禁回流）
+G9_ERRS=$(python3 - "$ROOT" <<'PY'
+import os, re, sys
+root = sys.argv[1]
+errs = []
+
+def iter_swift(rel_dir):
+    base = os.path.join(root, rel_dir)
+    if not os.path.isdir(base):
+        return
+    for dp, _, files in os.walk(base):
+        for fn in sorted(files):
+            if fn.endswith(".swift"):
+                yield os.path.join(dp, fn)
+
+# 1. SettingsPane 必须唯一定义于 Sources/UUDisplay/Config.swift（防止 Coordinator -> SettingsWindow 反向依赖或 tests/ 重复桩）
+pane_decls = []
+for rel_dir in ("Sources/UUDisplay", "tests"):
+    for p in iter_swift(rel_dir):
+        text = open(p, encoding="utf-8").read()
+        for idx, line in enumerate(text.splitlines(), 1):
+            code = line.split("//", 1)[0]
+            if re.search(r'\benum\s+SettingsPane\b', code):
+                pane_decls.append(f"{os.path.relpath(p, root)}:{idx}")
+if pane_decls != ["Sources/UUDisplay/Config.swift:" + pane_decls[0].split(":")[1]] if pane_decls else True:
+    if len(pane_decls) != 1 or not pane_decls[0].startswith("Sources/UUDisplay/Config.swift:"):
+        errs.append(f"SettingsPane must be declared only in Sources/UUDisplay/Config.swift, found: {pane_decls}")
+
+# 2. 禁止重复定义 StrictMarkerLoadResult 或多处复制 isNoSuchFileError
+strict_marker_hits = []
+enoent_impls = []
+for p in iter_swift("Sources/UUDisplay"):
+    rel = os.path.relpath(p, root)
+    for idx, line in enumerate(open(p, encoding="utf-8"), 1):
+        code = line.split("//", 1)[0]
+        if re.search(r'\benum\s+StrictMarkerLoadResult\b', code):
+            strict_marker_hits.append(f"{rel}:{idx}")
+        if re.search(r'\bfunc\s+isNoSuchFileError\b', code):
+            enoent_impls.append(f"{rel}:{idx}")
+if strict_marker_hits:
+    errs.append(f"Duplicate StrictMarkerLoadResult found (use MarkerIO/MarkerLoadResult): {strict_marker_hits}")
+allowed_enoent = {"Sources/UUDisplay/Config.swift", "Sources/UUDisplay/PhysicalDisplays.swift"}
+bad_enoent = [x for x in enoent_impls if x.split(":")[0] not in allowed_enoent]
+if bad_enoent or len(enoent_impls) > 2:
+    errs.append(f"Unexpected duplicate isNoSuchFileError definitions: {enoent_impls}")
+
+# 3. 禁止已清除死垫片回流
+banned_patterns = [
+    ("Sources/UUDisplay/AboutWindow.swift", r'\bfunc\s+setUpDebugLabels\b', "AboutPage.setUpDebugLabels"),
+    ("Sources/UUDisplay/DisplayManager.swift", r'\bstatic\s+func\s+isVirtual\b', "DisplayManager.isVirtual"),
+    ("Sources/UUDisplay/DisplayManager.swift", r'\bstatic\s+func\s+onlineDisplays\b', "DisplayManager.onlineDisplays"),
+    ("Sources/UUDisplay/DisplayManager.swift", r'\bfunc\s+retryRecovery\b', "DisplayManager.retryRecovery"),
+    ("Sources/UUDisplay/Coordinator.swift", r'\bfunc\s+applySlot\b', "Coordinator.applySlot"),
+    ("Sources/UUDisplay/Coordinator.swift", r'\bfunc\s+retryRecovery\b', "Coordinator.retryRecovery"),
+    ("Sources/UUDisplay/PhysicalDisplays.swift", r'\bstatic\s+func\s+restoreIds\b', "PhysicalDisplays.restoreIds"),
+    ("Sources/UUDisplay/SetupWizard.swift", r'\bfunc\s+load\s*\(\s*\)', "WizardModel.load"),
+]
+for rel, pat, label in banned_patterns:
+    p = os.path.join(root, rel)
+    if not os.path.isfile(p):
+        continue
+    for idx, line in enumerate(open(p, encoding="utf-8"), 1):
+        code = line.split("//", 1)[0]
+        if re.search(pat, code):
+            errs.append(f"Deleted dead shim reintroduced ({label}) at {rel}:{idx}")
+
+for e in errs:
+    print(e)
+PY
+)
+if [[ -n "$G9_ERRS" ]]; then
+  fail "G9 (Architecture de-entropy): 检测到架构边界退化或死垫片回流：\n$G9_ERRS"
+else
+  pass "G9: 架构边界（SettingsPane 唯一域归属、MarkerIO 单一真相源）与已删死垫片防回流校验通过"
 fi
 
 if [[ "$FAIL" -ne 0 ]]; then

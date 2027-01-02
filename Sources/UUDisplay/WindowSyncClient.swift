@@ -1,7 +1,7 @@
 // macOS 控制端窗口尺寸上报客户端模式：
-// 用法：UUDisplay --sync-window-to <url> [--token-env <VAR> | --token-file <path>] [--device <name>] [--slot <name>] [--inset-top <px>] [--inset-bottom <px>] [--save] [--watch]
-// 通过 CGWindowListCopyWindowInfo 定位本机 UURemote 远控窗口几何区域，结合所在 NSScreen.backingScaleFactor
-// 扣除标题栏与可选工具栏 inset 计算精确物理像素；--watch 模式监听窗口变化，停稳 500ms 后自动 POST 上报。
+// 用法：UUDisplay --sync-window-to <url> [--token-env <VAR> | --token-file <path>] [--device <name>] [--slot <name>] [--titlebar-pt <pt>] [--inset-top <px>] [--inset-bottom <px>] [--save] [--watch]
+// 通过 CGWindowListCopyWindowInfo 定位本机 UURemote 远控窗口几何区域，优先读取 CGDisplayCopyDisplayMode 实时像素比
+//（不可用时回退 NSScreen.backingScaleFactor），扣除标题栏与可选工具栏 inset 计算精确物理像素；--watch 模式监听窗口变化，停稳 500ms 后自动 POST 上报。
 import AppKit
 import CoreGraphics
 import Foundation
@@ -194,34 +194,66 @@ enum WindowSyncClient {
         let detail: String?
     }
 
-    private final class SendFitState: @unchecked Sendable {
+    /// 单次落定（first-wins）的请求结果状态机，杜绝 completed 与 timedOut 同时为真
+    final class SendFitState: @unchecked Sendable {
+        enum PhaseKind: Equatable { case pending, completed, timedOut }
+
+        enum Phase {
+            case pending
+            case completed((ok: Bool, statusCode: Int, message: String))
+            case timedOut
+
+            var kind: PhaseKind {
+                switch self {
+                case .pending: return .pending
+                case .completed: return .completed
+                case .timedOut: return .timedOut
+                }
+            }
+        }
+
+        static let timeoutFallback: (ok: Bool, statusCode: Int, message: String) = (false, 0, "request timed out")
+
+        static func canTransition(from: PhaseKind, to: PhaseKind) -> Bool {
+            from == .pending && (to == .completed || to == .timedOut)
+        }
+
         private let lock = NSLock()
-        private var result: (ok: Bool, statusCode: Int, message: String) = (false, 0, "request timed out")
-        private var completed = false
-        private var timedOut = false
+        private var phase: Phase = .pending
+
+        var phaseKind: PhaseKind {
+            lock.lock(); defer { lock.unlock() }
+            return phase.kind
+        }
 
         func complete(with value: (ok: Bool, statusCode: Int, message: String)) {
             lock.lock()
-            if !timedOut {
-                result = value
-                completed = true
+            if Self.canTransition(from: phase.kind, to: .completed) {
+                phase = .completed(value)
             }
             lock.unlock()
         }
 
         func markTimedOut() -> (ok: Bool, statusCode: Int, message: String) {
             lock.lock()
-            timedOut = true
-            let out = completed ? result : (false, 0, "request timed out")
-            lock.unlock()
-            return out
+            defer { lock.unlock() }
+            if Self.canTransition(from: phase.kind, to: .timedOut) {
+                phase = .timedOut
+            }
+            return readLocked()
         }
 
         func readResult() -> (ok: Bool, statusCode: Int, message: String) {
             lock.lock()
-            let out = result
-            lock.unlock()
-            return out
+            defer { lock.unlock() }
+            return readLocked()
+        }
+
+        private func readLocked() -> (ok: Bool, statusCode: Int, message: String) {
+            switch phase {
+            case .completed(let value): return value
+            case .pending, .timedOut: return Self.timeoutFallback
+            }
         }
     }
 
@@ -289,7 +321,7 @@ enum WindowSyncClient {
 
     static func runCLI(args: [String]) -> Int32 {
         guard let opts = parseArgs(args) else {
-            fputs("用法：UUDisplay --sync-window-to <url> [--token-env <VAR> | --token-file <path>] [--device <name>] [--slot <name>] [--inset-top <px>] [--inset-bottom <px>] [--save] [--watch]\n", stderr)
+            fputs("用法：UUDisplay --sync-window-to <url> [--token-env <VAR> | --token-file <path>] [--device <name>] [--slot <name>] [--titlebar-pt <pt>] [--inset-top <px>] [--inset-bottom <px>] [--save] [--watch]\n", stderr)
             return 2
         }
         guard let url = endpointURL(base: opts.targetURL) else {

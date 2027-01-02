@@ -143,13 +143,10 @@ enum AboutPage {
         view.frame = NSRect(origin: .zero, size: view.fittingSize)
         view.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-        if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+        let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+        if let rep {
             view.cacheDisplay(in: view.bounds, to: rep)
             try? rep.representation(using: .png, properties: [:])?.write(to: url)
         }
-    }
-
-    static func setUpDebugLabels() {
-        // 已移除私有 AboutKit 依赖，保留入口兼容
     }
 }

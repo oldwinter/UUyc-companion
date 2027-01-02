@@ -160,10 +160,6 @@ enum Diagnostics {
         }
     }
 
-    static func iccProfileCount() -> Int {
-        iccProfileURLs().count
-    }
-
     private static func readLogTail(maxLines: Int = 20) -> [String] {
         guard let text = try? String(contentsOf: Log.fileURL, encoding: .utf8) else { return [] }
         return Array(text.split(separator: "\n", omittingEmptySubsequences: false).suffix(maxLines).map(String.init))
@@ -210,7 +206,7 @@ enum Diagnostics {
         lines.append("")
 
         lines.append("[当前在线显示器]")
-        let ids = DisplayManager.onlineDisplays()
+        let ids = PhysicalDisplays.onlineDisplays()
         if ids.isEmpty {
             lines.append("  (无在线显示器)")
         } else {
@@ -241,6 +237,9 @@ enum Diagnostics {
         lines.append("")
 
         lines.append("[残留标记与状态文件]")
+        if let loadErr = ConfigStore.shared.loadError {
+            lines.append("  ⚠️ config.json 加载异常：\(loadErr)")
+        }
         let pendingRecords = PhysicalDisplays.pendingRecords
         if let pendingRecords {
             let desc = pendingRecords.map { r in

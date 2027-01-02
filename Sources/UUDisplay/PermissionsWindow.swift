@@ -1,9 +1,7 @@
 // 权限设置窗口：用 PermissionFlow 引导授权（打开系统设置隐私页 + 拖拽授权悬浮面板），状态实时刷新
 import AppKit
 import PermissionFlow
-import ServiceManagement
 import SwiftUI
-import SystemSettingsKit
 
 final class PermissionsModel: ObservableObject {
     @Published var axGranted = UUReader.isTrusted
@@ -11,7 +9,7 @@ final class PermissionsModel: ObservableObject {
     var onAllGranted: (() -> Void)?
     private var timer: Timer?
 
-    // 看门狗改为在设置窗口「屏幕与兜底」中按需开启，这里只管辅助功能
+    // 看门狗改为在设置窗口「恢复兜底」中按需开启，这里只管辅助功能
     var allGranted: Bool { axGranted }
     static var allGranted: Bool { UUReader.isTrusted }
 
@@ -22,7 +20,10 @@ final class PermissionsModel: ObservableObject {
         timer = t
     }
 
-    func stop() { timer?.invalidate() }
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
 
     func refresh() {
         let before = allGranted
@@ -149,8 +150,6 @@ final class PermissionsWindowController {
             NotificationCenter.default.removeObserver(closeObserver)
         }
     }
-
-    var isVisible: Bool { window != nil }
 
     /// - Parameter autoClose: 全部授权后自动关闭（首次启动引导时使用）
     func show(autoClose: Bool = false, onDone: (() -> Void)? = nil) {

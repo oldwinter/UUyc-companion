@@ -268,6 +268,61 @@ enum Log { static func info(_ message: String) {} }
                      "poke() 绝不能清空仍在有效期内的纯 AX 缓存导致误断线")
         orderMonitor.stop()
 
-        print("PASS: blocked AX responsive + stale rejected + 1.6s slow-AX no-flap + adaptive polling, trust change, stop/drop generation guard & callback order")
+        // 用例 7：显式转换表 + 回归测试（权限撤销或 UU 退出前启动的在途 AX 读取绝不能触发幽灵连接或回调）
+        precondition(UUMonitor.canTransitionLifecycle(from: .stopped, to: .running))
+        precondition(UUMonitor.canTransitionLifecycle(from: .running, to: .stopped))
+        precondition(!UUMonitor.canTransitionLifecycle(from: .running, to: .running))
+        precondition(UUMonitor.canTransitionAXFlight(from: .idle, to: .inFlight))
+        precondition(UUMonitor.canTransitionAXFlight(from: .inFlight, to: .idle))
+        precondition(!UUMonitor.canTransitionAXFlight(from: .inFlight, to: .inFlight))
+
+        for mode in ["trustLoss", "uuExit"] {
+            let startSema = DispatchSemaphore(value: 0)
+            let releaseSema = DispatchSemaphore(value: 0)
+            var trustedFlag = true
+            var runningFlag = true
+            var ghostConnect = 0
+            var ghostCallbacks = 0
+            var startedOnce = false
+            let raceMonitor = UUMonitor(
+                trusted: { lock.lock(); defer { lock.unlock() }; return trustedFlag },
+                readControllers: {
+                    lock.lock()
+                    let first = !startedOnce
+                    startedOnce = true
+                    lock.unlock()
+                    if first {
+                        startSema.signal()
+                        _ = releaseSema.wait(timeout: .now() + 2.0)
+                        return ["GhostAfter\(mode)"]
+                    }
+                    return []
+                },
+                hasOverlay: { false },
+                isUURunning: { lock.lock(); defer { lock.unlock() }; return runningFlag },
+                tickInterval: 0.04,
+                cacheTTL: 0.25,
+                staleReadLimit: 2.0,
+                idleAXInterval: 0.08,
+                stableAXInterval: 0.08,
+                disconnectDebounce: 0.1
+            )
+            raceMonitor.onConnect = { ghostConnect += 1 }
+            raceMonitor.onControllersUpdate = { _ in ghostCallbacks += 1 }
+            raceMonitor.start()
+            precondition(startSema.wait(timeout: .now() + 1.0) == .success)
+            lock.lock()
+            if mode == "trustLoss" { trustedFlag = false } else { runningFlag = false }
+            lock.unlock()
+            // 等待至少一个 tick 观察到权限撤销或 UU 退出并递增 axReadGeneration
+            RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+            releaseSema.signal()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            precondition(ghostConnect == 0 && ghostCallbacks == 0 && !raceMonitor.connected && raceMonitor.currentController == nil,
+                         "\(mode) 前发起的在途 AX 读取绝不能触发幽灵连接或回调，connect=\(ghostConnect), cb=\(ghostCallbacks)")
+            raceMonitor.stop()
+        }
+
+        print("PASS: blocked AX responsive + stale rejected + 1.6s slow-AX no-flap + adaptive polling, trust change, stop/drop/trustLoss/uuExit generation guard, callback order & explicit transition tables")
     }
 }

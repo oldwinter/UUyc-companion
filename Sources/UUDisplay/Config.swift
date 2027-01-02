@@ -1,9 +1,12 @@
 // 设备类型、常见分辨率预设、按设备记忆、多槽位、便携导入导出与配置持久化
 import Foundation
 
-enum DeviceKind: String, Codable, CaseIterable, Identifiable {
+enum SettingsPane: String {
+    case controller, controlled, fallback
+}
+
+enum DeviceKind: String, Codable {
     case computer, tablet, phone
-    var id: String { rawValue }
     var label: String {
         switch self {
         case .computer: return "电脑"
@@ -1185,35 +1188,11 @@ struct AppConfig: Codable, Equatable {
                     errorCode: .deviceLimitReached,
                     errorMessage: "已保存槽位的设备数已达上限（最多 \(max) 台），无法保存「\(sName)」"
                 )
-            case .failure(.invalidSlotName(.tooLong(let max))):
-                return WindowFitSaveOutcome(
-                    ok: false, saved: false, device: devName, slotName: nil,
-                    errorCode: .slotNameTooLong,
-                    errorMessage: "槽位名称不能超过 \(max) 个字符"
-                )
-            case .failure(.invalidSlotName(.empty)):
-                return WindowFitSaveOutcome(
-                    ok: false, saved: false, device: devName, slotName: nil,
-                    errorCode: .invalidSlotName,
-                    errorMessage: "槽位名称无效"
-                )
-            case .failure(.invalidDeviceName(.tooLong(let max))):
-                return WindowFitSaveOutcome(
-                    ok: false, saved: false, device: nil, slotName: sName,
-                    errorCode: .deviceNameTooLong,
-                    errorMessage: "设备名称不能超过 \(max) 个字符"
-                )
-            case .failure(.invalidDeviceName(.empty)):
-                return WindowFitSaveOutcome(
-                    ok: false, saved: false, device: nil, slotName: sName,
-                    errorCode: .invalidDeviceName,
-                    errorMessage: "设备名称无效"
-                )
-            case .failure(.invalidSize):
+            case .failure:
                 return WindowFitSaveOutcome(
                     ok: false, saved: false, device: devName, slotName: sName,
                     errorCode: .invalidSize,
-                    errorMessage: "分辨率超出有效范围"
+                    errorMessage: "保存命名槽位失败"
                 )
             }
         }
@@ -1237,6 +1216,17 @@ struct AppConfig: Codable, Equatable {
             for: devName
         )
         return WindowFitSaveOutcome(ok: true, saved: recorded, remembered: recorded, device: devName, slotName: nil, errorCode: nil, errorMessage: nil)
+    }
+
+    /// 同步清理因设备列表变更/导入而失效的 keepWarmDevice，确保不留悬空引用
+    private mutating func pruneStaleKeepWarmDevice() {
+        guard let warm = keepWarmDevice, !warm.isEmpty else { return }
+        let stillValid = devices.contains {
+            $0.name == warm && $0.shouldApplyStaticResolution
+        }
+        if !stillValid {
+            keepWarmDevice = nil
+        }
     }
 
     /// 按行增量合并 UI 编辑过的脏设备行到最新 `devices` 中（绝不用窗口旧快照整表覆盖 `devices`）：
@@ -1266,13 +1256,8 @@ struct AppConfig: Codable, Equatable {
                 changed = true
             }
         }
-        if changed, let warm = keepWarmDevice, !warm.isEmpty {
-            let stillValid = devices.contains {
-                $0.name == warm && $0.shouldApplyStaticResolution
-            }
-            if !stillValid {
-                keepWarmDevice = nil
-            }
+        if changed {
+            pruneStaleKeepWarmDevice()
         }
         return changed
     }
@@ -1286,13 +1271,8 @@ struct AppConfig: Codable, Equatable {
             devices = merged
             changed = true
         }
-        if changed, let warm = keepWarmDevice, !warm.isEmpty {
-            let stillValid = devices.contains {
-                $0.name == warm && $0.shouldApplyStaticResolution
-            }
-            if !stillValid {
-                keepWarmDevice = nil
-            }
+        if changed {
+            pruneStaleKeepWarmDevice()
         }
         return changed
     }
@@ -1360,14 +1340,7 @@ struct AppConfig: Codable, Equatable {
         if !clean.customQuickSpecs.isEmpty {
             customQuickSpecs = clean.customQuickSpecs
         }
-        if let warm = keepWarmDevice, !warm.isEmpty {
-            let stillValid = devices.contains {
-                $0.name == warm && $0.shouldApplyStaticResolution
-            }
-            if !stillValid {
-                keepWarmDevice = nil
-            }
-        }
+        pruneStaleKeepWarmDevice()
     }
 }
 
@@ -1434,13 +1407,37 @@ enum DisplayResolutionResolver {
     }
 }
 
-/// 断线虚拟屏复用宽限期状态机（纯值类型，供 Coordinator 使用与单元测试）
+/// 断线虚拟屏复用宽限期状态机（显式枚举状态，从类型层面消除 active 与 retainedConfig/expiresAt 撕裂）
 struct DisconnectGraceState: Equatable {
-    private(set) var active = false
-    private(set) var startedAt: Date?
-    private(set) var expiresAt: Date?
-    private(set) var deviceName: String?
-    private(set) var retainedConfig: DeviceConfig?
+    enum PhaseKind: Equatable { case idle, awaitingReconnect }
+
+    enum Phase: Equatable {
+        case idle
+        case awaitingReconnect(deviceName: String?, config: DeviceConfig, expiresAt: Date)
+
+        var kind: PhaseKind {
+            switch self {
+            case .idle: return .idle
+            case .awaitingReconnect: return .awaitingReconnect
+            }
+        }
+    }
+
+    private(set) var phase: Phase = .idle
+
+    var active: Bool { phase != .idle }
+    var expiresAt: Date? {
+        if case .awaitingReconnect(_, _, let exp) = phase { return exp }
+        return nil
+    }
+    var deviceName: String? {
+        if case .awaitingReconnect(let name, _, _) = phase { return name }
+        return nil
+    }
+    var retainedConfig: DeviceConfig? {
+        if case .awaitingReconnect(_, let cfg, _) = phase { return cfg }
+        return nil
+    }
 
     enum ReconnectOutcome: Equatable {
         case none
@@ -1448,24 +1445,44 @@ struct DisconnectGraceState: Equatable {
         case cancelAndSwitch
     }
 
-    mutating func begin(deviceName: String?, config: DeviceConfig?, graceSeconds: Int, now: Date) -> Bool {
-        guard graceSeconds > 0, let config else {
-            cancel()
+    static func canTransition(from: PhaseKind, to: PhaseKind) -> Bool {
+        switch (from, to) {
+        case (.idle, .idle),
+             (.idle, .awaitingReconnect),
+             (.awaitingReconnect, .idle):
+            return true
+        default:
             return false
         }
-        active = true
-        startedAt = now
-        expiresAt = now.addingTimeInterval(TimeInterval(graceSeconds))
-        self.deviceName = deviceName
-        retainedConfig = config
+    }
+
+    private mutating func transition(to next: Phase) {
+        precondition(
+            Self.canTransition(from: phase.kind, to: next.kind),
+            "Invalid DisconnectGraceState transition: \(phase.kind) -> \(next.kind)"
+        )
+        phase = next
+    }
+
+    mutating func begin(deviceName: String?, config: DeviceConfig?, graceSeconds: Int, now: Date) -> Bool {
+        if phase != .idle {
+            transition(to: .idle)
+        }
+        guard graceSeconds > 0, let config else {
+            return false
+        }
+        transition(to: .awaitingReconnect(
+            deviceName: deviceName,
+            config: config,
+            expiresAt: now.addingTimeInterval(TimeInterval(graceSeconds))
+        ))
         return true
     }
 
     mutating func handleReconnect(resolvedConfig: DeviceConfig?) -> ReconnectOutcome {
-        guard active else { return .none }
-        let kept = retainedConfig
-        cancel()
-        if let kept, let target = resolvedConfig {
+        guard case .awaitingReconnect(_, let kept, _) = phase else { return .none }
+        transition(to: .idle)
+        if let target = resolvedConfig {
             let a = kept.effectivePixels
             let b = target.effectivePixels
             if a.width == b.width && a.height == b.height && kept.hiDPI == target.hiDPI {
@@ -1476,20 +1493,16 @@ struct DisconnectGraceState: Equatable {
     }
 
     mutating func checkExpired(now: Date) -> Bool {
-        guard active, let expiresAt else { return false }
-        if now >= expiresAt {
-            cancel()
+        guard case .awaitingReconnect(_, _, let exp) = phase else { return false }
+        if now >= exp {
+            transition(to: .idle)
             return true
         }
         return false
     }
 
     mutating func cancel() {
-        active = false
-        startedAt = nil
-        expiresAt = nil
-        deviceName = nil
-        retainedConfig = nil
+        transition(to: .idle)
     }
 }
 
@@ -1558,53 +1571,28 @@ final class ConfigStore {
     /// 非抛出原子更新：返回 true 表示成功（已落盘或无变更）；落盘失败时回滚内存状态、记录 `lastSaveError` 并明确返回 false。
     @discardableResult
     func update(_ mutate: (inout AppConfig) -> Void) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        _lastSaveError = nil
-        let previous = _config
-        var next = previous
-        mutate(&next)
-        if next != previous {
-            do {
-                try saveLocked(next)
-                _config = next
-                _lastSaveError = nil
-            } catch {
-                _config = previous
-                _lastSaveError = error.localizedDescription
-                return false
-            }
+        do {
+            try tryUpdate(mutate)
+            return true
+        } catch {
+            return false
         }
-        return true
     }
 
     /// 带条件返回值的原子更新：仅当 mutate 返回 true 且落盘成功（或无变更）时返回 true；
     /// 若落盘失败触发内存回滚，一律返回 false，绝不向调用方误报成功。
     @discardableResult
     func updateIf(_ mutate: (inout AppConfig) -> Bool) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        _lastSaveError = nil
-        let previous = _config
-        var next = previous
-        let ok = mutate(&next)
-        if next != previous {
-            do {
-                try saveLocked(next)
-                _config = next
-                _lastSaveError = nil
-            } catch {
-                _config = previous
-                _lastSaveError = error.localizedDescription
-                return false
-            }
+        do {
+            return try tryUpdate(mutate)
+        } catch {
+            return false
         }
-        return ok
     }
 
     var isConfigured: Bool { !config.devices.isEmpty }
 
-    private static func isNoSuchFileError(_ error: Error) -> Bool {
+    static func isNoSuchFileError(_ error: Error) -> Bool {
         let nsErr = error as NSError
         if nsErr.domain == NSCocoaErrorDomain &&
             (nsErr.code == NSFileNoSuchFileError || nsErr.code == NSFileReadNoSuchFileError) {
@@ -1634,8 +1622,10 @@ final class ConfigStore {
                     .appendingPathComponent("\(url.lastPathComponent).corrupt.\(ts)")
                 if (try? FileManager.default.copyItem(at: url, to: backup)) != nil {
                     self._corruptBackupURL = backup
+                    self._loadError = "配置文件解析失败（已备份至 \(backup.lastPathComponent)）：\(error.localizedDescription)"
+                } else {
+                    self._loadError = "配置文件解析失败（尝试备份至 \(backup.lastPathComponent) 失败）：\(error.localizedDescription)"
                 }
-                self._loadError = "配置文件解析失败（已备份至 \(backup.lastPathComponent)）：\(error.localizedDescription)"
                 self._config = AppConfig()
             }
         } catch where ConfigStore.isNoSuchFileError(error) {

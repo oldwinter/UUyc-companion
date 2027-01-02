@@ -1488,6 +1488,90 @@ private func makeIsolatedDisplayManager(
             precondition(!UUPowerAssertion.hasUUDisplayAssertion(in: otherAssertDict))
         }
 
-        print("PASS: PhysicalDisplays host-mode, built-in protection, legacy offline 1001 guard, batch/single verify, disable rollback, async recoverIfNeeded, BuiltInBrightness asleep/corrupt/rollback/IO-check, DisplayManager steady-drop/in-place/wedged/sleep-pause/retiring-drain/bounded-retry/allowBuiltIn-restore/manual recovery, DisplaySleepGuard race & clearResidualMarkers protection")
+        // 26. 显式状态机转换表校验（RetryGate / VersionedRetryGate / ManagerMode / ActiveVirtualDisplay.Phase / MarkerIO）
+        do {
+            // 26a. RetryGate: wakeResetsExhausted=true（物理屏恢复 / 禁屏）vs wakeResetsExhausted=false（布局还原）
+            precondition(DisplayManager.RetryGate.canTransition(from: .ready(failures: 0), to: .ready(failures: 1), maxRetries: 3, wakeResetsExhausted: true))
+            precondition(!DisplayManager.RetryGate.canTransition(from: .ready(failures: 0), to: .ready(failures: 2), maxRetries: 3, wakeResetsExhausted: true),
+                         "RetryGate 禁止跳过失败计数直接从 0 跳到 2")
+            precondition(!DisplayManager.RetryGate.canTransition(from: .ready(failures: 0), to: .exhausted, maxRetries: 3, wakeResetsExhausted: true),
+                         "maxRetries=3 时禁止从 0 次失败直接跳至 exhausted")
+            precondition(DisplayManager.RetryGate.canTransition(from: .ready(failures: 2), to: .exhausted, maxRetries: 3, wakeResetsExhausted: true))
+            precondition(!DisplayManager.RetryGate.canTransition(from: .exhausted, to: .ready(failures: 1), maxRetries: 3, wakeResetsExhausted: true),
+                         "exhausted 只能归零重置为 ready(0)")
+            precondition(!DisplayManager.RetryGate.canTransition(from: .ready(failures: 1), to: .sleeping(priorFailures: 2), maxRetries: 3, wakeResetsExhausted: false),
+                         "sleeping 必须保留当前 priorFailures")
+
+            var wakeableGate = DisplayManager.RetryGate(maxRetries: 3, wakeResetsExhausted: true)
+            precondition(!wakeableGate.recordFailure() && !wakeableGate.recordFailure() && wakeableGate.recordFailure())
+            precondition(wakeableGate.isExhausted && !wakeableGate.canAttempt && wakeableGate.failureCount == 3)
+            wakeableGate.onWake()
+            precondition(wakeableGate.canAttempt && wakeableGate.failureCount == 0 && !wakeableGate.isExhausted)
+
+            var stickyGate = DisplayManager.RetryGate(maxRetries: 3, wakeResetsExhausted: false)
+            precondition(!stickyGate.recordFailure())
+            stickyGate.pauseForSleep()
+            precondition(stickyGate.isSleeping && !stickyGate.canAttempt && stickyGate.failureCount == 1)
+            stickyGate.onWake()
+            precondition(!stickyGate.isSleeping && stickyGate.canAttempt && stickyGate.failureCount == 1,
+                         "wakeResetsExhausted=false 时唤醒只解除 sleeping 并保留 priorFailures")
+            precondition(!stickyGate.recordFailure() && stickyGate.recordFailure() && stickyGate.isExhausted)
+            stickyGate.onWake()
+            precondition(stickyGate.isExhausted, "wakeResetsExhausted=false 时唤醒绝不清除 exhausted")
+            stickyGate.reset()
+            precondition(stickyGate.canAttempt && stickyGate.failureCount == 0)
+
+            // 26b. VersionedRetryGate: 过期代际回调绝不覆盖新代际状态
+            var vGate = DisplayManager.VersionedRetryGate(maxRetries: 1, wakeResetsExhausted: true)
+            let gen1 = vGate.beginAttempt()
+            let gen2 = vGate.beginAttempt()
+            precondition(gen2 != gen1)
+            vGate.complete(generation: gen1, succeeded: false)
+            precondition(vGate.canAttempt && !vGate.isExhausted, "过期代际失败回调必须被忽略")
+            vGate.complete(generation: gen2, succeeded: false)
+            precondition(vGate.isExhausted && !vGate.canAttempt)
+            vGate.invalidateAndReset()
+            precondition(vGate.canAttempt && !vGate.isExhausted)
+
+            // 26c. ManagerMode: 禁止非法跨态迁移（如 normal -> wedged(true) / recovering -> wedged(false)）
+            precondition(DisplayManager.ManagerMode.canTransition(from: .normal, to: .recovering))
+            precondition(DisplayManager.ManagerMode.canTransition(from: .normal, to: .wedged(resumeRecovering: false)))
+            precondition(!DisplayManager.ManagerMode.canTransition(from: .normal, to: .wedged(resumeRecovering: true)))
+            precondition(DisplayManager.ManagerMode.canTransition(from: .recovering, to: .wedged(resumeRecovering: true)))
+            precondition(!DisplayManager.ManagerMode.canTransition(from: .recovering, to: .wedged(resumeRecovering: false)))
+            precondition(DisplayManager.ManagerMode.canTransition(from: .wedged(resumeRecovering: true), to: .recovering))
+            precondition(!DisplayManager.ManagerMode.canTransition(from: .wedged(resumeRecovering: false), to: .recovering))
+
+            // 26d. ActiveVirtualDisplay.Phase: 仅允许单步递增等待、上线与上线后掉线复核
+            precondition(DisplayManager.ActiveVirtualDisplay.Phase.canTransition(from: .awaitingInitialOnline(tries: 0), to: .awaitingInitialOnline(tries: 1)))
+            precondition(!DisplayManager.ActiveVirtualDisplay.Phase.canTransition(from: .awaitingInitialOnline(tries: 0), to: .awaitingInitialOnline(tries: 2)))
+            precondition(DisplayManager.ActiveVirtualDisplay.Phase.canTransition(from: .awaitingInitialOnline(tries: 5), to: .online))
+            precondition(!DisplayManager.ActiveVirtualDisplay.Phase.canTransition(from: .online, to: .awaitingInitialOnline(tries: 0)),
+                         "上线后的虚拟屏绝不能退回 awaitingInitialOnline")
+            precondition(DisplayManager.ActiveVirtualDisplay.Phase.canTransition(from: .online, to: .missingAfterOnline(tries: 1)))
+            precondition(DisplayManager.ActiveVirtualDisplay.Phase.canTransition(from: .missingAfterOnline(tries: 1), to: .online))
+            var avd = DisplayManager.ActiveVirtualDisplay(handle: FakeVirtualDisplay(displayID: 9999), config: testCfg, maxSize: (6144, 6144))
+            precondition(!avd.hasEverBeenOnline)
+            for _ in 0..<20 { precondition(!avd.recordOnlineWaitTick()) }
+            precondition(avd.recordOnlineWaitTick(), "第 21 次等待 tick 应判定 5 秒超时")
+            avd.markOnline()
+            precondition(avd.hasEverBeenOnline && avd.phase == .online)
+            precondition(!avd.recordOnlineWaitTick() && avd.phase == .missingAfterOnline(tries: 1) && avd.hasEverBeenOnline)
+
+            // 26e. MarkerIO 统一缺失/写入/损坏/删除契约
+            let markerURL = tempDir.appendingPathComponent("marker-io-test.json")
+            let missingRes: MarkerLoadResult<[Int]> = MarkerIO.loadStrict(from: markerURL) { try? JSONDecoder().decode([Int].self, from: $0) }
+            if case .missing = missingRes {} else { preconditionFailure("缺失文件必须返回 .missing") }
+            precondition(MarkerIO.saveRecordsOrRemove([1, 2], to: markerURL))
+            let loadedRes: MarkerLoadResult<[Int]> = MarkerIO.loadStrict(from: markerURL) { try? JSONDecoder().decode([Int].self, from: $0) }
+            if case .loaded(let arr) = loadedRes, arr == [1, 2] {} else { preconditionFailure("写入后应可读回 [1, 2]") }
+            try! Data("{broken".utf8).write(to: markerURL)
+            let corruptRes: MarkerLoadResult<[Int]> = MarkerIO.loadStrict(from: markerURL) { try? JSONDecoder().decode([Int].self, from: $0) }
+            if case .failed = corruptRes {} else { preconditionFailure("损坏文件必须返回 .failed") }
+            precondition(MarkerIO.saveRecordsOrRemove([Int](), to: markerURL))
+            precondition(!FileManager.default.fileExists(atPath: markerURL.path))
+        }
+
+        print("PASS: PhysicalDisplays host-mode, built-in protection, legacy offline 1001 guard, batch/single verify, disable rollback, async recoverIfNeeded, BuiltInBrightness asleep/corrupt/rollback/IO-check, DisplayManager steady-drop/in-place/wedged/sleep-pause/retiring-drain/bounded-retry/allowBuiltIn-restore/manual recovery, DisplaySleepGuard race, clearResidualMarkers protection & explicit DisplayManager/MarkerIO state machines")
     }
 }

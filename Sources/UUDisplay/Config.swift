@@ -1607,7 +1607,7 @@ final class ConfigStore {
 
     var isConfigured: Bool { !config.devices.isEmpty }
 
-    private static func isNoSuchFileError(_ error: Error) -> Bool {
+    static func isNoSuchFileError(_ error: Error) -> Bool {
         let nsErr = error as NSError
         if nsErr.domain == NSCocoaErrorDomain &&
             (nsErr.code == NSFileNoSuchFileError || nsErr.code == NSFileReadNoSuchFileError) {

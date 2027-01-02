@@ -162,28 +162,16 @@ enum BuiltInBrightnessController {
         pendingRecords(from: markerURL)
     }
 
-    private enum StrictMarkerLoadResult {
-        case missing
-        case loaded([DimmedBuiltInRecord])
-        case failed(String)
-    }
-
-    private static func loadRecordsStrict(from url: URL) -> StrictMarkerLoadResult {
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch where PhysicalDisplays.isNoSuchFileError(error) {
-            return .missing
-        } catch {
-            return .failed("读取 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
+    private static func loadRecordsStrict(from url: URL) -> MarkerLoadResult<[DimmedBuiltInRecord]> {
+        MarkerIO.loadStrict(from: url) { data in
+            if let list = try? JSONDecoder().decode([DimmedBuiltInRecord].self, from: data) {
+                return list
+            }
+            if let single = try? JSONDecoder().decode(DimmedBuiltInRecord.self, from: data) {
+                return [single]
+            }
+            return nil
         }
-        if let list = try? JSONDecoder().decode([DimmedBuiltInRecord].self, from: data) {
-            return .loaded(list)
-        }
-        if let single = try? JSONDecoder().decode(DimmedBuiltInRecord.self, from: data) {
-            return .loaded([single])
-        }
-        return .failed("解析 \(url.lastPathComponent) 失败（文件内容异常）")
     }
 
     /// 磁盘是否存在任何内建屏暗屏标记（或因 EACCES/解析异常无法确认已清空）
@@ -207,40 +195,11 @@ enum BuiltInBrightnessController {
 
     @discardableResult
     static func clearMarker(at url: URL = markerURL) -> Bool {
-        do {
-            try FileManager.default.removeItem(at: url)
-            return true
-        } catch where PhysicalDisplays.isNoSuchFileError(error) {
-            return true
-        } catch {
-            Log.info("❌ 清理 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
-            return false
-        }
+        MarkerIO.removeStrict(at: url)
     }
 
     private static func saveRecords(_ records: [DimmedBuiltInRecord], to url: URL) -> Bool {
-        if records.isEmpty {
-            do {
-                try FileManager.default.removeItem(at: url)
-                return true
-            } catch where PhysicalDisplays.isNoSuchFileError(error) {
-                return true
-            } catch {
-                Log.info("❌ 清理 dimmed-builtin.json 失败：\(error.localizedDescription)")
-                return false
-            }
-        }
-        do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let enc = JSONEncoder()
-            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try enc.encode(records)
-            try data.write(to: url, options: .atomic)
-            return true
-        } catch {
-            Log.info("❌ 写入 dimmed-builtin.json 失败：\(error.localizedDescription)")
-            return false
-        }
+        MarkerIO.saveRecordsOrRemove(records, to: url)
     }
 
     // MARK: - 暗屏与还原状态机

@@ -92,6 +92,74 @@ struct HostDisplayProfile: Equatable {
     }
 }
 
+/// 严格标记文件读写结果：区分缺失（ENOENT）、成功解码与 I/O/解析失败（EACCES/损坏）
+enum MarkerLoadResult<Value> {
+    case missing
+    case loaded(Value)
+    case failed(String)
+}
+
+/// 统一的恢复标记文件原子持久化与严格读写辅助（供 disabled-displays.json / dimmed-builtin.json / session.json 共用）
+enum MarkerIO {
+    static func isNoSuchFileError(_ error: Error) -> Bool {
+        ConfigStore.isNoSuchFileError(error)
+    }
+
+    static func loadStrict<Value>(
+        from url: URL,
+        decode: (Data) -> Value?
+    ) -> MarkerLoadResult<Value> {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch where isNoSuchFileError(error) {
+            return .missing
+        } catch {
+            return .failed("读取 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
+        }
+        guard let value = decode(data) else {
+            return .failed("解析 \(url.lastPathComponent) 失败（文件内容异常）")
+        }
+        return .loaded(value)
+    }
+
+    @discardableResult
+    static func removeStrict(at url: URL) -> Bool {
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch where isNoSuchFileError(error) {
+            return true
+        } catch {
+            Log.info("❌ 清理 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    @discardableResult
+    static func writeJSONAtomic<Value: Encodable>(_ value: Value, to url: URL) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try enc.encode(value)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            Log.info("❌ 写入 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    @discardableResult
+    static func saveRecordsOrRemove<Record: Encodable>(_ records: [Record], to url: URL) -> Bool {
+        if records.isEmpty {
+            return removeStrict(at: url)
+        }
+        return writeJSONAtomic(records, to: url)
+    }
+}
+
 /// 持久化到 disabled-displays.json 的结构化记录（完全向后兼容旧版 [UInt32] 解码）
 struct DisabledDisplayRecord: Codable, Equatable, Hashable {
     var id: CGDirectDisplayID
@@ -275,49 +343,36 @@ enum PhysicalDisplays {
     static var builtInRecoveryAlerts: [DisabledDisplayRecord] { builtInRecoveryAlerts(from: markerURL) }
     static var hasBuiltInRecoveryAlert: Bool { !builtInRecoveryAlerts.isEmpty }
 
-    private enum StrictMarkerLoadResult {
-        case missing
-        case loaded([DisabledDisplayRecord])
-        case failed(String)
-    }
-
     private static func loadRecordsStrict(
         from url: URL,
         isOnlineLookup: (CGDirectDisplayID) -> Bool = { CGDisplayIsOnline($0) != 0 },
         isBuiltInLookup: (CGDirectDisplayID) -> Bool = { isBuiltIn($0) },
         vendorLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayVendorNumber($0) },
         modelLookup: (CGDirectDisplayID) -> UInt32 = { CGDisplayModelNumber($0) }
-    ) -> StrictMarkerLoadResult {
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch where isNoSuchFileError(error) {
-            return .missing
-        } catch {
-            return .failed("读取 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
-        }
-        if let records = try? JSONDecoder().decode([DisabledDisplayRecord].self, from: data) {
-            return .loaded(records)
-        }
-        // 向后兼容旧版 [UInt32] 数组格式：
-        // 若目标 ID 已离线，CGDisplayIsBuiltin(离线ID) 会返回 false，绝不能误信任其为非内建屏，保守标记 identityUnknown=true
-        if let legacyIDs = try? JSONDecoder().decode([CGDirectDisplayID].self, from: data) {
-            let migrated = legacyIDs.map { id in
-                let online = isOnlineLookup(id)
-                let builtIn = isBuiltInLookup(id)
-                let unknown = !online && !builtIn
-                return DisabledDisplayRecord(
-                    id: id,
-                    isBuiltIn: builtIn,
-                    vendor: vendorLookup(id),
-                    model: modelLookup(id),
-                    recoveryRequired: nil,
-                    identityUnknown: unknown ? true : nil
-                )
+    ) -> MarkerLoadResult<[DisabledDisplayRecord]> {
+        MarkerIO.loadStrict(from: url) { data in
+            if let records = try? JSONDecoder().decode([DisabledDisplayRecord].self, from: data) {
+                return records
             }
-            return .loaded(migrated)
+            // 向后兼容旧版 [UInt32] 数组格式：
+            // 若目标 ID 已离线，CGDisplayIsBuiltin(离线ID) 会返回 false，绝不能误信任其为非内建屏，保守标记 identityUnknown=true
+            if let legacyIDs = try? JSONDecoder().decode([CGDirectDisplayID].self, from: data) {
+                return legacyIDs.map { id in
+                    let online = isOnlineLookup(id)
+                    let builtIn = isBuiltInLookup(id)
+                    let unknown = !online && !builtIn
+                    return DisabledDisplayRecord(
+                        id: id,
+                        isBuiltIn: builtIn,
+                        vendor: vendorLookup(id),
+                        model: modelLookup(id),
+                        recoveryRequired: nil,
+                        identityUnknown: unknown ? true : nil
+                    )
+                }
+            }
+            return nil
         }
-        return .failed("解析 \(url.lastPathComponent) 失败（文件内容异常）")
     }
 
     static func pendingRecords(
@@ -360,33 +415,14 @@ enum PhysicalDisplays {
         (pendingRecords(from: url) ?? []).filter { $0.requiresBuiltInGuard && $0.isRecoveryRequired }
     }
 
-    /// 严格区分文件确实不存在（ENOENT）与无权限（EACCES）/其他 I/O 错误，避免父目录 0000 时误判文件缺失
-    static func isNoSuchFileError(_ error: Error) -> Bool {
-        let nsErr = error as NSError
-        if nsErr.domain == NSCocoaErrorDomain &&
-            (nsErr.code == NSFileNoSuchFileError || nsErr.code == NSFileReadNoSuchFileError) {
-            return true
-        }
-        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT) {
-            return true
-        }
-        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError {
-            return underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOENT)
-        }
-        return false
-    }
-
     @discardableResult
     static func clearMarker(at url: URL = markerURL) -> Bool {
-        do {
-            try FileManager.default.removeItem(at: url)
-            return true
-        } catch where isNoSuchFileError(error) {
-            return true
-        } catch {
-            Log.info("❌ 清理 \(url.lastPathComponent) 失败：\(error.localizedDescription)")
-            return false
-        }
+        MarkerIO.removeStrict(at: url)
+    }
+
+    private enum AlertFilePayload {
+        case structured([DisabledDisplayRecord])
+        case legacyIDs
     }
 
     /// 仅清理已确认恢复的内建屏/未知离线屏告警（保留仍待恢复的普通物理屏记录）。
@@ -394,16 +430,25 @@ enum PhysicalDisplays {
     /// 读取或解析标记文件失败时绝不删文件，避免丢失可能共存的其他物理屏待恢复记录。
     @discardableResult
     static func clearBuiltInRecoveryAlerts(at url: URL = markerURL) -> Bool {
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch where isNoSuchFileError(error) {
-            return true
-        } catch {
-            Log.info("❌ 读取 \(url.lastPathComponent) 失败，拒绝删除以防丢失其他待恢复记录：\(error.localizedDescription)")
-            return false
+        let loaded: MarkerLoadResult<AlertFilePayload> = MarkerIO.loadStrict(from: url) { data in
+            if let records = try? JSONDecoder().decode([DisabledDisplayRecord].self, from: data) {
+                return .structured(records)
+            }
+            // 旧版 [UInt32] 数组格式不含内建屏告警标记，保留原文件供物理屏恢复流程处理
+            if (try? JSONDecoder().decode([CGDirectDisplayID].self, from: data)) != nil {
+                return .legacyIDs
+            }
+            return nil
         }
-        if let records = try? JSONDecoder().decode([DisabledDisplayRecord].self, from: data) {
+        switch loaded {
+        case .missing:
+            return true
+        case .failed(let detail):
+            Log.info("⚠️ \(detail)，拒绝删除以防丢失其他待恢复记录")
+            return false
+        case .loaded(.legacyIDs):
+            return true
+        case .loaded(.structured(let records)):
             if records.isEmpty {
                 return saveRecords([], to: url)
             }
@@ -413,38 +458,11 @@ enum PhysicalDisplays {
             }
             return saveRecords(kept, to: url)
         }
-        // 旧版 [UInt32] 数组格式不含内建屏告警标记，保留原文件供物理屏恢复流程处理
-        if (try? JSONDecoder().decode([CGDirectDisplayID].self, from: data)) != nil {
-            return true
-        }
-        Log.info("⚠️ 解析 \(url.lastPathComponent) 失败，无法确认内容为空或无混合待恢复记录，拒绝删除该文件")
-        return false
     }
 
     @discardableResult
     private static func saveRecords(_ records: [DisabledDisplayRecord], to url: URL) -> Bool {
-        if records.isEmpty {
-            do {
-                try FileManager.default.removeItem(at: url)
-                return true
-            } catch where isNoSuchFileError(error) {
-                return true
-            } catch {
-                Log.info("❌ 清理 disabled-displays.json 失败：\(error.localizedDescription)")
-                return false
-            }
-        }
-        do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let enc = JSONEncoder()
-            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try enc.encode(records)
-            try data.write(to: url, options: .atomic)
-            return true
-        } catch {
-            Log.info("❌ 写入 disabled-displays.json 失败：\(error.localizedDescription)")
-            return false
-        }
+        MarkerIO.saveRecordsOrRemove(records, to: url)
     }
 
     /// 先记账再禁用。自动过滤虚拟屏与无头占位屏；allowBuiltIn=false 时默认跳过内建屏；标记不可读/损坏时 fail-closed 不覆写；

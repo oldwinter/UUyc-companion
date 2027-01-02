@@ -211,27 +211,20 @@ enum Diagnostics {
             lines.append("  (无在线显示器)")
         } else {
             for id in ids {
-                let active = CGDisplayIsActive(id) != 0 ? "active" : "inactive"
-                let asleep = CGDisplayIsAsleep(id) != 0 ? ", asleep" : ""
-                let builtin = CGDisplayIsBuiltin(id) != 0 ? ", builtin" : ""
-                let mainTag = CGDisplayIsMain(id) != 0 ? ", main" : ""
-                let vendor = String(format: "0x%04X", CGDisplayVendorNumber(id))
-                let model = String(format: "0x%04X", CGDisplayModelNumber(id))
-                let serial = String(format: "0x%08X", CGDisplaySerialNumber(id))
-                let pxW = CGDisplayPixelsWide(id)
-                let pxH = CGDisplayPixelsHigh(id)
-                let bounds = CGDisplayBounds(id)
-                let tag: String
-                if PhysicalDisplays.isVirtual(id) {
-                    tag = "虚拟屏"
-                } else if PhysicalDisplays.isHeadlessPlaceholder(id) {
-                    tag = "macOS 无头占位屏（不纳入禁用）"
-                } else if PhysicalDisplays.isBuiltIn(id) {
-                    tag = "MacBook 内建屏"
+                if let snap = PhysicalDisplays.liveDisplaySnapshot(for: id, includeAvailableModes: true) {
+                    let active = snap.isActive ? "active" : "inactive"
+                    let asleep = snap.isAsleep ? ", asleep" : ""
+                    let builtin = snap.isBuiltIn ? ", builtin" : ""
+                    let mainTag = snap.isMain ? ", main" : ""
+                    let vendor = String(format: "0x%04X", snap.vendor)
+                    let model = String(format: "0x%04X", snap.model)
+                    let serial = String(format: "0x%08X", snap.serial)
+                    let hiDPIModeHint = snap.availableHiDPIModeCount.map { $0 > 0 ? " hiDPIModes=\($0)" : "" } ?? ""
+                    lines.append("  #\(snap.displayID) [\(snap.displayKindTag)] \(snap.diagnosticSummary) \(active)\(mainTag)\(asleep)\(builtin) vendor=\(vendor) model=\(model) serial=\(serial)\(hiDPIModeHint)")
                 } else {
-                    tag = "外接物理屏"
+                    let active = CGDisplayIsActive(id) != 0 ? "active" : "inactive"
+                    lines.append("  #\(id) [未知模式] \(active)")
                 }
-                lines.append("  #\(id) [\(tag)] \(pxW)×\(pxH)px (logical \(Int(bounds.width))×\(Int(bounds.height))) \(active)\(mainTag)\(asleep)\(builtin) vendor=\(vendor) model=\(model) serial=\(serial)")
             }
         }
         lines.append("")

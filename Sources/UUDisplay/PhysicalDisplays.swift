@@ -44,6 +44,96 @@ struct DisplayDescriptor: Equatable, Hashable {
     let model: UInt32
 }
 
+/// 实时显示器模式快照（纯只读查询；基于 CGDisplayCopyDisplayMode，准确区分物理渲染像素与逻辑显示大小）
+struct LiveDisplaySnapshot: Equatable, Hashable {
+    let displayID: CGDirectDisplayID
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let logicalWidth: Int
+    let logicalHeight: Int
+    let refreshRate: Double
+    let isMain: Bool
+    let isActive: Bool
+    let isAsleep: Bool
+    let isVirtual: Bool
+    let isBuiltIn: Bool
+    let isHeadlessPlaceholder: Bool
+    let vendor: UInt32
+    let model: UInt32
+    let serial: UInt32
+    /// 可选枚举到的该显示器可用 HiDPI 模式数（仅按需采集）
+    let availableHiDPIModeCount: Int?
+
+    var scaleFactor: Double {
+        guard logicalWidth > 0 else { return 1.0 }
+        return Double(pixelWidth) / Double(logicalWidth)
+    }
+
+    var isHiDPI: Bool {
+        pixelWidth > logicalWidth || pixelHeight > logicalHeight
+    }
+
+    var scaleBadge: String {
+        if isHiDPI {
+            let rounded = (scaleFactor * 10).rounded() / 10
+            if abs(rounded - 2.0) < 0.05 {
+                return "2x 高清"
+            }
+            return String(format: "%.1fx 高清", rounded)
+        }
+        return "1x 标准"
+    }
+
+    /// 统一可读摘要：
+    /// - 2x 高清：`显示 1920×1080 · 2x 高清 (3840×2160)`
+    /// - 1x 标准：`显示 1920×1080 · 1x 标准`
+    var displaySummary: String {
+        if isHiDPI {
+            return "显示 \(logicalWidth)×\(logicalHeight) · \(scaleBadge) (\(pixelWidth)×\(pixelHeight))"
+        }
+        return "显示 \(logicalWidth)×\(logicalHeight) · 1x 标准"
+    }
+
+    var refreshRateText: String? {
+        guard refreshRate > 0 else { return nil }
+        let rounded = refreshRate.rounded()
+        if abs(refreshRate - rounded) < 0.05 {
+            return "\(Int(rounded))Hz"
+        }
+        return String(format: "%.2fHz", refreshRate)
+    }
+
+    /// 用于诊断报告的单行真实渲染/逻辑/倍率描述
+    var diagnosticSummary: String {
+        let hz = refreshRateText.map { " @ \($0)" } ?? ""
+        if isHiDPI {
+            return "渲染 \(pixelWidth)×\(pixelHeight)px · 逻辑 \(logicalWidth)×\(logicalHeight) (\(scaleBadge)\(hz))"
+        }
+        return "渲染 \(pixelWidth)×\(pixelHeight)px · 逻辑 \(logicalWidth)×\(logicalHeight) (1x\(hz))"
+    }
+
+    /// 当前 1x 逻辑显示大小是否可在合法像素范围内安全升级为 2x HiDPI
+    var canUpgradeTo2xHiDPI: Bool {
+        guard !isHiDPI, logicalWidth > 0, logicalHeight > 0 else { return false }
+        let targetW = logicalWidth * 2
+        let targetH = logicalHeight * 2
+        return DeviceConfig.validSize.contains(targetW) && DeviceConfig.validSize.contains(targetH)
+    }
+
+    /// 当前 1x 逻辑显示大小升级为 2x HiDPI 后的目标物理像素
+    var upgraded2xPixels: (width: Int, height: Int)? {
+        guard canUpgradeTo2xHiDPI else { return nil }
+        return ((logicalWidth * 2) & ~1, (logicalHeight * 2) & ~1)
+    }
+
+    var displayKindTag: String {
+        if isVirtual { return "虚拟屏" }
+        if isHeadlessPlaceholder { return "macOS 无头占位屏（不纳入禁用）" }
+        if isBuiltIn { return "MacBook 内建屏" }
+        return "外接物理屏"
+    }
+}
+
 enum HostDisplayFormFactor: String, Codable, Equatable {
     case laptopWithBuiltIn
     case externalPhysicalHost
@@ -285,6 +375,79 @@ enum PhysicalDisplays {
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
         return Array(ids.prefix(Int(count)))
+    }
+
+    /// 纯只读采集单块显示器的真实渲染像素、逻辑显示大小、HiDPI 状态与刷新率（基于 CGDisplayCopyDisplayMode，绝不误用 CGDisplayPixelsWide）
+    static func liveDisplaySnapshot(for id: CGDirectDisplayID, includeAvailableModes: Bool = false) -> LiveDisplaySnapshot? {
+        let bounds = CGDisplayBounds(id)
+        let mode = CGDisplayCopyDisplayMode(id)
+        let logicalW = mode?.width ?? Int(bounds.width.rounded())
+        let logicalH = mode?.height ?? Int(bounds.height.rounded())
+        let pixelW = mode?.pixelWidth ?? logicalW
+        let pixelH = mode?.pixelHeight ?? logicalH
+        guard logicalW > 0, logicalH > 0, pixelW > 0, pixelH > 0 else { return nil }
+
+        let hiDPICount: Int?
+        if includeAvailableModes {
+            let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+            if let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] {
+                var distinctHiDPI = Set<String>()
+                for m in modes where m.isUsableForDesktopGUI() && (m.pixelWidth > m.width || m.pixelHeight > m.height) {
+                    distinctHiDPI.insert("\(m.width)x\(m.height)@\(m.pixelWidth)x\(m.pixelHeight)")
+                }
+                hiDPICount = distinctHiDPI.count
+            } else {
+                hiDPICount = 0
+            }
+        } else {
+            hiDPICount = nil
+        }
+
+        return LiveDisplaySnapshot(
+            displayID: id,
+            pixelWidth: pixelW,
+            pixelHeight: pixelH,
+            logicalWidth: logicalW,
+            logicalHeight: logicalH,
+            refreshRate: mode?.refreshRate ?? 0,
+            isMain: CGDisplayIsMain(id) != 0,
+            isActive: CGDisplayIsActive(id) != 0,
+            isAsleep: CGDisplayIsAsleep(id) != 0,
+            isVirtual: isVirtual(id),
+            isBuiltIn: isBuiltIn(id),
+            isHeadlessPlaceholder: isHeadlessPlaceholder(id),
+            vendor: CGDisplayVendorNumber(id),
+            model: CGDisplayModelNumber(id),
+            serial: CGDisplaySerialNumber(id),
+            availableHiDPIModeCount: hiDPICount
+        )
+    }
+
+    static func liveDisplaySnapshots(includeAvailableModes: Bool = false) -> [LiveDisplaySnapshot] {
+        onlineDisplays().compactMap { liveDisplaySnapshot(for: $0, includeAvailableModes: includeAvailableModes) }
+    }
+
+    /// 获取当前主活跃显示器快照（若传入 preferredID 且在线则优先读取该屏，否则取主屏或首个在线屏）
+    static func activePrimaryDisplaySnapshot(
+        preferredID: CGDirectDisplayID? = nil,
+        includeAvailableModes: Bool = false
+    ) -> LiveDisplaySnapshot? {
+        let online = onlineDisplays()
+        if let preferredID, online.contains(preferredID),
+           let snap = liveDisplaySnapshot(for: preferredID, includeAvailableModes: includeAvailableModes) {
+            return snap
+        }
+        let mainID = CGMainDisplayID()
+        if online.contains(mainID),
+           let snap = liveDisplaySnapshot(for: mainID, includeAvailableModes: includeAvailableModes) {
+            return snap
+        }
+        for id in online {
+            if let snap = liveDisplaySnapshot(for: id, includeAvailableModes: includeAvailableModes) {
+                return snap
+            }
+        }
+        return nil
     }
 
     /// 可注入物理屏控制后端（生产走 CoreGraphics + CGSConfigureDisplayEnabled，单测全隔离零副作用）

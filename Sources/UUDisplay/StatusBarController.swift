@@ -139,7 +139,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 menu.addItem(headerItem("\(activeName) · 已保存槽位"))
                 for slot in slots {
                     let cfg = slot.toDeviceConfig(deviceName: activeName)
-                    addManualOption(to: menu, title: "\(slot.name) · \(slot.sizeLabel)", config: cfg, slotName: slot.name, checked: matchesActiveDisplay(cfg))
+                    addManualOption(to: menu, title: "\(slot.name) · \(slot.displaySummary)", config: cfg, slotName: slot.name, checked: matchesActiveDisplay(cfg))
                 }
                 addedDirectSection = true
             }
@@ -149,9 +149,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             }
         }
 
-        // 3. 实时快捷操作：横竖屏互换 (⌃⌥⌘0)、窗口校准、未知设备保存
+        // 3. 实时快捷操作：一级 1x↔2x 高清切换、横竖屏互换 (⌃⌥⌘0)、窗口校准、未知设备保存
+        if (coordinator.connected || coordinator.display.isActive),
+           let hiInfo = coordinator.currentHiDPIToggleInfo {
+            let hiItem = action(hiInfo.menuTitle, #selector(toggleCurrentHiDPI))
+            hiItem.isEnabled = hiInfo.canToggle
+            menu.addItem(hiItem)
+        }
         if coordinator.canSwapOrientation {
-            let swapTitle = coordinator.swappedSizeText.map { "横竖屏互换 (→ \($0))  ⌃⌥⌘0" } ?? "横竖屏互换  ⌃⌥⌘0"
+            let swapTitle = coordinator.swappedSizeText.map { "横竖屏互换 (→ 显示 \($0))  ⌃⌥⌘0" } ?? "横竖屏互换  ⌃⌥⌘0"
             menu.addItem(action(swapTitle, #selector(swapOrientation)))
         }
         menu.addItem(action("适配当前窗口大小…", #selector(openWindowCalibrator)))
@@ -258,7 +264,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             for dev in configured {
                 let isCurrentAuto = coordinator.manualOverride == nil && coordinator.controllerName == dev.name && matchesActiveDisplay(dev)
                 let isCurrentManual = coordinator.manualOverride?.name == dev.name && matchesActiveDisplay(dev)
-                addManualOption(to: sub, title: "\(dev.name) · \(dev.sizeLabel)", config: dev, slotName: nil, checked: isCurrentAuto || isCurrentManual)
+                addManualOption(to: sub, title: "\(dev.name) · \(dev.displaySummary)", config: dev, slotName: nil, checked: isCurrentAuto || isCurrentManual)
             }
             sub.addItem(.separator())
         }
@@ -267,7 +273,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         for spec in store.config.effectiveQuickSpecs {
             let cfg = spec.toDeviceConfig()
             let checked = coordinator.manualOverride != nil && matchesActiveDisplay(cfg)
-            addManualOption(to: sub, title: "\(spec.title) · \(spec.sizeLabel)", config: cfg, slotName: nil, checked: checked)
+            addManualOption(to: sub, title: "\(spec.title) · \(spec.displaySummary)", config: cfg, slotName: nil, checked: checked)
         }
 
         sub.addItem(.separator())
@@ -315,6 +321,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func toggleRememberLastResolution() {
         coordinator.setRememberLastResolution(!store.config.shouldRememberLastResolution)
+    }
+
+    @objc private func toggleCurrentHiDPI() {
+        _ = coordinator.toggleCurrentHiDPI()
     }
 
     @objc private func swapOrientation() { coordinator.swapOrientation() }

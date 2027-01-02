@@ -37,9 +37,15 @@ final class SettingsModel: ObservableObject {
     @Published var windowSyncError: String?
     @Published var syncActionHint: String?
     @Published var syncActionHintIsError = false
+    @Published var connected = false
+    @Published var activeControllerName: String? = nil
+    @Published var liveDisplay: LiveDisplaySnapshot? = nil
+    @Published var activeVirtualConfig: DeviceConfig? = nil
+    @Published var isManualOverride = false
 
     let devices: WizardModel
     var onConfigChanged: (() -> Void)?
+    var onConfigChangedWithDevices: ((Set<String>) -> Void)?
     var onPaneChanged: ((SettingsPane?) -> Void)?
     var onWatchdogEnabled: (() -> Void)?
     var setDisablePhysical: ((Bool) -> Bool)?
@@ -49,6 +55,8 @@ final class SettingsModel: ObservableObject {
     var restorePhysical: (() -> Void)?
     var clearBuiltInAlert: (() -> Bool)?
     var isWedgedProvider: (() -> Bool)?
+    var liveSessionProvider: (() -> (connected: Bool, controllerName: String?, activeVirtual: DeviceConfig?, isManualOverride: Bool, liveDisplay: LiveDisplaySnapshot?))?
+    var upgradeCurrentTo2xHiDPI: (() -> Void)?
     var openPermissions: (() -> Void)?
     var openDiagnostics: (() -> Void)?
     var openTour: (() -> Void)?
@@ -91,6 +99,28 @@ final class SettingsModel: ObservableObject {
             windowSyncPort = 18421
             windowSyncRunning = true
             windowSyncError = nil
+            connected = true
+            activeControllerName = "Windows 办公本"
+            liveDisplay = LiveDisplaySnapshot(
+                displayID: 11,
+                pixelWidth: 1920,
+                pixelHeight: 1080,
+                logicalWidth: 1920,
+                logicalHeight: 1080,
+                refreshRate: 60,
+                isMain: true,
+                isActive: true,
+                isAsleep: false,
+                isVirtual: false,
+                isBuiltIn: false,
+                isHeadlessPlaceholder: true,
+                vendor: PhysicalDisplays.headlessVendorID,
+                model: PhysicalDisplays.headlessModelID,
+                serial: 0,
+                availableHiDPIModeCount: 0
+            )
+            activeVirtualConfig = nil
+            isManualOverride = false
             devices = WizardModel(forRenderSample: true, store: store)
             return
         }
@@ -117,7 +147,7 @@ final class SettingsModel: ObservableObject {
         windowSyncBindAll = cfg.shouldWindowSyncBindAll
         windowSyncPort = cfg.effectiveWindowSyncPort
         devices = WizardModel(store: activeStore)
-        devices.onSaved = { [weak self] in self?.devicesSaved() }
+        devices.onSavedDevices = { [weak self] changed in self?.devicesSaved(changedDevices: changed) }
         devices.onSaveFailed = { [weak self] in self?.devicesSaveFailed() }
     }
 
@@ -137,14 +167,49 @@ final class SettingsModel: ObservableObject {
         physicalOff || builtInDimmed || builtInRecoveryRequired || isWedged
     }
 
+    var canUpgradeCurrentTo2xHiDPI: Bool {
+        guard connected, autoVirtual, !isWedged, !builtInRecoveryRequired else { return false }
+        if let vc = activeVirtualConfig {
+            guard !vc.hiDPI else { return false }
+            let targetW = vc.logicalSize.width * 2
+            let targetH = vc.logicalSize.height * 2
+            return DeviceConfig.validSize.contains(targetW) && DeviceConfig.validSize.contains(targetH)
+        }
+        return liveDisplay?.canUpgradeTo2xHiDPI ?? false
+    }
+
+    var upgrade2xButtonHelpText: String {
+        if let vc = activeVirtualConfig, !vc.hiDPI {
+            let ls = vc.logicalSize
+            return "保持显示大小 \(ls.width)×\(ls.height) 不变，原地切换为 \(ls.width * 2)×\(ls.height * 2) 2x 高清虚拟屏"
+        }
+        if let live = liveDisplay, let up = live.upgraded2xPixels {
+            return "保持显示大小 \(live.logicalWidth)×\(live.logicalHeight) 不变，原地切换为 \(up.width)×\(up.height) 2x 高清虚拟屏"
+        }
+        return "保持当前显示大小不变，原地切换为 2x 高清虚拟屏"
+    }
+
     var headerStatusText: String {
         if builtInRecoveryRequired { return "⚠️ 内建屏无法软恢复（1001）：请合盖 2–3 秒再开盖或重启 Mac" }
         if isWedged { return "⛔️ 显示配置异常保护中 · 点下方「立即恢复所有屏幕」(⌃⌥⌘9) 解除并重试" }
         if !axGranted { return "未授予辅助功能权限，暂无法自动识别控制端设备" }
         if !autoVirtual { return "自动准备虚拟屏已暂停" }
+        if connected {
+            let who = activeControllerName ?? "未知设备"
+            if let live = liveDisplay {
+                return "\(who) 已连接 · \(live.displaySummary)"
+            }
+            if let vc = activeVirtualConfig {
+                return "\(who) 已连接 · \(vc.displaySummary)"
+            }
+            return "\(who) 已连接 · 使用当前屏幕"
+        }
         if physicalOff { return "当前处于仅虚拟屏模式 · 按 ⌃⌥⌘9 可立即恢复所有屏幕" }
         if builtInDimmed { return "内建屏隐私暗屏中 · 按 ⌃⌥⌘9 可立即恢复亮度" }
         if !keepWarmDevice.isEmpty { return "待机保活已启用：\(keepWarmDevice)" }
+        if let live = liveDisplay {
+            return "待机运行中 · 当前屏幕 \(live.displaySummary)"
+        }
         return "待机运行中 · 连入设备后将自动匹配虚拟屏"
     }
 
@@ -217,6 +282,18 @@ final class SettingsModel: ObservableObject {
         if syncUp != windowSyncRunning { windowSyncRunning = syncUp }
         let syncErr = windowSyncServer?.lastError
         if syncErr != windowSyncError { windowSyncError = syncErr }
+        if let session = liveSessionProvider?() {
+            if connected != session.connected { connected = session.connected }
+            if activeControllerName != session.controllerName { activeControllerName = session.controllerName }
+            if activeVirtualConfig != session.activeVirtual { activeVirtualConfig = session.activeVirtual }
+            if isManualOverride != session.isManualOverride { isManualOverride = session.isManualOverride }
+            if liveDisplay != session.liveDisplay { liveDisplay = session.liveDisplay }
+            devices.updateLiveContext(controllerName: session.controllerName, liveDisplay: session.liveDisplay)
+        } else {
+            let live = PhysicalDisplays.activePrimaryDisplaySnapshot()
+            if liveDisplay != live { liveDisplay = live }
+            devices.updateLiveContext(controllerName: activeControllerName, liveDisplay: live)
+        }
         devices.reloadMetadataFromStore()
     }
 
@@ -243,7 +320,7 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    func devicesSaved() {
+    func devicesSaved(changedDevices: Set<String> = []) {
         clearSavedHint()
         let stillValid = keepWarmDevice.isEmpty || store.config.devices.contains {
             $0.name == keepWarmDevice && $0.shouldApplyStaticResolution
@@ -254,7 +331,11 @@ final class SettingsModel: ObservableObject {
         }
         keepWarmDevice = store.config.keepWarmDevice ?? ""
         // 设备变更已持久化提交，无论附属 keepWarm 清理是否成功都必须立即发出变更通知
-        onConfigChanged?()
+        if let handler = onConfigChangedWithDevices {
+            handler(changedDevices)
+        } else {
+            onConfigChanged?()
+        }
         guard keepWarmUpdateOK else {
             showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
             return
@@ -814,7 +895,7 @@ struct ControlledPanel: View {
                 )) {
                     Text("关闭").tag("")
                     ForEach(model.keepWarmCandidates, id: \.name) { dev in
-                        Text("\(dev.name) (\(dev.sizeLabel))").tag(dev.name)
+                        Text("\(dev.name) · \(dev.displaySummary)").tag(dev.name)
                     }
                     if !model.keepWarmDevice.isEmpty
                         && !model.keepWarmCandidates.contains(where: { $0.name == model.keepWarmDevice }) {
@@ -986,7 +1067,7 @@ struct SettingsView: View {
         case .controller:
             WizardView(model: model.devices, openPermissions: model.openPermissions,
                        savedHint: model.savedHint)
-                .frame(height: forRender ? 630 : 450)
+                .frame(height: forRender ? 670 : 450)
         case .controlled:
             if forRender {
                 ControlledPanel(model: model)
@@ -1023,9 +1104,20 @@ struct SettingsView: View {
                 Circle().fill(statusBadgeColor).frame(width: 8, height: 8)
                 Text(model.headerStatusText)
                     .font(.caption)
-                    .foregroundStyle(model.builtInRecoveryRequired || model.isWedged || !model.axGranted ? .primary : .secondary)
+                    .foregroundStyle(model.builtInRecoveryRequired || model.isWedged || !model.axGranted || model.connected ? .primary : .secondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
                 Spacer(minLength: 8)
+                if model.canUpgradeCurrentTo2xHiDPI {
+                    Button {
+                        model.upgradeCurrentTo2xHiDPI?()
+                    } label: {
+                        Label("一键切 2x 高清", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .help(model.upgrade2xButtonHelpText)
+                }
                 Text(model.hostProfile.formFactor.label)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
@@ -1167,6 +1259,7 @@ final class SettingsWindowController {
     var openDiagnostics: (() -> Void)?
     var openTour: (() -> Void)?
     var onConfigChanged: (() -> Void)?
+    var onConfigChangedWithDevices: ((Set<String>) -> Void)?
     var onPaneChanged: ((SettingsPane?) -> Void)?
     var onWatchdogEnabled: (() -> Void)?
     var setDisablePhysical: ((Bool) -> Bool)?
@@ -1176,6 +1269,8 @@ final class SettingsWindowController {
     var restorePhysical: (() -> Void)?
     var clearBuiltInAlert: (() -> Bool)?
     var isWedgedProvider: (() -> Bool)?
+    var liveSessionProvider: (() -> (connected: Bool, controllerName: String?, activeVirtual: DeviceConfig?, isManualOverride: Bool, liveDisplay: LiveDisplaySnapshot?))?
+    var upgradeCurrentTo2xHiDPI: (() -> Void)?
     weak var windowSyncServer: WindowSyncServer?
     var onWindowSyncConfigChanged: (() -> Void)?
 
@@ -1220,6 +1315,7 @@ final class SettingsWindowController {
         let model = SettingsModel()
         model.expanded = (pane == .fallback && !model.fallbackAvailable) ? nil : pane
         model.onConfigChanged = onConfigChanged
+        model.onConfigChangedWithDevices = onConfigChangedWithDevices
         model.onPaneChanged = onPaneChanged
         model.onWatchdogEnabled = onWatchdogEnabled
         model.setDisablePhysical = setDisablePhysical
@@ -1229,6 +1325,8 @@ final class SettingsWindowController {
         model.restorePhysical = restorePhysical
         model.clearBuiltInAlert = clearBuiltInAlert
         model.isWedgedProvider = isWedgedProvider
+        model.liveSessionProvider = liveSessionProvider
+        model.upgradeCurrentTo2xHiDPI = upgradeCurrentTo2xHiDPI
         model.openPermissions = openPermissions
         model.openDiagnostics = openDiagnostics
         model.openTour = openTour
@@ -1280,11 +1378,12 @@ final class SettingsWindowController {
             model.watchdogEnabled = watchdog
             model.watchdogRunning = watchdog
             model.expanded = pane
+            let dark = ProcessInfo.processInfo.environment["UUDISPLAY_RENDER_DARK"] == "1"
             let root = SettingsView(model: model, forRender: true)
                 .background(Color(nsColor: .windowBackgroundColor))
-                .environment(\.colorScheme, .light)
+                .environment(\.colorScheme, dark ? .dark : .light)
             let view = NSHostingView(rootView: root)
-            view.appearance = NSAppearance(named: .aqua)
+            view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             view.frame = NSRect(origin: .zero, size: view.fittingSize)
             view.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.3))

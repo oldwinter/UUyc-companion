@@ -54,7 +54,9 @@ import Foundation
         // 5. 逻辑像素摘要、方向文案、折叠屏多形态变体与预设匹配
         precondition(evenHiDPI.logicalSize == (1156, 1252))
         precondition(evenHiDPI.orientationLabel == "竖屏")
-        precondition(evenHiDPI.detailSummary == "逻辑 1156×1252 pt · 竖屏")
+        precondition(evenHiDPI.renderSummary == "渲染 2312×2504 · 竖屏")
+        precondition(evenHiDPI.detailSummary == "渲染 2312×2504 · 竖屏")
+        precondition(evenHiDPI.displaySummary == "显示 1156×1252 · 2x 高清 (2312×2504)")
 
         let landscapeDev = DeviceConfig(name: "iPad Air", kind: .tablet, width: 2360, height: 1640, hiDPI: true)
         precondition(landscapeDev.logicalSize == (1180, 820))
@@ -63,6 +65,7 @@ import Foundation
         let squareDev = DeviceConfig(name: "Square", kind: .tablet, width: 2000, height: 2000, hiDPI: false)
         precondition(squareDev.logicalSize == (2000, 2000))
         precondition(squareDev.orientationLabel == "方屏")
+        precondition(squareDev.displaySummary == "显示 2000×2000 · 1x 标准")
 
         let foldVariants = Presets.variants(for: "vivo X Fold6")
         precondition(foldVariants.count == 4, "vivo X Fold6 应提供内外横竖 4 种预设形态")
@@ -72,7 +75,10 @@ import Foundation
         precondition(Presets.typoSuggestion(width: 2560, height: 1660)?.height == 1664)
         precondition(Presets.typoSuggestion(width: 1920, height: 1280)?.height == 1200)
         precondition(Presets.suggestedPreset(for: "MacBook Pro 16")?.width == 3456)
-        precondition(Presets.suggestedPreset(for: "Desktop PC")?.width == 1920)
+        let winSuggested = Presets.suggestedPreset(for: "Desktop PC")
+        precondition(winSuggested?.width == 3840 && winSuggested?.height == 2160 && winSuggested?.hiDPI == true,
+                     "Desktop PC 默认应推荐 1080p 高清 · 2x HiDPI (3840×2160)，实际 \(String(describing: winSuggested))")
+        precondition(Presets.suggestedPreset(for: "home win11")?.logicalSize.width == 1920 && Presets.suggestedPreset(for: "home win11")?.logicalSize.height == 1080)
         precondition(Presets.suggestedPreset(for: "Xiaomi Pad 7")?.width == 3200)
 
         // 6. 多盐值确定性序列号
@@ -1008,6 +1014,92 @@ import Foundation
         precondition(DisconnectGraceState.canTransition(from: .idle, to: .idle))
         precondition(!DisconnectGraceState.canTransition(from: .awaitingReconnect, to: .awaitingReconnect))
 
-        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile strict validation, legacy v1 lossless load, corrupt backup, DisconnectGraceState explicit Phase, ConfigStore atomic update/IO rollback, no-truncation prefix guard & slot-17 failure semantics")
+        // 26. P0-1 回归：逻辑↔物理转换、锁定逻辑显示大小切换 1x↔2x HiDPI、边界夹紧与物理像素误填护栏
+        precondition(DeviceConfig.physicalDimension(fromLogical: 0, hiDPI: true) == 0)
+        precondition(DeviceConfig.physicalDimension(fromLogical: 1920, hiDPI: true) == 3840)
+        precondition(DeviceConfig.physicalDimension(fromLogical: 1920, hiDPI: false) == 1920)
+        precondition(DeviceConfig.logicalDimension(fromPhysical: 3840, hiDPI: true) == 1920)
+        precondition(DeviceConfig.logicalDimension(fromPhysical: 2313, hiDPI: true) == 1156)
+        let p160 = DeviceConfig.physicalPixels(fromLogicalWidth: 160, logicalHeight: 160, hiDPI: true)
+        precondition(p160?.width == 320 && p160?.height == 320)
+        precondition(DeviceConfig.physicalPixels(fromLogicalWidth: 159, logicalHeight: 160, hiDPI: true) == nil)
+        let p8192 = DeviceConfig.physicalPixels(fromLogicalWidth: 8192, logicalHeight: 4320, hiDPI: true)
+        precondition(p8192?.width == 16384 && p8192?.height == 8640)
+        precondition(DeviceConfig.physicalPixels(fromLogicalWidth: 8193, logicalHeight: 1080, hiDPI: true) == nil)
+
+        var toggleDev = DeviceConfig(name: "home win11", kind: .computer, width: 1920, height: 1080, hiDPI: false, customEnabled: true)
+        let clampedUp = toggleDev.setHiDPILockingLogical(true)
+        precondition(!clampedUp && toggleDev.hiDPI == true && toggleDev.width == 3840 && toggleDev.height == 2160 && toggleDev.logicalSize == (1920, 1080),
+                     "1080p 1x 切 2x 高清必须锁定逻辑 1920×1080 并将物理倍增为 3840×2160，实际 \(toggleDev)")
+        let clampedDown = toggleDev.setHiDPILockingLogical(false)
+        precondition(!clampedDown && toggleDev.hiDPI == false && toggleDev.width == 1920 && toggleDev.height == 1080 && toggleDev.logicalSize == (1920, 1080),
+                     "4K 2x 切 1x 标准必须锁定逻辑 1920×1080 并将物理折半为 1920×1080，实际 \(toggleDev)")
+
+        // 2x 奇数逻辑（如 MBP 16" 3456×2234 → 逻辑 1728×1117）切 1x 时偶数对齐
+        let oddLogical2x = DeviceConfig(name: "MBP16", kind: .computer, width: 3456, height: 2234, hiDPI: true, customEnabled: true)
+        let as1x = oddLogical2x.togglingHiDPILockingLogical(false)
+        precondition(!as1x.hiDPI && as1x.width == 1728 && as1x.height == 1116 && as1x.width % 2 == 0 && as1x.height % 2 == 0)
+
+        // 超界夹紧：9000×5000 (1x) → 2x 夹紧至 16384×10000；320×320 (2x) → 1x 夹紧至 320×320
+        let hugeTo2x = DeviceConfig.pixelsTogglingHiDPI(physicalWidth: 9000, physicalHeight: 5000, from: false, to: true)
+        precondition(hugeTo2x.clamped && hugeTo2x.width == 16384 && hugeTo2x.height == 10000)
+        let tinyTo1x = DeviceConfig.pixelsTogglingHiDPI(physicalWidth: 320, physicalHeight: 320, from: true, to: false)
+        precondition(tinyTo1x.clamped && tinyTo1x.width == 320 && tinyTo1x.height == 320)
+        let zeroToggle = DeviceConfig.pixelsTogglingHiDPI(physicalWidth: 0, physicalHeight: 0, from: false, to: true)
+        precondition(!zeroToggle.clamped && zeroToggle.width == 0 && zeroToggle.height == 0)
+
+        // 物理像素误填护栏：2x 模式下在逻辑输入框填 3840×2160（底层存 7680×4320）或 10000×6000（20000×12000）应触发建议
+        let mistaken4K = DeviceConfig(name: "Win", kind: .computer, width: 7680, height: 4320, hiDPI: true, customEnabled: true)
+        let suspect4K = mistaken4K.suspectedPhysicalInputAsLogical
+        precondition(suspect4K?.logicalWidth == 1920 && suspect4K?.logicalHeight == 1080 && suspect4K?.physicalWidth == 3840 && suspect4K?.physicalHeight == 2160)
+        let mistakenOver = DeviceConfig(name: "Win", kind: .computer, width: 20000, height: 12000, hiDPI: true, customEnabled: true)
+        let suspectOver = mistakenOver.suspectedPhysicalInputAsLogical
+        precondition(suspectOver?.logicalWidth == 5000 && suspectOver?.logicalHeight == 3000 && suspectOver?.physicalWidth == 10000 && suspectOver?.physicalHeight == 6000)
+        let legit2KHiDPI = DeviceConfig(name: "Win", kind: .computer, width: 5120, height: 2880, hiDPI: true, customEnabled: true)
+        precondition(legit2KHiDPI.suspectedPhysicalInputAsLogical == nil, "合法的 2K 高清 (逻辑 2560×1440 / 渲染 5120×2880) 不应误触发物理像素护栏")
+
+        // 27. P0-3 回归：桌面预设与默认快捷规格优先提供 1080p / 2K 2x HiDPI
+        let desktopPresets = Presets.all.filter { $0.category == "桌面" }
+        precondition(desktopPresets.first?.title.contains("1080p 高清") == true && desktopPresets.first?.width == 3840 && desktopPresets.first?.hiDPI == true)
+        precondition(desktopPresets.contains { $0.width == 5120 && $0.height == 2880 && $0.hiDPI == true }, "桌面预设应包含 2K 高清 2x HiDPI")
+        precondition(desktopPresets.contains { $0.width == 3200 && $0.height == 1800 && $0.hiDPI == true }, "桌面预设应包含 1600×900 高清 2x HiDPI")
+        precondition(desktopPresets.contains { $0.width == 1920 && $0.height == 1080 && $0.hiDPI == false }, "桌面预设应保留 1080p 标准 1x")
+        precondition(CustomQuickSpec.defaults.count >= 4)
+        precondition(CustomQuickSpec.defaults[0].width == 3840 && CustomQuickSpec.defaults[0].height == 2160 && CustomQuickSpec.defaults[0].hiDPI == true)
+        precondition(CustomQuickSpec.defaults[1].width == 5120 && CustomQuickSpec.defaults[1].height == 2880 && CustomQuickSpec.defaults[1].hiDPI == true)
+
+        // 28. P0-4 回归：编辑静态行时清除对应设备旧记忆、冲突判定与将记忆写回默认
+        var p04Cfg = AppConfig()
+        p04Cfg.devices = [
+            DeviceConfig(name: "WinA", kind: .computer, width: 1920, height: 1080, hiDPI: false, customEnabled: true),
+            DeviceConfig(name: "WinB", kind: .computer, width: 2560, height: 1440, hiDPI: false, customEnabled: true),
+        ]
+        p04Cfg.recordChoice(.custom(width: 2560, height: 1440, hiDPI: true, label: "旧记忆A"), for: "WinA")
+        p04Cfg.recordChoice(.custom(width: 3840, height: 2160, hiDPI: true, label: "旧记忆B"), for: "WinB")
+        precondition(p04Cfg.rememberedChoice(for: "WinA")!.conflictsWithStatic(p04Cfg.devices[0]) == true)
+        precondition(RememberedDisplayChoice.custom(width: 1920, height: 1080, hiDPI: false, label: "同规格").conflictsWithStatic(p04Cfg.devices[0]) == false)
+
+        // 半截非法编辑不清除记忆
+        let badEditWinA = DeviceConfig(name: "WinA", kind: .computer, width: 100, height: 1080, hiDPI: false, customEnabled: true)
+        let badChanged = p04Cfg.mergeEditedDeviceRows([badEditWinA], clearRememberedForEdited: true)
+        precondition(badChanged.isEmpty && p04Cfg.rememberedChoice(for: "WinA") != nil, "非法编辑回退旧值时绝不能清除记忆")
+
+        // 有效修改 WinA 同步清除 WinA 记忆但保留 WinB 记忆
+        let editedWinA = DeviceConfig(name: "WinA", kind: .computer, width: 3840, height: 2160, hiDPI: true, customEnabled: true)
+        let okChanged = p04Cfg.mergeEditedDeviceRows([editedWinA], clearRememberedForEdited: true)
+        precondition(okChanged == ["WinA"] && p04Cfg.rememberedChoice(for: "WinA") == nil && p04Cfg.rememberedChoice(for: "WinB") != nil,
+                     "有效编辑静态配置必须同步清除该设备旧记忆并保留其他设备记忆")
+
+        // 将 WinB 记忆写回默认：写入 3840×2160 2x 且清除记忆条目
+        precondition(p04Cfg.applyRememberedAsStaticDefault(for: "WinB"))
+        precondition(p04Cfg.deviceConfig(named: "WinB")?.width == 3840 && p04Cfg.deviceConfig(named: "WinB")?.hiDPI == true && p04Cfg.rememberedChoice(for: "WinB") == nil)
+
+        // 将 .noAdjust 记忆写回默认：置 customEnabled = false 并清除记忆
+        p04Cfg.recordChoice(.noAdjust(), for: "WinB")
+        precondition(p04Cfg.rememberedChoice(for: "WinB")!.conflictsWithStatic(p04Cfg.deviceConfig(named: "WinB")!) == true)
+        precondition(p04Cfg.applyRememberedAsStaticDefault(for: "WinB"))
+        precondition(p04Cfg.deviceConfig(named: "WinB")?.customEnabled == false && p04Cfg.rememberedChoice(for: "WinB") == nil)
+
+        print("PASS: Config presets, computer unlock, P0 logical/HiDPI conversion & guardrails, resolution memory/noAdjust/slots/static-override sync, PortableProfile strict validation, legacy v1 lossless load, corrupt backup, DisconnectGraceState explicit Phase, ConfigStore atomic update/IO rollback, no-truncation prefix guard & slot-17 failure semantics")
     }
 }

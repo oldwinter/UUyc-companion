@@ -140,6 +140,15 @@ final class PermissionsWindowController {
     private var window: NSWindow?
     private var model: PermissionsModel?
     private var onDone: (() -> Void)?
+    private var closeObserver: NSObjectProtocol?
+    private var autoCloseWorkItem: DispatchWorkItem?
+
+    deinit {
+        autoCloseWorkItem?.cancel()
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+        }
+    }
 
     var isVisible: Bool { window != nil }
 
@@ -162,12 +171,20 @@ final class PermissionsWindowController {
         w.contentView = hosting
         w.isReleasedWhenClosed = false
         w.center()
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+        removeCloseObserver()
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
             self?.finish()
         }
         if autoClose {
             model.onAllGranted = { [weak self] in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self?.close() }
+                guard let self else { return }
+                self.autoCloseWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    self?.autoCloseWorkItem = nil
+                    self?.close()
+                }
+                self.autoCloseWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
             }
         }
         window = w
@@ -177,7 +194,17 @@ final class PermissionsWindowController {
 
     func close() { window?.close() }
 
+    private func removeCloseObserver() {
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+            self.closeObserver = nil
+        }
+    }
+
     private func finish() {
+        autoCloseWorkItem?.cancel()
+        autoCloseWorkItem = nil
+        removeCloseObserver()
         model?.stop()
         model = nil
         window = nil

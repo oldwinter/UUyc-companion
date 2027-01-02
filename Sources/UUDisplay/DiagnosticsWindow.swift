@@ -372,12 +372,14 @@ final class DiagnosticsModel: ObservableObject {
     }
 
     func stopConflictingAdapter() {
+        refreshGeneration += 1
+        let gen = refreshGeneration
         isRefreshing = true
         actionMessage = nil
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let res = Diagnostics.bootoutConflictingAdapter()
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.refreshGeneration == gen else { return }
                 self.actionMessage = res.message
                 self.refresh()
             }
@@ -385,12 +387,14 @@ final class DiagnosticsModel: ObservableObject {
     }
 
     func cleanICCProfiles() {
+        refreshGeneration += 1
+        let gen = refreshGeneration
         isRefreshing = true
         actionMessage = nil
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let res = Diagnostics.cleanICCProfilesWithAdminPrompt()
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.refreshGeneration == gen else { return }
                 self.actionMessage = res.message
                 self.refresh()
             }
@@ -515,8 +519,22 @@ struct DiagnosticsView: View {
 final class DiagnosticsWindowController {
     private var window: NSWindow?
     private var model: DiagnosticsModel?
+    private var closeObserver: NSObjectProtocol?
     var onClearMarkers: (() -> (cleared: Bool, message: String))?
     var onClearBuiltInAlert: (() -> Bool)?
+
+    deinit {
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+        }
+    }
+
+    private func removeCloseObserver() {
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+            self.closeObserver = nil
+        }
+    }
 
     func show() {
         if let window {
@@ -528,7 +546,6 @@ final class DiagnosticsWindowController {
         let model = DiagnosticsModel()
         model.onClearMarkers = onClearMarkers
         model.onClearBuiltInAlert = onClearBuiltInAlert
-        model.refresh()
         self.model = model
         let hosting = NSHostingController(rootView: DiagnosticsView(model: model))
         let w = NSWindow(contentViewController: hosting)
@@ -536,7 +553,9 @@ final class DiagnosticsWindowController {
         w.title = "诊断与日志"
         w.isReleasedWhenClosed = false
         w.center()
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+        removeCloseObserver()
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+            self?.removeCloseObserver()
             self?.model = nil
             self?.window = nil
         }

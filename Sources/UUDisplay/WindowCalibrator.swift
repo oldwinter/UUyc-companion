@@ -42,8 +42,8 @@ final class WindowCalibratorModel: ObservableObject {
 
     init(deviceName: String? = nil, width: Int = 2560, height: Int = 1440, hiDPI: Bool = true) {
         self.deviceName = deviceName
-        self.width = max(DeviceConfig.validSize.lowerBound, width & ~1)
-        self.height = max(DeviceConfig.validSize.lowerBound, height & ~1)
+        self.width = min(max(width, DeviceConfig.validSize.lowerBound), DeviceConfig.validSize.upperBound) & ~1
+        self.height = min(max(height, DeviceConfig.validSize.lowerBound), DeviceConfig.validSize.upperBound) & ~1
         self.hiDPI = hiDPI
     }
 
@@ -389,9 +389,12 @@ final class WindowCalibratorController {
     private var overlayWindow: NSWindow?
     private var model: WindowCalibratorModel?
     private var closeObserver: NSObjectProtocol?
+    private var overlaySyncWorkItem: DispatchWorkItem?
+    private var lastOverlayDisplayID: CGDirectDisplayID?
     private weak var coordinator: Coordinator?
 
     deinit {
+        overlaySyncWorkItem?.cancel()
         if let closeObserver {
             NotificationCenter.default.removeObserver(closeObserver)
         }
@@ -416,10 +419,16 @@ final class WindowCalibratorController {
         }
 
         if let panel, let model {
-            model.deviceName = coordinator.controllerName
+            if model.deviceName != coordinator.controllerName {
+                model.deviceName = coordinator.controllerName
+                model.savedHint = false
+                model.statusNote = nil
+                model.slotName = ""
+            }
             model.width = initialSize.w
             model.height = initialSize.h
             model.hiDPI = initialSize.hiDPI
+            lastOverlayDisplayID = coordinator.display.activeDisplayID
             updateOverlayFrame(targetDisplayID: coordinator.display.activeDisplayID)
             panel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -463,6 +472,7 @@ final class WindowCalibratorController {
         }
         model = m
 
+        lastOverlayDisplayID = coordinator.display.activeDisplayID
         showOverlay(targetDisplayID: coordinator.display.activeDisplayID)
 
         let hosting = NSHostingController(rootView: WindowCalibratorView(model: m))
@@ -481,6 +491,9 @@ final class WindowCalibratorController {
         removeCloseObserver()
         closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: p, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.overlaySyncWorkItem?.cancel()
+                self?.overlaySyncWorkItem = nil
+                self?.lastOverlayDisplayID = nil
                 self?.removeCloseObserver()
                 self?.cleanupOverlayOnly()
                 self?.panel = nil
@@ -492,18 +505,59 @@ final class WindowCalibratorController {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func syncOverlayIfVisible(displayID: CGDirectDisplayID?) {
-        guard isVisible else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, self.isVisible else { return }
-            self.updateOverlayFrame(targetDisplayID: displayID)
-            if let p = self.panel {
-                self.positionPanel(p, targetDisplayID: displayID)
-            }
+    func syncDeviceNameIfVisible(_ controllerName: String?) {
+        guard isVisible, let model else { return }
+        if model.deviceName != controllerName {
+            model.deviceName = controllerName
+            model.savedHint = false
+            model.statusNote = nil
         }
     }
 
+    func syncOverlayIfVisible(displayID: CGDirectDisplayID?, config: DeviceConfig? = nil, controllerName: String? = nil) {
+        guard isVisible else { return }
+        if let model {
+            if let controllerName, model.deviceName != controllerName {
+                model.deviceName = controllerName
+                model.savedHint = false
+                model.statusNote = nil
+            } else if displayID == nil, coordinator?.controllerName == nil {
+                model.deviceName = nil
+            }
+            if let config, config.hasSize {
+                let ep = config.effectivePixels
+                model.width = ep.width
+                model.height = ep.height
+                model.hiDPI = config.hiDPI
+            }
+        }
+        overlaySyncWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isVisible else { return }
+                self.overlaySyncWorkItem = nil
+                if displayID == nil {
+                    self.lastOverlayDisplayID = nil
+                    self.cleanupOverlayOnly()
+                    return
+                }
+                let displayChanged = (self.lastOverlayDisplayID != displayID)
+                self.lastOverlayDisplayID = displayID
+                self.updateOverlayFrame(targetDisplayID: displayID)
+                // 仅在切换显示器或面板超出可见区域时重新定位，避免每次 +/-64 调像素把用户拖开的面板拉回原位
+                if displayChanged, let p = self.panel {
+                    self.positionPanel(p, targetDisplayID: displayID)
+                }
+            }
+        }
+        overlaySyncWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
     func close() {
+        overlaySyncWorkItem?.cancel()
+        overlaySyncWorkItem = nil
+        lastOverlayDisplayID = nil
         removeCloseObserver()
         cleanupOverlayOnly()
         panel?.close()

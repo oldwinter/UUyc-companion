@@ -356,7 +356,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func reconfigure() { openSettings(coordinator.preferredSettingsPane) }
 
     @objc private func quit() {
-        WatchdogAgent.stopForSession()
+        // 看门狗必须在 applicationShouldTerminate 完成显示器还原后再停，绝不能在退屏前提前卸载兜底安全网
         NSApp.terminate(nil)
     }
 }

@@ -1,5 +1,189 @@
-// 连入/断开 → 按优先级解析分辨率（会话操作 → 按设备记忆 → 静态配置 → 容错回退）→ 建屏/原地变焦/宽限复用/还原
+// 连入/断开 → 按优先级解析分辨率（会话操作 → 按设备记忆 → 静态配置/别名 → 容错回退）→ 建屏/原地变焦/宽限复用/15秒安全回滚/还原
 import AppKit
+
+// MARK: - 切屏高风险评估与 15 秒安全回滚状态机（P1-3 纯领域模型）
+
+enum DisplaySwitchSource: Equatable {
+    case automatic
+    case verifiedPreset
+    case userCustomSettings
+    case calibrator
+    case windowSync
+    case manualHiDPIToggle
+}
+
+/// 纯函数高风险规格判定：
+/// - 常规已验证预设（≤5120px）或日常自动切屏返回 nil（不打扰）
+/// - 物理像素任一边 > 5120、非预设场景下逻辑宽 < 1024 或逻辑高 < 600、或设置/校准器输入极端比例 (> 3.2) 时触发 15 秒自动回滚保护
+enum DisplaySafetyGuard {
+    static let defaultRevertTimeoutSeconds = 15
+
+    static func specKey(for cfg: DeviceConfig) -> String {
+        let ep = cfg.effectivePixels
+        return "\(ep.width)x\(ep.height)|\(cfg.hiDPI ? 1 : 0)"
+    }
+
+    static func assessRisk(
+        spec: DeviceConfig,
+        source: DisplaySwitchSource,
+        confirmedSpecKeys: Set<String> = []
+    ) -> String? {
+        guard spec.hasSize else { return nil }
+        let key = specKey(for: spec)
+        if confirmedSpecKeys.contains(key) {
+            return nil
+        }
+        let ep = spec.effectivePixels
+        let ls = spec.logicalSize
+        if ep.width > 5120 || ep.height > 5120 {
+            return "超高渲染像素（\(ep.width)×\(ep.height)）"
+        }
+        if source != .verifiedPreset && source != .automatic {
+            if ls.width < 1024 || ls.height < 600 {
+                return "显示区域偏小（逻辑 \(ls.width)×\(ls.height)）"
+            }
+            if source == .userCustomSettings || source == .calibrator {
+                let longSide = Double(max(ls.width, ls.height))
+                let shortSide = Double(max(1, min(ls.width, ls.height)))
+                if longSide / shortSide > 3.2 {
+                    return "非常规超宽/超长比例（逻辑 \(ls.width)×\(ls.height)）"
+                }
+            }
+        }
+        return nil
+    }
+}
+
+enum DisplayRevertPreviousSnapshot: Equatable {
+    case noVirtualDisplay(previousPolicy: Coordinator.SessionOverridePolicy)
+    case virtualDisplay(config: DeviceConfig, previousPolicy: Coordinator.SessionOverridePolicy)
+}
+
+struct PendingDisplayRevert: Equatable {
+    let id: UInt64
+    let targetConfig: DeviceConfig
+    let previous: DisplayRevertPreviousSnapshot
+    let deviceName: String?
+    let slotName: String?
+    let reason: String
+    let shouldRememberOnConfirm: Bool
+    let shouldSaveSlotOnConfirm: Bool
+    let rememberLabel: String
+    let totalSeconds: Int
+    var remainingSeconds: Int
+}
+
+/// 15 秒切屏安全回滚显式状态机（严格状态迁移表 + 世代 ID 防过时定时器触发）
+struct DisplayRevertStateMachine: Equatable {
+    enum PhaseKind: Equatable { case idle, awaitingConfirmation }
+
+    enum Phase: Equatable {
+        case idle
+        case awaitingConfirmation(PendingDisplayRevert)
+
+        var kind: PhaseKind {
+            switch self {
+            case .idle: return .idle
+            case .awaitingConfirmation: return .awaitingConfirmation
+            }
+        }
+    }
+
+    enum TickOutcome: Equatable {
+        case ignored
+        case countdown(PendingDisplayRevert)
+        case expired(PendingDisplayRevert)
+    }
+
+    private(set) var phase: Phase = .idle
+    private(set) var nextID: UInt64 = 1
+
+    var pending: PendingDisplayRevert? {
+        if case .awaitingConfirmation(let item) = phase { return item }
+        return nil
+    }
+
+    var isActive: Bool { pending != nil }
+
+    static func canTransition(from: PhaseKind, to: PhaseKind) -> Bool {
+        switch (from, to) {
+        case (.idle, .idle),
+             (.idle, .awaitingConfirmation),
+             (.awaitingConfirmation, .awaitingConfirmation),
+             (.awaitingConfirmation, .idle):
+            return true
+        }
+    }
+
+    private mutating func transition(to next: Phase) {
+        precondition(
+            Self.canTransition(from: phase.kind, to: next.kind),
+            "Invalid DisplayRevertStateMachine transition: \(phase.kind) -> \(next.kind)"
+        )
+        phase = next
+    }
+
+    mutating func begin(
+        targetConfig: DeviceConfig,
+        previous: DisplayRevertPreviousSnapshot,
+        deviceName: String?,
+        slotName: String?,
+        reason: String,
+        shouldRememberOnConfirm: Bool,
+        shouldSaveSlotOnConfirm: Bool = false,
+        rememberLabel: String,
+        timeoutSeconds: Int = DisplaySafetyGuard.defaultRevertTimeoutSeconds
+    ) -> PendingDisplayRevert {
+        let id = nextID
+        nextID &+= 1
+        let clamped = max(1, timeoutSeconds)
+        let item = PendingDisplayRevert(
+            id: id,
+            targetConfig: targetConfig,
+            previous: previous,
+            deviceName: deviceName,
+            slotName: slotName,
+            reason: reason,
+            shouldRememberOnConfirm: shouldRememberOnConfirm,
+            shouldSaveSlotOnConfirm: shouldSaveSlotOnConfirm,
+            rememberLabel: rememberLabel,
+            totalSeconds: clamped,
+            remainingSeconds: clamped
+        )
+        transition(to: .awaitingConfirmation(item))
+        return item
+    }
+
+    mutating func tick(id: UInt64) -> TickOutcome {
+        guard case .awaitingConfirmation(var item) = phase, item.id == id else {
+            return .ignored
+        }
+        item.remainingSeconds -= 1
+        if item.remainingSeconds <= 0 {
+            item.remainingSeconds = 0
+            transition(to: .idle)
+            return .expired(item)
+        }
+        transition(to: .awaitingConfirmation(item))
+        return .countdown(item)
+    }
+
+    mutating func confirm() -> PendingDisplayRevert? {
+        guard case .awaitingConfirmation(let item) = phase else { return nil }
+        transition(to: .idle)
+        return item
+    }
+
+    mutating func revertNow() -> PendingDisplayRevert? {
+        guard case .awaitingConfirmation(let item) = phase else { return nil }
+        transition(to: .idle)
+        return item
+    }
+
+    mutating func cancel() {
+        transition(to: .idle)
+    }
+}
 
 final class Coordinator {
     let monitor: UUMonitor
@@ -14,6 +198,7 @@ final class Coordinator {
     private let wakeNotificationCenter: NotificationCenter
     private let timeScale: Double
     private let observeExternalChanges: Bool
+    private let revertTimeoutSeconds: Int
 
     init(
         store: ConfigStore = .shared,
@@ -29,7 +214,8 @@ final class Coordinator {
         },
         wakeNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
         timeScale: Double = 1.0,
-        observeExternalChanges: Bool = true
+        observeExternalChanges: Bool = true,
+        revertTimeoutSeconds: Int = DisplaySafetyGuard.defaultRevertTimeoutSeconds
     ) {
         self.store = store
         self.display = display
@@ -43,6 +229,7 @@ final class Coordinator {
         self.wakeNotificationCenter = wakeNotificationCenter
         self.timeScale = max(0.001, timeScale)
         self.observeExternalChanges = observeExternalChanges
+        self.revertTimeoutSeconds = max(1, revertTimeoutSeconds)
     }
 
     /// Coordinator 运行生命周期（单向进入 shuttingDown，防止关机后继续接受连接或配置变更）
@@ -124,10 +311,14 @@ final class Coordinator {
 
     /// 状态变化时通知菜单栏刷新
     var onChange: (() -> Void)?
+    /// 15 秒切屏安全确认浮层状态变化回调（nil 表示隐藏浮层）
+    var onRevertStateChange: ((PendingDisplayRevert?) -> Void)?
 
     private(set) var lifecycle: Lifecycle = .created
     private(set) var controllerName: String?
     private(set) var overridePolicy: SessionOverridePolicy = .automatic
+    /// 15 秒高风险切屏自动回滚保护状态机
+    private(set) var revertState = DisplayRevertStateMachine()
     /// 当前远控会话（或手动预览）内用户通过菜单栏/校准器/HTTP 指定的虚拟屏规格，优先于自动识别
     var manualOverride: DeviceConfig? {
         if case .manual(let cfg) = overridePolicy { return cfg }
@@ -143,6 +334,9 @@ final class Coordinator {
     private var sessionEpoch: UInt64 = 0
     private var unknownFallbackWorkItem: DispatchWorkItem?
     private var graceWorkItem: DispatchWorkItem?
+    private var revertTimer: DispatchSourceTimer?
+    private var confirmedHighRiskSpecKeys: Set<String> = []
+    private var lastUnknownMenuPokeUptime: TimeInterval = 0
     private var wakeObserver: NSObjectProtocol?
     private var systemWakeObserver: NSObjectProtocol?
 
@@ -212,7 +406,11 @@ final class Coordinator {
             self?.handleExternalModeChange(pixelWidth: pw, pixelHeight: ph, hiDPI: hiDPI)
         }
         display.onStateRefreshNeeded = { [weak self] in
-            self?.onChange?()
+            guard let self else { return }
+            if self.display.wedged || self.display.builtInRecoveryRequired {
+                self.cancelPendingDisplayRevert()
+            }
+            self.onChange?()
         }
         display.recoverIfNeeded(observeExternalChanges: observeExternalChanges)
         monitor.onConnect = { [weak self] in self?.handleConnect() }
@@ -249,6 +447,154 @@ final class Coordinator {
         resetIdentificationProbes()
         graceWorkItem?.cancel()
         graceWorkItem = nil
+        cancelPendingDisplayRevert(notify: false)
+    }
+
+    private func captureCurrentRevertPreviousSnapshot() -> DisplayRevertPreviousSnapshot {
+        if display.isActive, let current = display.current, current.hasSize {
+            return .virtualDisplay(config: current, previousPolicy: overridePolicy)
+        }
+        return .noVirtualDisplay(previousPolicy: overridePolicy)
+    }
+
+    /// 取消当前待确认的 15 秒回滚倒计时（不回滚画面），用于新切屏/断开/wedged/退出打断防过时覆盖
+    func cancelPendingDisplayRevert(notify: Bool = true) {
+        revertTimer?.cancel()
+        revertTimer = nil
+        let wasActive = revertState.isActive
+        revertState.cancel()
+        if notify && wasActive {
+            onRevertStateChange?(nil)
+        }
+    }
+
+    @discardableResult
+    private func armRevertConfirmationIfNeeded(
+        targetConfig: DeviceConfig,
+        previous: DisplayRevertPreviousSnapshot,
+        source: DisplaySwitchSource,
+        deviceName: String?,
+        slotName: String?,
+        shouldRememberOnConfirm: Bool,
+        shouldSaveSlotOnConfirm: Bool = false,
+        rememberLabel: String
+    ) -> Bool {
+        guard let reason = DisplaySafetyGuard.assessRisk(
+            spec: targetConfig,
+            source: source,
+            confirmedSpecKeys: confirmedHighRiskSpecKeys
+        ) else {
+            return false
+        }
+        cancelPendingDisplayRevert(notify: false)
+        let pending = revertState.begin(
+            targetConfig: targetConfig,
+            previous: previous,
+            deviceName: deviceName,
+            slotName: slotName,
+            reason: reason,
+            shouldRememberOnConfirm: shouldRememberOnConfirm,
+            shouldSaveSlotOnConfirm: shouldSaveSlotOnConfirm,
+            rememberLabel: rememberLabel,
+            timeoutSeconds: revertTimeoutSeconds
+        )
+        let pendingID = pending.id
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        let tickInterval = max(0.01, 1.0 * timeScale)
+        timer.schedule(deadline: .now() + tickInterval, repeating: tickInterval, leeway: .milliseconds(20))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            if self.shuttingDown || self.display.wedged || self.display.builtInRecoveryRequired {
+                self.cancelPendingDisplayRevert()
+                return
+            }
+            switch self.revertState.tick(id: pendingID) {
+            case .ignored:
+                break
+            case .countdown(let updated):
+                self.onRevertStateChange?(updated)
+            case .expired(let expired):
+                self.revertTimer?.cancel()
+                self.revertTimer = nil
+                Log.info("⏱️ 切屏安全确认超时（\(expired.totalSeconds) 秒），自动还原至切换前屏幕状态")
+                self.restoreDisplayFromRevertSnapshot(expired.previous)
+                self.onRevertStateChange?(nil)
+                self.onChange?()
+            }
+        }
+        revertTimer = timer
+        timer.resume()
+        Log.info("🛡️ 触发高风险切屏安全保护（\(reason)）：\(targetConfig.displaySummary)，\(pending.totalSeconds) 秒内未确认将自动还原")
+        onRevertStateChange?(pending)
+        return true
+    }
+
+    private func restoreDisplayFromRevertSnapshot(_ previous: DisplayRevertPreviousSnapshot) {
+        guard !shuttingDown, !display.wedged else { return }
+        switch previous {
+        case .virtualDisplay(let oldCfg, let oldPolicy):
+            if oldPolicy == .noAdjust && !connected {
+                setOverridePolicy(.automatic)
+            } else {
+                setOverridePolicy(oldPolicy)
+            }
+            display.create(oldCfg)
+        case .noVirtualDisplay(let oldPolicy):
+            if oldPolicy == .noAdjust && !connected {
+                setOverridePolicy(.automatic)
+            } else {
+                setOverridePolicy(oldPolicy)
+            }
+            display.remove()
+        }
+    }
+
+    /// 用户点击「保留 (↵)」：确认高风险切屏并延迟落盘记忆 / 槽位
+    @discardableResult
+    func confirmPendingDisplaySwitch() -> Bool {
+        revertTimer?.cancel()
+        revertTimer = nil
+        guard let confirmed = revertState.confirm() else { return false }
+        confirmedHighRiskSpecKeys.insert(DisplaySafetyGuard.specKey(for: confirmed.targetConfig))
+        let ep = confirmed.targetConfig.effectivePixels
+        if confirmed.shouldSaveSlotOnConfirm, let devName = confirmed.deviceName, let sName = confirmed.slotName {
+            let slotSaved = store.updateIf { cfg in
+                cfg.upsertSlot(
+                    NamedDisplaySlot(name: sName, width: ep.width, height: ep.height, hiDPI: confirmed.targetConfig.hiDPI),
+                    for: devName
+                )
+            }
+            if slotSaved {
+                Log.info("已确认保留高风险规格并保存槽位「\(sName)」：\(confirmed.targetConfig.sizeLabel)")
+            }
+        }
+        if confirmed.shouldRememberOnConfirm {
+            rememberIfEnabled(
+                width: ep.width,
+                height: ep.height,
+                hiDPI: confirmed.targetConfig.hiDPI,
+                label: confirmed.rememberLabel,
+                slotName: confirmed.slotName,
+                forDevice: confirmed.deviceName
+            )
+        }
+        Log.info("✅ 用户已确认保留高风险切屏规格：\(confirmed.targetConfig.displaySummary)")
+        onRevertStateChange?(nil)
+        onChange?()
+        return true
+    }
+
+    /// 用户点击「立即还原 (Esc)」：取消倒计时并立即回滚至切换前状态
+    @discardableResult
+    func revertPendingDisplaySwitch() -> Bool {
+        revertTimer?.cancel()
+        revertTimer = nil
+        guard let pending = revertState.revertNow() else { return false }
+        Log.info("↩️ 用户选择立即还原切屏：退出 \(pending.targetConfig.displaySummary)")
+        restoreDisplayFromRevertSnapshot(pending.previous)
+        onRevertStateChange?(nil)
+        onChange?()
+        return true
     }
 
     /// 开关打开、处于远控会话且私有 API 可用时才关闭物理屏；待机保活（keepWarm）期间绝不熄灭物理屏
@@ -396,6 +742,36 @@ final class Coordinator {
         return store.device(named: name) == nil
     }
 
+    /// 若当前控制端命中别名或静态设备，返回规范主设备名；否则返回原始控制端名
+    var canonicalCurrentDeviceName: String? {
+        guard let name = controllerName else { return nil }
+        return store.device(named: name)?.name ?? name
+    }
+
+    /// 已知设备（含别名命中）在当前活跃虚拟屏与静态默认配置不一致时，允许菜单栏一键回写为该设备默认
+    var canSaveCurrentSpecAsDefaultForKnownDevice: Bool {
+        guard let name = controllerName,
+              display.isActive,
+              let active = display.current,
+              active.hasSize,
+              let staticDev = store.device(named: name) else { return false }
+        if !staticDev.shouldApplyStaticResolution { return true }
+        let a = active.effectivePixels
+        let b = staticDev.effectivePixels
+        return a.width != b.width || a.height != b.height || active.hiDPI != staticDev.hiDPI
+    }
+
+    /// 菜单栏极简状态标签（当开启 `showCompactSpecInMenuBar` 时显示，如 `1080p 2x`）
+    var compactMenuBarSpecLabel: String? {
+        if display.isActive, let cur = display.current, cur.hasSize {
+            return cur.compactMenuBarLabel
+        }
+        if connected, let live = activeDisplaySnapshot {
+            return live.compactMenuBarLabel
+        }
+        return nil
+    }
+
     var needsRecovery: Bool {
         display.physicalOff
             || display.builtInDimmed
@@ -508,7 +884,8 @@ final class Coordinator {
                 guard let self, self.graceState.active, self.controllerName == nil, self.manualOverride == nil else { return }
                 self.graceState.cancel()
                 let hasValidFallback = self.store.config.shouldFallbackToLastOnUnknown
-                    && self.store.config.mostRecentCustomChoice() != nil
+                    && (self.store.config.effectiveUnknownFallbackSpec != nil
+                        || self.store.config.mostRecentCustomChoice() != nil)
                 if !hasValidFallback {
                     Log.info("重连后未识别到控制端名称且无可用回退规格，结束宽限期保留并清理虚拟屏")
                     self.display.remove()
@@ -528,6 +905,8 @@ final class Coordinator {
         guard !shuttingDown else { return }
         sessionEpoch &+= 1
         resetIdentificationProbes()
+        let hadUnconfirmedHighRiskSwitch = revertState.isActive
+        cancelPendingDisplayRevert()
         graceWorkItem?.cancel()
         graceWorkItem = nil
 
@@ -553,7 +932,7 @@ final class Coordinator {
         }
 
         let graceSec = store.config.effectiveDisconnectGraceSeconds
-        if !shuttingDown, !store.config.paused, graceSec > 0, display.isActive,
+        if !hadUnconfirmedHighRiskSwitch, !shuttingDown, !store.config.paused, graceSec > 0, display.isActive,
            graceState.begin(deviceName: previousController, config: display.current, graceSeconds: graceSec, now: Date()) {
             Log.info("进入断线复用宽限期（\(graceSec) 秒）：暂保留虚拟屏 \(display.current?.sizeLabel ?? "") 等待重连复用")
             // 若软关了外接物理屏，宽限期先通过 syncSessionState 触发恢复物理屏并将主屏交还物理屏（不重置已触顶的只读退避）
@@ -650,25 +1029,70 @@ final class Coordinator {
                 sessionNoAdjust: false,
                 allowUnknownFallback: true
             )
-            if case .useConfig(let cfg, .fallbackMostRecent) = plan {
+            switch plan {
+            case .useConfig(let cfg, .fallbackConfiguredSpec):
+                self.graceWorkItem?.cancel()
+                self.graceWorkItem = nil
+                self.graceState.cancel()
+                Log.info("持续未读到控制端名，套用独立安全桌面兜底规格：\(cfg.displaySummary)")
+                self.applyResolved(cfg)
+            case .useConfig(let cfg, .fallbackMostRecent):
                 self.graceWorkItem?.cancel()
                 self.graceWorkItem = nil
                 self.graceState.cancel()
                 Log.info("持续未读到控制端名，按容错开关回退最近一次虚拟屏规格：\(cfg.name) (\(cfg.sizeLabel))")
                 self.applyResolved(cfg)
+            default:
+                break
             }
         }
         unknownFallbackWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.5 * timeScale, execute: work)
     }
 
-    private func resolve(_ name: String) {
+    /// 未知控制端名主动探查（P1-4）：
+    /// - `forceOpenUUWindow == false`：展开菜单栏时的低成本节流探查（距上次 > 3s 才触发 `monitor.poke()`，不阻塞菜单）
+    /// - `forceOpenUUWindow == true`：用户点击「唤醒 UU远程 核对」时异步唤起 UU 主窗口并立即重查
+    func pokeForUnknownController(forceOpenUUWindow: Bool = false) {
+        guard !shuttingDown, connected, controllerName == nil, simulatedName == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !forceOpenUUWindow {
+            guard now - lastUnknownMenuPokeUptime >= 3.0 * timeScale else { return }
+            lastUnknownMenuPokeUptime = now
+            monitor.poke()
+            return
+        }
+        lastUnknownMenuPokeUptime = now
+        let showWindowFn = showUUMainWindowHandler
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            showWindowFn()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.shuttingDown, self.connected else { return }
+                self.monitor.poke()
+                self.onChange?()
+            }
+        }
+    }
+
+    /// 控制端名未能识别时，一键立即套用独立安全桌面兜底规格（默认 1080p 高清 2x）
+    @discardableResult
+    func applyUnknownDeviceFallbackNow() -> Bool {
+        guard !shuttingDown, !store.config.paused else { return false }
+        let spec = store.config.effectiveUnknownFallbackSpec ?? VirtualDisplaySpec.recommended1080p2x
+        let cfg = spec.toDeviceConfig(defaultName: "未识别设备兜底")
+        Log.info("手动套用未识别控制端默认高清兜底：\(spec.displaySummary)")
+        applyManualOverride(cfg, slotName: nil, remember: false, source: .verifiedPreset)
+        return true
+    }
+
+    private func resolve(_ name: String, switchSource: DisplaySwitchSource = .automatic) {
         guard !shuttingDown else { return }
         guard !store.config.paused else {
             onChange?()
             return
         }
         if controllerName != name {
+            cancelPendingDisplayRevert()
             // 从已知控制端 A 切换到已知控制端 B 时清除 A 的会话手动覆盖，避免 B 误继承 A 的规格
             if controllerName != nil {
                 setOverridePolicy(.automatic)
@@ -706,8 +1130,25 @@ final class Coordinator {
                 onChange?()
                 return
             }
+            let previous = captureCurrentRevertPreviousSnapshot()
+            let willSwitch = !display.matches(cfg)
+            if willSwitch {
+                cancelPendingDisplayRevert()
+            }
             applyResolved(cfg)
+            if willSwitch && cfg.hasSize {
+                _ = armRevertConfirmationIfNeeded(
+                    targetConfig: cfg,
+                    previous: previous,
+                    source: switchSource,
+                    deviceName: cfg.name,
+                    slotName: nil,
+                    shouldRememberOnConfirm: false,
+                    rememberLabel: cfg.name
+                )
+            }
         case .noAdjust(let reason):
+            cancelPendingDisplayRevert()
             graceState.cancel()
             if !display.isActive {
                 Log.info("「\(name)」不调整：\(reason)")
@@ -732,10 +1173,7 @@ final class Coordinator {
     }
 
     private func keepWarmConfig() -> DeviceConfig? {
-        guard let targetName = store.config.keepWarmDevice,
-              let cfg = store.device(named: targetName),
-              cfg.shouldApplyStaticResolution else { return nil }
-        return cfg
+        store.config.resolvedKeepWarmConfig()
     }
 
     private func applyKeepWarmIfIdle() {
@@ -791,6 +1229,7 @@ final class Coordinator {
         }
         cancelGraceRetention()
         if paused {
+            cancelPendingDisplayRevert()
             resetIdentificationProbes()
             setOverridePolicy(.automatic)
             display.remove()
@@ -803,15 +1242,22 @@ final class Coordinator {
         return true
     }
 
-    /// 菜单栏手动切换虚拟屏规格（传入 nil 则恢复自动按设备匹配）
-    func applyManualOverride(_ cfg: DeviceConfig?, slotName: String? = nil, remember: Bool = true) {
+    /// 菜单栏手动切换虚拟屏规格（传入 nil 则恢复自动按设备匹配；高风险规格在 15 秒确认前不写入长期记忆）
+    func applyManualOverride(
+        _ cfg: DeviceConfig?,
+        slotName: String? = nil,
+        remember: Bool = true,
+        source: DisplaySwitchSource = .verifiedPreset
+    ) {
         guard !shuttingDown else { return }
         cancelGraceRetention()
 
         if let cfg {
+            let previous = captureCurrentRevertPreviousSnapshot()
+            cancelPendingDisplayRevert()
             resetIdentificationProbes()
             let effective = DeviceConfig(
-                name: controllerName ?? cfg.name,
+                name: canonicalCurrentDeviceName ?? cfg.name,
                 kind: cfg.kind,
                 width: cfg.width,
                 height: cfg.height,
@@ -821,7 +1267,17 @@ final class Coordinator {
             setOverridePolicy(.manual(effective))
             Log.info("手动切换虚拟屏规格：\(cfg.name) (\(effective.sizeLabel))")
             display.create(effective)
-            if remember && connected {
+
+            let armedRevert = armRevertConfirmationIfNeeded(
+                targetConfig: effective,
+                previous: previous,
+                source: source,
+                deviceName: controllerName,
+                slotName: slotName,
+                shouldRememberOnConfirm: remember && connected,
+                rememberLabel: cfg.name
+            )
+            if !armedRevert && remember && connected {
                 rememberIfEnabled(
                     width: effective.effectivePixels.width,
                     height: effective.effectivePixels.height,
@@ -834,6 +1290,7 @@ final class Coordinator {
             return
         }
 
+        cancelPendingDisplayRevert()
         setOverridePolicy(.automatic)
         Log.info("恢复自动按设备匹配虚拟屏")
         if connected && !store.config.paused {
@@ -854,6 +1311,7 @@ final class Coordinator {
     /// 菜单栏显式选择「本机屏幕 / 不调整」；若开启记忆且已识别控制端，记为 .noAdjust 避免下次强行切屏
     func selectNoAdjustForCurrentSession(remember: Bool = true) {
         guard !shuttingDown else { return }
+        cancelPendingDisplayRevert()
         resetIdentificationProbes()
         // 仅在活跃远控会话中标记 .noAdjust，离线点选保持 .automatic 绝不泄漏到下次未知连入
         setOverridePolicy(connected ? .noAdjust : .automatic)
@@ -909,6 +1367,49 @@ final class Coordinator {
         return saved
     }
 
+    /// P1-1：将当前未识别在列表中的控制端连入名绑定为已有设备的别名，并立即切换至该设备规格
+    @discardableResult
+    func bindCurrentDeviceAsAlias(to targetDeviceName: String) -> Bool {
+        guard !shuttingDown, let currentName = controllerName else { return false }
+        let bound = store.updateIf { cfg in
+            cfg.bindAlias(currentName, toDeviceNamed: targetDeviceName)
+        }
+        guard bound else {
+            Log.info("❌ 将「\(currentName)」关联到「\(targetDeviceName)」失败（可能重名或写盘失败）")
+            onChange?()
+            return false
+        }
+        cancelPendingDisplayRevert()
+        setOverridePolicy(.automatic)
+        Log.info("已将「\(currentName)」关联为「\(targetDeviceName)」的别名，立即套用主设备配置")
+        if connected && !store.config.paused {
+            resolve(currentName)
+        } else {
+            onChange?()
+        }
+        return true
+    }
+
+    /// P1-1：已知设备（含别名命中）一键将当前生效虚拟屏规格回写为静态默认配置，并清理冲突记忆
+    @discardableResult
+    func updateKnownDeviceDefaultToCurrentSpec() -> Bool {
+        guard !shuttingDown, let name = controllerName, let active = display.current, active.hasSize else { return false }
+        let ep = active.effectivePixels
+        let updated = store.updateIf { cfg in
+            cfg.updateStaticSpecToCurrent(width: ep.width, height: ep.height, hiDPI: active.hiDPI, for: name)
+        }
+        guard updated else {
+            Log.info("❌ 回写「\(name)」默认配置失败（已回滚）：\(store.lastSaveError ?? "设备未找到或规格无效")")
+            onChange?()
+            return false
+        }
+        let canonical = canonicalCurrentDeviceName ?? name
+        setOverridePolicy(.automatic)
+        Log.info("已将当前规格（\(active.displaySummary)）设为「\(canonical)」默认配置")
+        onChange?()
+        return true
+    }
+
     @discardableResult
     func setRememberLastResolution(_ on: Bool) -> Bool {
         guard !shuttingDown else { return false }
@@ -926,13 +1427,14 @@ final class Coordinator {
     func applyCalibrationPreview(width: Int, height: Int, hiDPI: Bool) {
         guard !shuttingDown else { return }
         guard DeviceConfig.validSize.contains(width), DeviceConfig.validSize.contains(height) else { return }
-        let name = controllerName ?? display.current?.name ?? "窗口校准"
+        let name = canonicalCurrentDeviceName ?? display.current?.name ?? "窗口校准"
         let cfg = DeviceConfig(name: name, kind: .tablet, width: width, height: height, hiDPI: hiDPI, customEnabled: true)
-        applyManualOverride(cfg, remember: false)
+        applyManualOverride(cfg, remember: false, source: .verifiedPreset)
     }
 
     /// 校准器保存或 HTTP `POST /v1/fit-window` 调用：校验输入、原子持久化并应用分辨率；
-    /// 命名槽位超限、超长、关机态或配置落盘失败明确返回 ok=false / saved=false，绝不静默截断、分裂内存与磁盘或误报已保存。
+    /// 命名槽位超限、超长、关机态或配置落盘失败明确返回 ok=false / saved=false；
+    /// 若命中高风险规格保护，确认前不写入长期记忆，确认后再持久化。
     @discardableResult
     func applyWindowFit(
         device: String?,
@@ -940,7 +1442,8 @@ final class Coordinator {
         height: Int,
         hiDPI: Bool,
         save: Bool,
-        slotName: String?
+        slotName: String?,
+        source: DisplaySwitchSource = .windowSync
     ) -> (ok: Bool, width: Int, height: Int, logicalWidth: Int, logicalHeight: Int, hiDPI: Bool, saved: Bool, remembered: Bool, device: String?, slotName: String?, errorCode: WindowFitErrorCode?, errorMessage: String?) {
         let alignedW = width & ~1
         let alignedH = height & ~1
@@ -958,28 +1461,56 @@ final class Coordinator {
         }
 
         let currentController = controllerName
+        let candidateCfg = DeviceConfig(
+            name: AppConfig.sanitizeDeviceName(device) ?? currentController ?? "窗口适配",
+            kind: .tablet,
+            width: alignedW,
+            height: alignedH,
+            hiDPI: hiDPI,
+            customEnabled: true
+        )
+        let riskReason = DisplaySafetyGuard.assessRisk(
+            spec: candidateCfg,
+            source: source,
+            confirmedSpecKeys: confirmedHighRiskSpecKeys
+        )
+
         let outcome: WindowFitSaveOutcome
-        do {
-            outcome = try store.tryUpdate { appCfg in
-                appCfg.applyWindowFitPersistence(
-                    device: device,
-                    fallbackController: currentController,
-                    width: alignedW,
-                    height: alignedH,
-                    hiDPI: hiDPI,
-                    save: save,
-                    slotName: slotName
+        if riskReason != nil {
+            // 高风险规格先做只读干跑校验，确认前绝不将高风险规格写入长期 lastUsedByDevice 记忆
+            var dryConfig = store.config
+            outcome = dryConfig.applyWindowFitPersistence(
+                device: device,
+                fallbackController: currentController,
+                width: alignedW,
+                height: alignedH,
+                hiDPI: hiDPI,
+                save: save,
+                slotName: slotName
+            )
+        } else {
+            do {
+                outcome = try store.tryUpdate { appCfg in
+                    appCfg.applyWindowFitPersistence(
+                        device: device,
+                        fallbackController: currentController,
+                        width: alignedW,
+                        height: alignedH,
+                        hiDPI: hiDPI,
+                        save: save,
+                        slotName: slotName
+                    )
+                }
+            } catch {
+                Log.info("❌ 窗口适配配置落盘失败（已回滚内存状态）：\(error.localizedDescription)")
+                return (
+                    false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false, false,
+                    AppConfig.sanitizeDeviceName(device) ?? AppConfig.sanitizeDeviceName(currentController),
+                    AppConfig.sanitizeSlotName(slotName),
+                    .persistFailed,
+                    error.localizedDescription
                 )
             }
-        } catch {
-            Log.info("❌ 窗口适配配置落盘失败（已回滚内存状态）：\(error.localizedDescription)")
-            return (
-                false, alignedW, alignedH, fallbackLogicalW, fallbackLogicalH, hiDPI, false, false,
-                AppConfig.sanitizeDeviceName(device) ?? AppConfig.sanitizeDeviceName(currentController),
-                AppConfig.sanitizeSlotName(slotName),
-                .persistFailed,
-                error.localizedDescription
-            )
         }
 
         guard outcome.ok else {
@@ -992,13 +1523,37 @@ final class Coordinator {
 
         let displayName = outcome.device ?? "窗口适配"
         let cfg = DeviceConfig(name: displayName, kind: .tablet, width: alignedW, height: alignedH, hiDPI: hiDPI, customEnabled: true)
+        let previous = captureCurrentRevertPreviousSnapshot()
 
+        cancelPendingDisplayRevert()
         resetIdentificationProbes()
         cancelGraceRetention()
         setOverridePolicy(.manual(cfg))
         display.create(cfg)
 
         let ls = cfg.logicalSize
+        if riskReason != nil {
+            let deferRemember = outcome.remembered || (save && outcome.device != nil && store.config.shouldRememberLastResolution)
+            let deferSlot = save && outcome.slotName != nil && outcome.device != nil
+            _ = armRevertConfirmationIfNeeded(
+                targetConfig: cfg,
+                previous: previous,
+                source: source,
+                deviceName: outcome.device,
+                slotName: outcome.slotName,
+                shouldRememberOnConfirm: deferRemember,
+                shouldSaveSlotOnConfirm: deferSlot,
+                rememberLabel: outcome.slotName ?? "窗口适配"
+            )
+            Log.info("窗口适配应用（高风险待确认）：\(displayName) → \(cfg.sizeLabel)")
+            onChange?()
+            return (
+                true, alignedW, alignedH, ls.width, ls.height, hiDPI, false, false,
+                outcome.device, outcome.slotName, nil,
+                "已切换至 \(cfg.displaySummary)，请在 \(revertTimeoutSeconds) 秒内点击「保留」确认\(save ? "后再保存记忆" : "")"
+            )
+        }
+
         Log.info("窗口适配应用：\(displayName) → \(cfg.sizeLabel)\(outcome.slotName.map { " [\($0)]" } ?? "")\(outcome.saved ? "（已保存）" : "")")
         onChange?()
         return (
@@ -1011,7 +1566,7 @@ final class Coordinator {
     @discardableResult
     func toggleCurrentHiDPI() -> Bool {
         guard !shuttingDown, let info = currentHiDPIToggleInfo, info.canToggle else { return false }
-        let targetName = controllerName ?? display.current?.name ?? "当前屏幕"
+        let targetName = canonicalCurrentDeviceName ?? display.current?.name ?? "当前屏幕"
         let baseKind = display.current?.kind ?? store.device(named: targetName)?.kind ?? .computer
         let nextCfg = DeviceConfig(
             name: targetName,
@@ -1022,7 +1577,7 @@ final class Coordinator {
             customEnabled: true
         )
         Log.info("一键切换高清模式：显示 \(info.logicalWidth)×\(info.logicalHeight) → \(info.targetHiDPI ? "2x 高清" : "1x 标准")（\(info.targetPixelWidth)×\(info.targetPixelHeight)）")
-        applyManualOverride(nextCfg, slotName: nil, remember: true)
+        applyManualOverride(nextCfg, slotName: nil, remember: true, source: .manualHiDPIToggle)
         return true
     }
 
@@ -1034,22 +1589,28 @@ final class Coordinator {
     }
 
     /// 配置变更后，若正在被控则按新配置重新应用；否则刷新待机保活。
-    /// 若用户刚刚在设置页修改的是当前正在连接的设备，主动解除陈旧的 manualOverride / sessionNoAdjust 并立即生效。
+    /// 若用户刚刚在设置页修改的是当前正在连接的设备（含别名命中主设备），主动解除陈旧的 manualOverride / sessionNoAdjust 并立即生效。
     func configChanged(editedDeviceNames: Set<String> = []) {
         guard !shuttingDown else { return }
         let activeName = simulatedName ?? controllerName ?? monitor.currentController
+        let canonicalActive = activeName.map { store.config.canonicalDeviceName(for: $0) }
         let editedCurrentDevice: Bool
         if let activeName, !editedDeviceNames.isEmpty {
             let activeNorm = AppConfig.normalizeKey(activeName)
+            let canonicalNorm = canonicalActive.map { AppConfig.normalizeKey($0) } ?? ""
             editedCurrentDevice = editedDeviceNames.contains { raw in
-                raw == activeName || (!activeNorm.isEmpty && AppConfig.normalizeKey(raw) == activeNorm)
+                let rawNorm = AppConfig.normalizeKey(raw)
+                return raw == activeName
+                    || raw == canonicalActive
+                    || (!activeNorm.isEmpty && rawNorm == activeNorm)
+                    || (!canonicalNorm.isEmpty && rawNorm == canonicalNorm)
             }
         } else {
             editedCurrentDevice = false
         }
 
         if editedCurrentDevice && (manualOverride != nil || sessionNoAdjust) {
-            Log.info("当前连接设备「\(activeName ?? "")」的默认配置已更新，自动解除旧手动覆盖并立即应用新规格")
+            Log.info("当前连接设备「\(canonicalActive ?? activeName ?? "")」的默认配置已更新，自动解除旧手动覆盖并立即应用新规格")
             setOverridePolicy(.automatic)
         }
 
@@ -1060,7 +1621,7 @@ final class Coordinator {
         }
         if connected, !store.config.paused {
             if let name = activeName {
-                resolve(name)
+                resolve(name, switchSource: editedCurrentDevice ? .userCustomSettings : .automatic)
             } else {
                 handleConnect()
             }
@@ -1076,6 +1637,7 @@ final class Coordinator {
         var flipped = current
         flipped.width = current.height
         flipped.height = current.width
+        cancelPendingDisplayRevert()
         resetIdentificationProbes()
         cancelGraceRetention()
         setOverridePolicy(.manual(flipped))
@@ -1181,6 +1743,7 @@ final class Coordinator {
         }
         transitionLifecycle(to: .shuttingDown)
         sessionEpoch &+= 1
+        cancelPendingDisplayRevert(notify: true)
         cancelTimers()
         graceState.cancel()
         if let wakeObserver {

@@ -94,6 +94,11 @@ struct LiveDisplaySnapshot: Equatable, Hashable {
         return "显示 \(logicalWidth)×\(logicalHeight) · 1x 标准"
     }
 
+    /// 菜单栏极简紧凑规格标签（如 `1080p 2x`、`2K 2x`、`1440×900 1x`）
+    var compactMenuBarLabel: String {
+        DeviceConfig.compactLabel(logicalWidth: logicalWidth, logicalHeight: logicalHeight, hiDPI: isHiDPI)
+    }
+
     var refreshRateText: String? {
         guard refreshRate > 0 else { return nil }
         let rounded = refreshRate.rounded()

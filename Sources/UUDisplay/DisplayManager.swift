@@ -25,7 +25,8 @@ struct SavedDisplayState: Codable, Equatable {
     func matches(_ id: CGDirectDisplayID) -> Bool {
         let origin = CGDisplayBounds(id).origin
         if abs(origin.x - x) > 1.0 || abs(origin.y - y) > 1.0 { return false }
-        if let w = width, let h = height, let mode = CGDisplayCopyDisplayMode(id) {
+        if let w = width, let h = height {
+            guard let mode = CGDisplayCopyDisplayMode(id) else { return false }
             if mode.width != w || mode.height != h { return false }
             if let pw = pixelWidth, let ph = pixelHeight,
                (mode.pixelWidth != pw || mode.pixelHeight != ph) {

@@ -854,8 +854,51 @@ private func httpRequest(
             let parsedLogic = try! JSONDecoder().decode(FitWindowResponse.self, from: Data(logicResp.bodyText.utf8))
             precondition(parsedLogic.ok && parsedLogic.width == 3840 && parsedLogic.height == 2160 && parsedLogic.logicalWidth == 1920 && parsedLogic.logicalHeight == 1080 && parsedLogic.hiDPI == true,
                          "HTTP /v1/fit-window logicalMode=true 返回不符：\(parsedLogic)")
+            // P1-7 顺带校验成功处理 /v1/fit-window 后，edgeServer 已记录最近同步事件
+            precondition(edgeServer.lastSyncEvent?.deviceName == "home win11" && edgeServer.lastSyncEvent?.width == 3840 && edgeServer.lastSyncEvent?.height == 2160 && edgeServer.lastSyncEvent?.hiDPI == true,
+                         "WindowSyncServer 成功处理 /v1/fit-window 后应记录 lastSyncEvent，实际 \(String(describing: edgeServer.lastSyncEvent))")
         }
 
-        print("PASS: WindowSyncServer real localhost HTTP (401/400/200/404/408-no-side-effect/409/413-overflow/500/503-limit/100-continue/dup-CL/TE, atomic 0600 token, 16KB limit, input normalization, P0 logicalMode 2x scaling/clamping) & WindowSyncClient timeout-cancel/minimal-ok-false/URL/inf guards & explicit state transition tables")
+        // 14. P1-7 回归：局域网 / Tailscale IPv4 分类、优先级排序与只读 getifaddrs 探测
+        do {
+            precondition(NetworkAddressDetector.classifyIPv4("127.0.0.1") == nil)
+            precondition(NetworkAddressDetector.classifyIPv4("169.254.10.20") == nil)
+            precondition(NetworkAddressDetector.classifyIPv4("0.0.0.0") == nil)
+            precondition(NetworkAddressDetector.classifyIPv4("224.0.0.251") == nil)
+            precondition(NetworkAddressDetector.classifyIPv4("255.255.255.255") == nil)
+            precondition(NetworkAddressDetector.classifyIPv4("not-an-ip") == nil)
+            precondition(NetworkAddressDetector.classifyIPv4("192.168.1.300") == nil)
+
+            precondition(NetworkAddressDetector.classifyIPv4("100.64.0.1") == .tailscale)
+            precondition(NetworkAddressDetector.classifyIPv4("100.100.50.8") == .tailscale)
+            precondition(NetworkAddressDetector.classifyIPv4("100.127.255.254") == .tailscale)
+            precondition(NetworkAddressDetector.classifyIPv4("100.63.255.254") == .lan)
+            precondition(NetworkAddressDetector.classifyIPv4("100.128.0.1") == .lan)
+            precondition(NetworkAddressDetector.classifyIPv4("192.168.1.88") == .lan)
+            precondition(NetworkAddressDetector.classifyIPv4("10.0.0.12") == .lan)
+            precondition(NetworkAddressDetector.classifyIPv4("172.16.8.9") == .lan)
+
+            let ranked = NetworkAddressDetector.rankAndDeduplicate([
+                ("bridge0", "192.168.64.1"),
+                ("utun4", "100.88.12.34"),
+                ("en1", "192.168.1.99"),
+                ("en0", "192.168.1.88"),
+                ("en0", "192.168.1.88"), // 重复 IP 去重
+                ("lo0", "127.0.0.1"),
+                ("en2", "169.254.9.9"),
+            ])
+            precondition(ranked.map(\.ip) == ["192.168.1.88", "192.168.1.99", "100.88.12.34", "192.168.64.1"],
+                         "IPv4 排序必须优先 en0 → en1 → Tailscale → 其他接口并去重过滤，实际 \(ranked)")
+            precondition(ranked[0].kind == .lan && ranked[2].kind == .tailscale)
+            precondition(ranked[2].displayLabel == "Tailscale · 100.88.12.34 (utun4)")
+
+            // 只读探测本机真实活跃 IPv4 接口不崩溃且不含回环/链路本地地址
+            let liveIPs = NetworkAddressDetector.detectHostIPv4Addresses()
+            for addr in liveIPs {
+                precondition(NetworkAddressDetector.classifyIPv4(addr.ip) != nil, "探测结果不应包含回环或链路本地地址：\(addr)")
+            }
+        }
+
+        print("PASS: WindowSyncServer real localhost HTTP (401/400/200/404/408-no-side-effect/409/413-overflow/500/503-limit/100-continue/dup-CL/TE, atomic 0600 token, 16KB limit, input normalization, P0 logicalMode 2x scaling/clamping, P1 IPv4 LAN/Tailscale detector & lastSyncEvent) & WindowSyncClient timeout-cancel/minimal-ok-false/URL/inf guards & explicit state transition tables")
     }
 }

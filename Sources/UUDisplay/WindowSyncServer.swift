@@ -8,6 +8,142 @@ import Foundation
 import Network
 import Security
 
+// MARK: - 本机局域网 / Tailscale IPv4 纯只读探测（P1-7）
+
+enum DetectedHostAddressKind: String, Codable, Equatable {
+    case tailscale
+    case lan
+}
+
+struct DetectedHostAddress: Equatable, Hashable, Identifiable {
+    let interfaceName: String
+    let ip: String
+    let kind: DetectedHostAddressKind
+
+    var id: String { "\(interfaceName)|\(ip)" }
+
+    var displayLabel: String {
+        switch kind {
+        case .tailscale: return "Tailscale · \(ip) (\(interfaceName))"
+        case .lan: return "局域网 · \(ip) (\(interfaceName))"
+        }
+    }
+}
+
+struct WindowSyncLastEvent: Equatable {
+    let timestamp: Date
+    let deviceName: String
+    let width: Int
+    let height: Int
+    let hiDPI: Bool
+    let slotName: String?
+
+    var logicalSize: (width: Int, height: Int) {
+        let ep = hiDPI ? (width & ~1, height & ~1) : (width, height)
+        return hiDPI ? (ep.0 / 2, ep.1 / 2) : ep
+    }
+
+    var summaryText: String {
+        let ls = logicalSize
+        let scale = hiDPI ? "2x 高清" : "1x 标准"
+        let slot = slotName.map { " [\($0)]" } ?? ""
+        return "\(deviceName) · 显示 \(ls.width)×\(ls.height) · \(scale)\(slot)"
+    }
+}
+
+enum NetworkAddressDetector {
+    /// 纯函数校验并分类 IPv4：排除回环 (127.0.0.0/8)、未指定 (0.0.0.0/8)、链路本地 (169.254.0.0/16) 与组播/保留地址 (>= 224.0.0.0)；
+    /// 识别 Tailscale CGNAT (100.64.0.0/10) 与局域网 IPv4 地址。
+    static func classifyIPv4(_ ip: String) -> DetectedHostAddressKind? {
+        let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var octets: [Int] = []
+        octets.reserveCapacity(4)
+        for p in parts {
+            guard !p.isEmpty, p.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let v = Int(p), (0...255).contains(v) else {
+                return nil
+            }
+            octets.append(v)
+        }
+        let a = octets[0], b = octets[1]
+        // 排除 0.x.x.x, 127.x.x.x (loopback), 169.254.x.x (APIPA link-local), >= 224.x.x.x (multicast/reserved)
+        if a == 0 || a == 127 || a >= 224 { return nil }
+        if a == 169 && b == 254 { return nil }
+        // Tailscale CGNAT 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
+        if a == 100 && (64...127).contains(b) {
+            return .tailscale
+        }
+        return .lan
+    }
+
+    /// 按使用直觉排序并按 IP 去重：优先常见物理网口局域网 (en0/en1)，其次 Tailscale (100.64/10)，其次其他活跃接口
+    static func rankAndDeduplicate(_ raw: [(interfaceName: String, ip: String)]) -> [DetectedHostAddress] {
+        var candidates: [DetectedHostAddress] = []
+        for (iface, ip) in raw {
+            guard let kind = classifyIPv4(ip) else { continue }
+            candidates.append(DetectedHostAddress(interfaceName: iface, ip: ip, kind: kind))
+        }
+        func priority(_ addr: DetectedHostAddress) -> Int {
+            switch addr.kind {
+            case .lan:
+                if addr.interfaceName == "en0" { return 0 }
+                if addr.interfaceName == "en1" { return 1 }
+                if addr.interfaceName.hasPrefix("en") { return 2 }
+                return 4
+            case .tailscale:
+                return 3
+            }
+        }
+        candidates.sort { lhs, rhs in
+            let pl = priority(lhs), pr = priority(rhs)
+            if pl != pr { return pl < pr }
+            if lhs.interfaceName != rhs.interfaceName { return lhs.interfaceName < rhs.interfaceName }
+            return lhs.ip < rhs.ip
+        }
+        var seenIP: Set<String> = []
+        var result: [DetectedHostAddress] = []
+        for item in candidates where !seenIP.contains(item.ip) {
+            seenIP.insert(item.ip)
+            result.append(item)
+        }
+        return result
+    }
+
+    /// 基于 POSIX getifaddrs 只读枚举本机活跃 IPv4 接口（仅 IFF_UP && !IFF_LOOPBACK）
+    static func detectHostIPv4Addresses() -> [DetectedHostAddress] {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard Darwin.getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else {
+            return []
+        }
+        defer { Darwin.freeifaddrs(first) }
+
+        var raw: [(interfaceName: String, ip: String)] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard let sa = current.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let ifaceName = String(cString: current.pointee.ifa_name)
+            var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let rc = Darwin.getnameinfo(
+                sa,
+                socklen_t(sa.pointee.sa_len),
+                &hostname,
+                socklen_t(hostname.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard rc == 0 else { continue }
+            let ip = String(cString: hostname)
+            raw.append((interfaceName: ifaceName, ip: ip))
+        }
+        return rankAndDeduplicate(raw)
+    }
+}
+
 enum WindowSyncTokenStore {
     static let defaultURL = ConfigStore.dir.appendingPathComponent("window-sync-token")
 
@@ -494,6 +630,7 @@ final class WindowSyncServer {
     private var listener: NWListener?
     private var _serverGeneration: UInt64 = 0
     private var _state: ServerState = .stopped(lastError: nil)
+    private var _lastSyncEvent: WindowSyncLastEvent?
     /// 仅在 self.queue 上读写：限制并发连接数并跟踪在途连接（`activeEntries.count` 为唯一并发数真相源）
     private var activeEntries: [ObjectIdentifier: (connection: NWConnection, timeout: DispatchWorkItem, gate: RequestGate)] = [:]
 
@@ -563,6 +700,18 @@ final class WindowSyncServer {
         case .waiting(_, _, let err), .failed(let err): return err
         case .starting, .running: return nil
         }
+    }
+
+    var lastSyncEvent: WindowSyncLastEvent? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _lastSyncEvent
+    }
+
+    private func recordSyncEvent(_ event: WindowSyncLastEvent) {
+        stateLock.lock()
+        _lastSyncEvent = event
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in self?.onStateChange?() }
     }
 
     /// 懒加载 Token（仅在真正读取或启动服务时才创建/访问磁盘文件，避免离线渲染或未启用服务时提前落盘）
@@ -903,6 +1052,16 @@ final class WindowSyncServer {
                         return
                     }
                     let resp = handler(decoded, norm.width, norm.height, norm.hiDPI)
+                    if resp.ok {
+                        self.recordSyncEvent(WindowSyncLastEvent(
+                            timestamp: Date(),
+                            deviceName: resp.device ?? decoded.device ?? "未知控制端",
+                            width: resp.width,
+                            height: resp.height,
+                            hiDPI: resp.hiDPI,
+                            slotName: resp.slotName
+                        ))
+                    }
                     let enc = JSONEncoder()
                     enc.outputFormatting = [.sortedKeys]
                     if let data = try? enc.encode(resp) {

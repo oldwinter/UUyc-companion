@@ -14,6 +14,7 @@ final class WizardModel: ObservableObject {
     }
     @Published var rememberedByDevice: [String: RememberedDisplayChoice] = [:]
     @Published var slotsByDevice: [String: [NamedDisplaySlot]] = [:]
+    @Published var expandedSlotDevices: Set<String> = []
     @Published var activeControllerName: String? = nil
     @Published var liveDisplay: LiveDisplaySnapshot? = nil
     @Published var message: String?
@@ -69,7 +70,7 @@ final class WizardModel: ObservableObject {
             )
             rows = [
                 DeviceConfig(name: "iPad Air 11\"", kind: .tablet, width: 2360, height: 1640, hiDPI: true, uuComputer: false, platform: "ios", customEnabled: true),
-                DeviceConfig(name: "vivo X Fold6", kind: .phone, width: 2312, height: 2504, hiDPI: true, uuComputer: false, platform: "android", customEnabled: true),
+                DeviceConfig(name: "vivoV2545A", kind: .phone, width: 2312, height: 2504, hiDPI: true, uuComputer: false, platform: "android", customEnabled: true, aliases: ["vivo X Fold6"]),
                 DeviceConfig(name: "iPhone 17 Pro", kind: .phone, width: 2622, height: 1206, hiDPI: true, uuComputer: false, platform: "ios", customEnabled: true),
                 DeviceConfig(name: "Windows 办公本", kind: .computer, width: 3840, height: 2160, hiDPI: true, uuComputer: true, platform: "windows", customEnabled: true),
                 DeviceConfig(name: "MacBook Pro 14\"", kind: .computer, width: 0, height: 0, hiDPI: true, uuComputer: true, platform: "macos", customEnabled: false),
@@ -83,6 +84,7 @@ final class WizardModel: ObservableObject {
                     NamedDisplaySlot(name: "全屏", width: 5120, height: 2880, hiDPI: true),
                 ],
             ]
+            expandedSlotDevices = ["Windows 办公本"]
             collapsedComputers = false
             collapsedMobiles = false
             collapsedQuickSpecs = true
@@ -165,14 +167,105 @@ final class WizardModel: ObservableObject {
         rememberedByDevice = cfg.lastUsedByDevice ?? [:]
         slotsByDevice = cfg.savedSlotsByDevice ?? [:]
         quickSpecs = cfg.effectiveQuickSpecs
-        // 同步外部（如菜单栏一键保存当前规格）新增的非脏设备行，绝不覆盖用户正在编辑的脏行
-        let existingNames = Set(rows.map(\.name))
+        // 同步外部（如菜单栏一键保存/关联别名）新增或更新的非脏设备行，绝不覆盖用户正在编辑的脏行
+        let storedByName = Dictionary(cfg.devices.map { ($0.name, $0) }, uniquingKeysWith: { _, latest in latest })
+        var needsSync = false
+        var syncedRows = rows
+        for idx in syncedRows.indices {
+            let name = syncedRows[idx].name
+            if !dirtyDeviceNames.contains(name), let stored = storedByName[name], syncedRows[idx] != stored {
+                syncedRows[idx] = stored
+                needsSync = true
+            }
+        }
+        let existingNames = Set(syncedRows.map(\.name))
         let externalNew = cfg.devices.filter { !existingNames.contains($0.name) && !dirtyDeviceNames.contains($0.name) }
         if !externalNew.isEmpty {
+            syncedRows.append(contentsOf: externalNew)
+            needsSync = true
+        }
+        if needsSync {
             loading = true
-            rows.append(contentsOf: externalNew)
+            rows = syncedRows
             loading = false
             updateDefaultCollapse()
+        }
+    }
+
+    func remembered(for deviceName: String) -> RememberedDisplayChoice? {
+        if let direct = rememberedByDevice[deviceName] { return direct }
+        let cfg = store.config
+        return cfg.rememberedChoice(for: deviceName)
+    }
+
+    func slots(for deviceName: String) -> [NamedDisplaySlot] {
+        if let direct = slotsByDevice[deviceName], !direct.isEmpty { return direct }
+        return store.config.savedSlots(for: deviceName)
+    }
+
+    func toggleSlotsExpanded(for deviceName: String) {
+        if expandedSlotDevices.contains(deviceName) {
+            expandedSlotDevices.remove(deviceName)
+        } else {
+            expandedSlotDevices.insert(deviceName)
+        }
+    }
+
+    func removeSlot(named slotName: String, for deviceName: String) {
+        cancelPendingDebouncedSave()
+        onSaveFailed?()
+        let dirtyRows = currentDirtyRows()
+        var changedNames: Set<String> = []
+        let saved = store.update { cfg in
+            changedNames = cfg.mergeEditedDeviceRows(dirtyRows, clearRememberedForEdited: true)
+            _ = cfg.removeSlot(named: slotName, for: deviceName)
+        }
+        reloadMetadataFromStore()
+        if saved {
+            markCommittedDirtyRows(dirtyRows)
+            if slots(for: deviceName).isEmpty {
+                expandedSlotDevices.remove(deviceName)
+            }
+            setStatusMessage("已删除「\(deviceName)」的窗口槽位「\(slotName)」。")
+            onSavedDevices?(changedNames)
+            onSaved?()
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 删除槽位「\(slotName)」写盘失败（已回滚）：\(detail)")
+            rollbackRowsFromStore()
+            setErrorMessage("删除槽位失败（已恢复原配置）：\(detail)")
+        }
+    }
+
+    func removeAlias(_ alias: String, from deviceName: String) {
+        cancelPendingDebouncedSave()
+        onSaveFailed?()
+        let otherDirtyRows = currentDirtyRows().filter { $0.name != deviceName }
+        var changedNames: Set<String> = []
+        let saved = store.update { cfg in
+            changedNames = cfg.mergeEditedDeviceRows(otherDirtyRows, clearRememberedForEdited: true)
+            if cfg.removeAlias(alias, fromDeviceNamed: deviceName) {
+                changedNames.insert(deviceName)
+            }
+        }
+        if saved {
+            if let updated = store.device(named: deviceName),
+               let idx = rows.firstIndex(where: { $0.name == deviceName }) {
+                loading = true
+                rows[idx] = updated
+                loading = false
+            }
+            dirtyDeviceNames.remove(deviceName)
+            markCommittedDirtyRows(otherDirtyRows)
+            reloadMetadataFromStore()
+            setStatusMessage("已从「\(deviceName)」移除别名「\(alias)」。")
+            onSavedDevices?(changedNames)
+            onSaved?()
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 移除别名「\(alias)」写盘失败（已回滚）：\(detail)")
+            rollbackRowsFromStore()
+            setErrorMessage("移除别名失败（已恢复原配置）：\(detail)")
         }
     }
 
@@ -181,7 +274,11 @@ final class WizardModel: ObservableObject {
         if active == name { return true }
         let normA = AppConfig.normalizeKey(active)
         let normB = AppConfig.normalizeKey(name)
-        return !normA.isEmpty && normA == normB
+        if !normA.isEmpty && normA == normB { return true }
+        if let row = rows.first(where: { $0.name == name }), row.matchesAlias(active) {
+            return true
+        }
+        return false
     }
 
     func updateLiveContext(controllerName: String?, liveDisplay: LiveDisplaySnapshot?) {
@@ -617,10 +714,14 @@ struct DeviceRow: View {
     var isCurrentConnected: Bool = false
     var liveDisplay: LiveDisplaySnapshot? = nil
     var remembered: RememberedDisplayChoice? = nil
-    var slotCount: Int = 0
+    var slots: [NamedDisplaySlot] = []
+    var slotsExpanded: Bool = false
     var onApplyLiveDisplay: (() -> Void)? = nil
     var onApplyRememberedAsDefault: (() -> Void)? = nil
     var onForgetMemory: (() -> Void)? = nil
+    var onRemoveAlias: ((String) -> Void)? = nil
+    var onToggleSlotsExpanded: (() -> Void)? = nil
+    var onRemoveSlot: ((String) -> Void)? = nil
 
     /// 两档：不指定 / 自定义（解除电脑组限制，使用 customEnabled 独立记录，不篡改设备类型）
     private var customBinding: Binding<Bool> {
@@ -783,6 +884,39 @@ struct DeviceRow: View {
                 }
             }
 
+            // P1-1：已绑定设备别名紧凑展示与单项移除
+            let aliases = cfg.normalizedAliases
+            if !aliases.isEmpty {
+                HStack(spacing: 6) {
+                    Text("别名：")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(aliases, id: \.self) { alias in
+                        HStack(spacing: 4) {
+                            Text(verbatim: alias)
+                                .font(.caption)
+                                .lineLimit(1)
+                            if let onRemoveAlias {
+                                Button {
+                                    onRemoveAlias(alias)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("移除别名「\(alias)」")
+                            }
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.leading, 44)
+            }
+
             if cfg.isCustomModeSelected, let live = liveDisplay, let onApplyLiveDisplay {
                 HStack(spacing: 8) {
                     Button {
@@ -804,7 +938,7 @@ struct DeviceRow: View {
                 .padding(.leading, 44)
             }
 
-            if remembered != nil || slotCount > 0 {
+            if remembered != nil || !slots.isEmpty {
                 HStack(spacing: 8) {
                     if let remembered {
                         let conflicts = remembered.conflictsWithStatic(cfg)
@@ -828,13 +962,55 @@ struct DeviceRow: View {
                                 .font(.caption)
                         }
                     }
-                    if slotCount > 0 {
-                        Text(verbatim: "· 已存 \(slotCount) 个窗口槽位")
+                    if !slots.isEmpty {
+                        Button {
+                            onToggleSlotsExpanded?()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(verbatim: "已存 \(slots.count) 个窗口槽位")
+                                Image(systemName: slotsExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击展开或收起已保存的窗口槽位列表")
                     }
                 }
                 .padding(.leading, 44)
+            }
+
+            // P1-7：设置页可展开槽位管理列表（展示槽位名 · 显示大小 · 1x/2x 与渲染像素，支持单项删除）
+            if slotsExpanded && !slots.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(slots) { slot in
+                        HStack(spacing: 8) {
+                            Image(systemName: "rectangle.inset.filled")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(verbatim: slot.name)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Text(verbatim: "· \(slot.displaySummary)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            if let onRemoveSlot {
+                                Button("删除") { onRemoveSlot(slot.name) }
+                                    .buttonStyle(.link)
+                                    .foregroundStyle(.red)
+                                    .font(.caption)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
+                    }
+                }
+                .padding(.leading, 44)
+                .padding(.top, 2)
             }
 
             if cfg.isCustomModeSelected {
@@ -1000,15 +1176,21 @@ struct WizardView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                 ForEach(mobiles, id: \.wrappedValue.id) { binding in
                                     let name = binding.wrappedValue.name
+                                    let mem = model.remembered(for: name)
+                                    let devSlots = model.slots(for: name)
                                     DeviceRow(
                                         cfg: binding,
                                         isCurrentConnected: model.isDeviceCurrentlyConnected(name),
                                         liveDisplay: model.liveDisplay,
-                                        remembered: model.rememberedByDevice[name],
-                                        slotCount: model.slotsByDevice[name]?.count ?? 0,
+                                        remembered: mem,
+                                        slots: devSlots,
+                                        slotsExpanded: model.expandedSlotDevices.contains(name),
                                         onApplyLiveDisplay: model.liveDisplay != nil ? { model.applyLiveDisplay(to: name) } : nil,
-                                        onApplyRememberedAsDefault: model.rememberedByDevice[name] != nil ? { model.applyRememberedAsDefault(for: name) } : nil,
-                                        onForgetMemory: model.rememberedByDevice[name] != nil ? { model.forgetMemory(for: name) } : nil
+                                        onApplyRememberedAsDefault: mem != nil ? { model.applyRememberedAsDefault(for: name) } : nil,
+                                        onForgetMemory: mem != nil ? { model.forgetMemory(for: name) } : nil,
+                                        onRemoveAlias: { alias in model.removeAlias(alias, from: name) },
+                                        onToggleSlotsExpanded: { model.toggleSlotsExpanded(for: name) },
+                                        onRemoveSlot: { slotName in model.removeSlot(named: slotName, for: name) }
                                     )
                                 }
                             }
@@ -1026,15 +1208,21 @@ struct WizardView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                 ForEach(computers, id: \.wrappedValue.id) { binding in
                                     let name = binding.wrappedValue.name
+                                    let mem = model.remembered(for: name)
+                                    let devSlots = model.slots(for: name)
                                     DeviceRow(
                                         cfg: binding,
                                         isCurrentConnected: model.isDeviceCurrentlyConnected(name),
                                         liveDisplay: model.liveDisplay,
-                                        remembered: model.rememberedByDevice[name],
-                                        slotCount: model.slotsByDevice[name]?.count ?? 0,
+                                        remembered: mem,
+                                        slots: devSlots,
+                                        slotsExpanded: model.expandedSlotDevices.contains(name),
                                         onApplyLiveDisplay: model.liveDisplay != nil ? { model.applyLiveDisplay(to: name) } : nil,
-                                        onApplyRememberedAsDefault: model.rememberedByDevice[name] != nil ? { model.applyRememberedAsDefault(for: name) } : nil,
-                                        onForgetMemory: model.rememberedByDevice[name] != nil ? { model.forgetMemory(for: name) } : nil
+                                        onApplyRememberedAsDefault: mem != nil ? { model.applyRememberedAsDefault(for: name) } : nil,
+                                        onForgetMemory: mem != nil ? { model.forgetMemory(for: name) } : nil,
+                                        onRemoveAlias: { alias in model.removeAlias(alias, from: name) },
+                                        onToggleSlotsExpanded: { model.toggleSlotsExpanded(for: name) },
+                                        onRemoveSlot: { slotName in model.removeSlot(named: slotName, for: name) }
                                     )
                                 }
                             }

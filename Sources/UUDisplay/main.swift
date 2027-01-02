@@ -7,6 +7,7 @@
 //   UUDisplay --render-settings <目录>                     渲染设置窗口各面板为 PNG
 //   UUDisplay --render-about <png>                        渲染「关于」窗口
 //   UUDisplay --render-calibrator <png>                   渲染窗口实时校准器面板
+//   UUDisplay --render-revert-hud <png>                   渲染 15 秒切屏安全确认浮层
 //   UUDisplay --render-tour <目录>                         渲染功能导览配图（Assets/Tour）
 //   UUDisplay --render-tour-ui <配图目录> <输出目录>        渲染 TourKit 完整导览界面
 //   UUDisplay --render-permissions <png>                  渲染权限设置窗口
@@ -81,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var diagnostics = DiagnosticsWindowController()
     lazy var permissions = PermissionsWindowController()
     lazy var calibrator = WindowCalibratorController()
+    lazy var revertHUD = DisplayRevertHUDController()
     lazy var tour = TourController()
     lazy var windowSyncServer = WindowSyncServer()
     var statusBar: StatusBarController?
@@ -113,6 +115,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let i = args.firstIndex(of: "--render-calibrator"), i + 1 < args.count {
             WindowCalibratorController.render(to: URL(fileURLWithPath: args[i + 1]))
+            exit(0)
+        }
+        if let i = args.firstIndex(of: "--render-revert-hud"), i + 1 < args.count {
+            DisplayRevertHUDController.render(to: URL(fileURLWithPath: args[i + 1]))
             exit(0)
         }
         if let i = args.firstIndex(of: "--render-tour-ui"), i + 2 < args.count {
@@ -229,6 +235,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         configureWindowSyncServer()
+
+        revertHUD.onConfirm = { [weak self] in
+            _ = self?.coordinator.confirmPendingDisplaySwitch()
+        }
+        revertHUD.onRevert = { [weak self] in
+            _ = self?.coordinator.revertPendingDisplaySwitch()
+        }
+        coordinator.onRevertStateChange = { [weak self] pending in
+            MainActor.assumeIsolated {
+                self?.revertHUD.update(pending: pending)
+            }
+        }
 
         coordinator.onChange = { [weak self] in
             guard let self else { return }
@@ -442,6 +460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
+        revertHUD.hide()
         calibrator.close()
         windowSyncServer.stop()
         if let act = appActivity {

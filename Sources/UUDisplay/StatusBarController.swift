@@ -29,7 +29,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         refresh()
     }
 
-    private enum IconBadge { case none, active, warning }
+    private enum IconBadge { case active, warning }
 
     private static let baseMenuBarIcon: NSImage = {
         if let image = NSImage(named: "MenuBarIconTemplate") {
@@ -45,7 +45,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private static func makeBadgedIcon(badge: IconBadge) -> NSImage {
         let base = baseMenuBarIcon
-        guard badge != .none else { return base }
         let size = NSSize(width: 18, height: 18)
         let img = NSImage(size: size, flipped: false) { rect in
             base.draw(in: rect)
@@ -58,8 +57,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
             NSColor.labelColor.setFill()
             switch badge {
-            case .none:
-                break
             case .active:
                 NSBezierPath(ovalIn: NSRect(x: 12.2, y: 1.4, width: 4.4, height: 4.4)).fill()
             case .warning:
@@ -167,12 +164,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(buildSwitchSpecSubmenu())
 
         // 5. 当前设备记忆操作
-        if coordinator.controllerName != nil {
+        if let activeController = coordinator.controllerName {
             if coordinator.hasRememberedForCurrentDevice {
                 menu.addItem(action("忘记当前设备记忆", #selector(forgetCurrentDeviceMemory)))
             }
-            let noAdjTitle = coordinator.controllerName.map { "本次 / 「\($0)」恢复为不调整" } ?? "本次恢复为不调整"
-            let noAdjItem = action(noAdjTitle, #selector(selectNoAdjust))
+            let noAdjItem = action("本次 / 「\(activeController)」恢复为不调整", #selector(selectNoAdjust))
             noAdjItem.state = coordinator.sessionNoAdjust ? .on : .off
             menu.addItem(noAdjItem)
         }

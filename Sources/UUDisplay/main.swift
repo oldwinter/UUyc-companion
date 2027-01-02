@@ -8,14 +8,18 @@
 //   UUDisplay --render-about <png>                        渲染「关于」窗口
 //   UUDisplay --render-calibrator <png>                   渲染窗口实时校准器面板
 //   UUDisplay --render-tour <目录>                         渲染功能导览配图（Assets/Tour）
+//   UUDisplay --render-tour-ui <配图目录> <输出目录>        渲染 TourKit 完整导览界面
+//   UUDisplay --render-permissions <png>                  渲染权限设置窗口
 //   UUDisplay --dump-devices                              打印从 UU 读到的设备及预填配置
 //   UUDisplay --tour                                      只展示功能导览
 //   UUDisplay --open-settings [面板]                       启动后直接打开设置窗口
+//   UUDisplay --demo-authorize                            演示权限拖拽授权浮窗
+//   UUDisplay --selftest-settings                         设置窗口布局与按钮回调自测
+//   UUDisplay --stress <轮数>                              连续模拟随机设备切换压测
 import AppKit
 import Carbon.HIToolbox
 import Darwin
 import PermissionFlow
-import ServiceManagement
 import SwiftUI
 
 // 屏蔽 SIGPIPE，避免 stdout/socket 管道关闭时直接终止主进程或看门狗
@@ -222,7 +226,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.beatHeartbeatIfNeeded()
             }
         }
-        AboutPage.setUpDebugLabels()
 
         // 后台 DispatchSourceTimer + 主线程异步 ping：打开菜单栏进入 NSEventTrackingRunLoopMode 时心跳绝不中断
         lastHeartbeatConnected = coordinator.connected
@@ -567,7 +570,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Log.info(errSwap == noErr ? "已注册快捷键 ⌃⌥⌘0（横竖屏互换）" : "⚠️ 快捷键 ⌃⌥⌘0 注册失败 \(errSwap)")
     }
 
-    /// 自测：打开设置窗口，依次调用各按钮背后的操作，检查配置变化与窗口尺寸（不经过鼠标点击）
+    /// 自测：打开设置窗口，依次调用各面板展开与按钮回调，检查窗口尺寸与回调触发（不经过鼠标点击）
     private func selfTestSettings() {
         coordinator.display.shouldDisablePhysical = { [weak self] in self?.coordinator.physicalDisableAllowed ?? false }
         var steps: [(String, () -> Void, () -> String?)] = []

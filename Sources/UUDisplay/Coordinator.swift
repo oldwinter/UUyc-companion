@@ -683,11 +683,6 @@ final class Coordinator {
         return true
     }
 
-    func applySlot(_ slot: NamedDisplaySlot, for deviceName: String) {
-        let cfg = slot.toDeviceConfig(deviceName: deviceName)
-        applyManualOverride(cfg, slotName: slot.name, remember: true)
-    }
-
     /// 校准器实时预览应用（不立即写盘，保存按钮再持久化）
     func applyCalibrationPreview(width: Int, height: Int, hiDPI: Bool) {
         guard !shuttingDown else { return }
@@ -820,12 +815,6 @@ final class Coordinator {
     func restorePhysical() {
         Log.info("手动恢复物理屏与内建屏亮度")
         display.restorePhysicalNow(override: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 * timeScale) { [weak self] in self?.onChange?() }
-    }
-
-    func retryRecovery() {
-        Log.info("手动触发恢复检查")
-        display.retryRecovery()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 * timeScale) { [weak self] in self?.onChange?() }
     }
 

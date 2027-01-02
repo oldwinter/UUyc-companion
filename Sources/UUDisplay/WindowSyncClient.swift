@@ -1,7 +1,7 @@
 // macOS 控制端窗口尺寸上报客户端模式：
-// 用法：UUDisplay --sync-window-to <url> [--token-env <VAR> | --token-file <path>] [--device <name>] [--slot <name>] [--inset-top <px>] [--inset-bottom <px>] [--save] [--watch]
-// 通过 CGWindowListCopyWindowInfo 定位本机 UURemote 远控窗口几何区域，结合所在 NSScreen.backingScaleFactor
-// 扣除标题栏与可选工具栏 inset 计算精确物理像素；--watch 模式监听窗口变化，停稳 500ms 后自动 POST 上报。
+// 用法：UUDisplay --sync-window-to <url> [--token-env <VAR> | --token-file <path>] [--device <name>] [--slot <name>] [--titlebar-pt <pt>] [--inset-top <px>] [--inset-bottom <px>] [--save] [--watch]
+// 通过 CGWindowListCopyWindowInfo 定位本机 UURemote 远控窗口几何区域，优先读取 CGDisplayCopyDisplayMode 实时像素比
+//（不可用时回退 NSScreen.backingScaleFactor），扣除标题栏与可选工具栏 inset 计算精确物理像素；--watch 模式监听窗口变化，停稳 500ms 后自动 POST 上报。
 import AppKit
 import CoreGraphics
 import Foundation
@@ -289,7 +289,7 @@ enum WindowSyncClient {
 
     static func runCLI(args: [String]) -> Int32 {
         guard let opts = parseArgs(args) else {
-            fputs("用法：UUDisplay --sync-window-to <url> [--token-env <VAR> | --token-file <path>] [--device <name>] [--slot <name>] [--inset-top <px>] [--inset-bottom <px>] [--save] [--watch]\n", stderr)
+            fputs("用法：UUDisplay --sync-window-to <url> [--token-env <VAR> | --token-file <path>] [--device <name>] [--slot <name>] [--titlebar-pt <pt>] [--inset-top <px>] [--inset-bottom <px>] [--save] [--watch]\n", stderr)
             return 2
         }
         guard let url = endpointURL(base: opts.targetURL) else {

@@ -1,9 +1,12 @@
 // 设备类型、常见分辨率预设、按设备记忆、多槽位、便携导入导出与配置持久化
 import Foundation
 
-enum DeviceKind: String, Codable, CaseIterable, Identifiable {
+enum SettingsPane: String {
+    case controller, controlled, fallback
+}
+
+enum DeviceKind: String, Codable {
     case computer, tablet, phone
-    var id: String { rawValue }
     var label: String {
         switch self {
         case .computer: return "电脑"
@@ -1634,8 +1637,10 @@ final class ConfigStore {
                     .appendingPathComponent("\(url.lastPathComponent).corrupt.\(ts)")
                 if (try? FileManager.default.copyItem(at: url, to: backup)) != nil {
                     self._corruptBackupURL = backup
+                    self._loadError = "配置文件解析失败（已备份至 \(backup.lastPathComponent)）：\(error.localizedDescription)"
+                } else {
+                    self._loadError = "配置文件解析失败（尝试备份至 \(backup.lastPathComponent) 失败）：\(error.localizedDescription)"
                 }
-                self._loadError = "配置文件解析失败（已备份至 \(backup.lastPathComponent)）：\(error.localizedDescription)"
                 self._config = AppConfig()
             }
         } catch where ConfigStore.isNoSuchFileError(error) {

@@ -196,14 +196,6 @@ final class DisplayManager {
         stopObservingExternalChanges()
     }
 
-    static func onlineDisplays() -> [CGDirectDisplayID] {
-        PhysicalDisplays.onlineDisplays()
-    }
-
-    static func isVirtual(_ id: CGDirectDisplayID) -> Bool {
-        PhysicalDisplays.isVirtual(id)
-    }
-
     /// 纯判断：虚拟屏是否应当提升为主屏
     /// - 活跃远控会话中始终提升为主屏
     /// - 空闲待机（keepWarm）或断线宽限期：仅无头机维持主屏，存在真实物理屏时绝不抢占本机主屏
@@ -216,11 +208,6 @@ final class DisplayManager {
     static func canBlankOrDimPhysicalDisplays(virtualDisplayID: CGDirectDisplayID?, onlineDisplays: [CGDirectDisplayID]) -> Bool {
         guard let id = virtualDisplayID else { return false }
         return onlineDisplays.contains(id)
-    }
-
-    /// 确定性 FNV-1a 32 位序列号：同一设备名 + 像素规格 + HiDPI 始终映射同一显示器身份，避免 ColorSync ICC 无限堆积
-    static func stableSerial(name: String, pixelWidth: Int, pixelHeight: Int, hiDPI: Bool, salt: UInt32 = 0) -> UInt32 {
-        DeviceConfig.stableSerial(name: name, pixelWidth: pixelWidth, pixelHeight: pixelHeight, hiDPI: hiDPI, salt: salt)
     }
 
     private static func same(_ a: DeviceConfig?, _ b: DeviceConfig?) -> Bool {
@@ -618,30 +605,6 @@ final class DisplayManager {
                 }
             }
             return
-        }
-        kick()
-    }
-
-    /// 从 wedged 或还原失败中手动恢复重试
-    func retryRecovery() {
-        wedged = false
-        failedCfg = nil
-        inPlaceFailedCfg = nil
-        restoreFailCount = 0
-        disablePhysicalFailCount = 0
-        disablePhysicalPausedUntilWake = false
-        mainPromoteFailCount = 0
-        mainPromoteGaveUpDisplayID = nil
-        stateRestoreFailCount = 0
-        stateRestoreGaveUp = false
-        stateRestorePausedUntilWake = false
-        sleepWaitLogged = false
-        dimPausedUntilWake = false
-        brightnessRestorePausedUntilWake = false
-        brightnessRestoreGeneration &+= 1
-        physicalRestorePausedUntilWake = false
-        if physicalOff || builtInDimmed || !savedStates.isEmpty {
-            recovering = true
         }
         kick()
     }
@@ -1418,7 +1381,7 @@ final class DisplayManager {
     private func nextAvailableSerial(name: String, pixelWidth: Int, pixelHeight: Int, hiDPI: Bool) -> UInt32 {
         let inUse = Set(serialByDisplayID.values)
         for salt: UInt32 in 0..<16 {
-            let candidate = DisplayManager.stableSerial(name: name, pixelWidth: pixelWidth, pixelHeight: pixelHeight, hiDPI: hiDPI, salt: salt)
+            let candidate = DeviceConfig.stableSerial(name: name, pixelWidth: pixelWidth, pixelHeight: pixelHeight, hiDPI: hiDPI, salt: salt)
             if !inUse.contains(candidate) { return candidate }
         }
         return UInt32.random(in: 1...0xFFFF_FFF0)
@@ -1453,7 +1416,7 @@ final class DisplayManager {
         if created == nil {
             let inUse = Set(serialByDisplayID.values)
             for salt: UInt32 in 1...4 {
-                let candidate = DisplayManager.stableSerial(name: cfg.name, pixelWidth: w, pixelHeight: h, hiDPI: cfg.hiDPI, salt: salt)
+                let candidate = DeviceConfig.stableSerial(name: cfg.name, pixelWidth: w, pixelHeight: h, hiDPI: cfg.hiDPI, salt: salt)
                 if candidate == primarySerial || inUse.contains(candidate) { continue }
                 Log.info("⚠️ 主稳定序列号建屏返回 nil，尝试确定性备用盐 #\(salt)")
                 if let retry = makeVirtualDisplay(serial: candidate) {

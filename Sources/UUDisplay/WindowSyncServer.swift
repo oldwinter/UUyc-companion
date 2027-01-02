@@ -2,7 +2,7 @@
 // 安全边界：
 //   - 默认关闭；开启后默认仅监听 127.0.0.1:18421，需显式开启 windowSyncBindAll 才监听 0.0.0.0（仅限可信局域网/Tailscale）
 //   - 32 字节高熵随机 Bearer Token 独立保存在 ~/Library/Application Support/UUDisplay/window-sync-token（POSIX O_CREAT|O_EXCL 0600 原子写入，绝不写日志）
-//   - 常量时间 Token 校验、请求总大小上限 16KB、连接读超时 3 秒、并发连接上限 16、严格尺寸区间校验与偶数对齐
+//   - 常量时间 Token 校验、请求总大小上限 16KB、单请求端到端超时 3 秒（含读包与主线程处理）、并发连接上限 16、严格尺寸区间校验与偶数对齐
 import Darwin
 import Foundation
 import Network
@@ -291,7 +291,7 @@ enum WindowSyncHTTP {
         return .complete(ParsedHTTPRequest(method: method, path: path, headers: headers, body: Data(body)))
     }
 
-    /// 检测客户端是否发送了合法的 `Expect: 100-continue` 且仍在等待发送请求体（消除 Windows PowerShell 5.1 POST 350–1000ms 停顿）
+    /// 检测已收到的请求头中是否声明 `Expect: 100-continue`（仅在调用方确认处于 `.incomplete` 待收请求体阶段调用，消除 Windows PowerShell 5.1 POST 350–1000ms 停顿）
     static func wants100Continue(in buffer: Data) -> Bool {
         guard buffer.count <= maxRequestBytes else { return false }
         let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])

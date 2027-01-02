@@ -13,13 +13,10 @@ import IOKit
 /// 同步执行一次显示器配置事务。GUI 进程中不可在主线程调用（会与自身重配置通知死锁）
 @discardableResult
 func applyDisplayConfig(_ body: (CGDisplayConfigRef?) -> Void) -> CGError {
-    PhysicalDisplays.onApplyDisplayConfig?(Thread.isMainThread)
-    var cfg: CGDisplayConfigRef?
-    guard CGBeginDisplayConfiguration(&cfg) == .success else { return .failure }
-    body(cfg)
-    let err = CGCompleteDisplayConfiguration(cfg, .forSession)
-    if err != .success { CGCancelDisplayConfiguration(cfg) }
-    return err
+    applyCheckedDisplayConfig { cfg in
+        body(cfg)
+        return .success
+    }
 }
 
 /// 同步执行显示器配置事务并校验内部每一步的 CGError（任一步返回错误即取消事务并返回该错误码，绝不静默丢弃 1001）
@@ -112,7 +109,7 @@ struct DisabledDisplayRecord: Codable, Equatable, Hashable {
 }
 
 enum PhysicalDisplays {
-    /// 测试钩子：监控 applyDisplayConfig / applyCheckedDisplayConfig 调用所在线程，防主线程回归
+    /// GUI 主线程死锁守卫钩子：由 main.swift 注入，监控 applyDisplayConfig / applyCheckedDisplayConfig 调用所在线程
     static var onApplyDisplayConfig: ((Bool) -> Void)?
     static let virtualVendorID: UInt32 = 0x5555
     static let headlessVendorID: UInt32 = 0x756E_6B6E  // 'unkn'
@@ -271,9 +268,6 @@ enum PhysicalDisplays {
 
     static var pendingRecords: [DisabledDisplayRecord]? { pendingRecords(from: markerURL) }
 
-    /// 兼容旧接口：返回当前记录中的所有 ID（包含告警态）
-    static var pending: [CGDirectDisplayID]? { pending(from: markerURL) }
-
     /// 是否存在尚待自动重试恢复的物理屏（不含已进入不可软恢复告警态的内建屏，避免死循环）
     static var hasRetryablePending: Bool { hasRetryablePending(from: markerURL) }
 
@@ -343,10 +337,6 @@ enum PhysicalDisplays {
             return nil
         }
         return records
-    }
-
-    static func pending(from url: URL) -> [CGDirectDisplayID]? {
-        pendingRecords(from: url)?.map(\.id)
     }
 
     /// 磁盘是否存在任何物理屏恢复标记（或因 EACCES/解析异常无法确认已清空）
@@ -512,14 +502,6 @@ enum PhysicalDisplays {
         return err
     }
 
-    struct RestoreResult: Equatable {
-        var remaining: [CGDirectDisplayID]
-        var alreadyActive: [CGDirectDisplayID]
-        var restored: [CGDirectDisplayID]
-        var invalidated: [CGDirectDisplayID]
-        var lastError: CGError
-    }
-
     struct RecordRestoreResult: Equatable {
         /// 遇到暂态错误、仍可继续自动重试的记录
         var remaining: [DisabledDisplayRecord]
@@ -531,29 +513,9 @@ enum PhysicalDisplays {
         var lastError: CGError
     }
 
-    /// 兼容旧版 ID 列表恢复状态机（非内建屏语义）
-    static func restoreIds(
-        _ ids: [CGDirectDisplayID],
-        activeIds: Set<CGDirectDisplayID>,
-        enableBatch: ([CGDirectDisplayID]) -> CGError,
-        enableSingle: (CGDirectDisplayID) -> CGError
-    ) -> RestoreResult {
-        let records = ids.map {
-            DisabledDisplayRecord(id: $0, isBuiltIn: false, vendor: 0, model: 0, recoveryRequired: nil)
-        }
-        let r = restoreRecords(records, activeIds: activeIds, enableBatch: enableBatch, enableSingle: enableSingle)
-        return RestoreResult(
-            remaining: r.remaining.map(\.id),
-            alreadyActive: r.alreadyActive.map(\.id),
-            restored: r.restored.map(\.id),
-            invalidated: r.invalidated.map(\.id),
-            lastError: r.lastError
-        )
-    }
-
     /// 可测试的结构化恢复状态机：
     /// 1. 已处于 active 的记录视为已恢复（含之前处于 builtInRecoveryRequired 但在合盖/重启后重新亮起的内建屏）；
-    /// 2. 已标记 recoveryRequired 的内建屏/未知离线旧标记停止重复尝试，除非主动传入 retryAlertedBuiltIn=true；
+    /// 2. 已标记 recoveryRequired 的内建屏/未知离线旧标记停止重复尝试，保留在 builtInRecoveryRequired 等待人工或唤醒核验；
     /// 3. 其余待恢复记录先批量启用；若批量失败，或批量成功但二次在线核验发现部分 ID 仍未上线/活跃，则对未确认的 ID 逐个启用：
     ///    - `.illegalArgument` (1001)：确认非内建屏（占位屏/已拔出外接屏）归入 invalidated 清理；
     ///      内建屏或身份未知旧标记 (`isBuiltIn || identityUnknown`) 绝不静默清理，置 `recoveryRequired = true` 归入 `builtInRecoveryRequired`！
@@ -561,7 +523,6 @@ enum PhysicalDisplays {
     static func restoreRecords(
         _ records: [DisabledDisplayRecord],
         activeIds: Set<CGDirectDisplayID>,
-        retryAlertedBuiltIn: Bool = false,
         enableBatch: ([CGDirectDisplayID]) -> CGError,
         enableSingle: (CGDirectDisplayID) -> CGError,
         verifyOnlineAfterBatch: (() -> Set<CGDirectDisplayID>)? = nil,
@@ -574,7 +535,7 @@ enum PhysicalDisplays {
         for record in records {
             if activeIds.contains(record.id) {
                 alreadyActive.append(record)
-            } else if record.requiresBuiltInGuard && record.isRecoveryRequired && !retryAlertedBuiltIn {
+            } else if record.requiresBuiltInGuard && record.isRecoveryRequired {
                 alertedKept.append(record)
             } else {
                 needEnable.append(record)
@@ -676,7 +637,6 @@ enum PhysicalDisplays {
     @discardableResult
     static func restore(
         reason: String,
-        retryAlertedBuiltIn: Bool = false,
         markerURL: URL = PhysicalDisplays.markerURL,
         backend: Backend = .live
     ) -> Bool {
@@ -698,7 +658,6 @@ enum PhysicalDisplays {
         let result = restoreRecords(
             records,
             activeIds: Set(backend.activeDisplays()),
-            retryAlertedBuiltIn: retryAlertedBuiltIn,
             enableBatch: backend.enableBatch,
             enableSingle: backend.enableSingle,
             verifyOnlineAfterBatch: {

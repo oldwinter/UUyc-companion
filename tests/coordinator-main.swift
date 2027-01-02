@@ -3,11 +3,6 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-enum SettingsPane: String, CaseIterable, Identifiable {
-    case controller, controlled, fallback
-    var id: String { rawValue }
-}
-
 private final class FakeVirtualDisplay: VirtualDisplayHandle {
     let displayID: CGDirectDisplayID
     var applyResult: Bool

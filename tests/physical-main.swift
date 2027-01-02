@@ -46,47 +46,50 @@ private func makeIsolatedDisplayManager(
 @main struct PhysicalDisplayTests {
     static func main() {
         Log.writeToFile = false
-        // === 原有回归测试 ===
+        // === 原有回归测试（已迁移至 canonical restoreRecords / pendingRecords） ===
+        func extRec(_ id: CGDirectDisplayID) -> DisabledDisplayRecord {
+            DisabledDisplayRecord(id: id, isBuiltIn: false, vendor: 0, model: 0, recoveryRequired: nil)
+        }
         // 1. 全部已在活跃列表中：跳过批处理与单屏启用
-        let r1 = PhysicalDisplays.restoreIds(
-            [7, 13],
+        let r1 = PhysicalDisplays.restoreRecords(
+            [extRec(7), extRec(13)],
             activeIds: [7, 13],
             enableBatch: { _ in preconditionFailure("已在线不应调用 enableBatch") },
             enableSingle: { _ in preconditionFailure("已在线不应调用 enableSingle") }
         )
         precondition(r1.remaining.isEmpty)
-        precondition(r1.alreadyActive == [7, 13])
+        precondition(r1.alreadyActive.map(\.id) == [7, 13])
 
         // 2. 只有 macOS 无头占位屏 #7，返回 1001 (.illegalArgument) 时视作已失效清理出 remaining
-        let r2 = PhysicalDisplays.restoreIds(
-            [7],
+        let r2 = PhysicalDisplays.restoreRecords(
+            [extRec(7)],
             activeIds: [],
             enableBatch: { _ in .illegalArgument },
             enableSingle: { id in id == 7 ? .illegalArgument : .failure }
         )
         precondition(r2.remaining.isEmpty, "1001 占位屏应从待恢复队列清理，防止无限死循环")
-        precondition(r2.invalidated == [7])
+        precondition(r2.invalidated.map(\.id) == [7])
 
         // 3. 混合：真物理屏 #1 恢复成功，失效占位屏 #7 返回 1001
-        let r3 = PhysicalDisplays.restoreIds(
-            [1, 7],
+        let r3 = PhysicalDisplays.restoreRecords(
+            [extRec(1), extRec(7)],
             activeIds: [],
             enableBatch: { _ in .illegalArgument },
             enableSingle: { id in id == 1 ? .success : .illegalArgument }
         )
         precondition(r3.remaining.isEmpty)
-        precondition(r3.restored == [1])
-        precondition(r3.invalidated == [7])
+        precondition(r3.restored.map(\.id) == [1])
+        precondition(r3.invalidated.map(\.id) == [7])
 
         // 4. 混合短暂失败：#1 恢复成功，#2 返回暂态错误 (.failure) 应缩窄 remaining 并保留重试
-        let r4 = PhysicalDisplays.restoreIds(
-            [1, 2],
+        let r4 = PhysicalDisplays.restoreRecords(
+            [extRec(1), extRec(2)],
             activeIds: [],
             enableBatch: { _ in .failure },
             enableSingle: { id in id == 1 ? .success : .failure }
         )
-        precondition(r4.remaining == [2])
-        precondition(r4.restored == [1])
+        precondition(r4.remaining.map(\.id) == [2])
+        precondition(r4.restored.map(\.id) == [1])
         precondition(r4.invalidated.isEmpty)
         precondition(r4.lastError == .failure)
 
@@ -97,10 +100,9 @@ private func makeIsolatedDisplayManager(
 
         let legacyMarker = tempDir.appendingPathComponent("legacy-disabled.json")
         try! JSONEncoder().encode([UInt32(7)]).write(to: legacyMarker)
-        precondition(PhysicalDisplays.pending(from: legacyMarker) == [7])
-        precondition(PhysicalDisplays.pendingRecords(from: legacyMarker)?.first?.id == 7)
+        precondition(PhysicalDisplays.pendingRecords(from: legacyMarker)?.map(\.id) == [7])
         PhysicalDisplays.clearMarker(at: legacyMarker)
-        precondition(PhysicalDisplays.pending(from: legacyMarker) == nil)
+        precondition(PhysicalDisplays.pendingRecords(from: legacyMarker) == nil)
 
         // === v1.5.0 新增测试 ===
         // 6. 主机显示形态识别（带内建屏笔记本 / 外接物理屏主机 / 无头 Mac）

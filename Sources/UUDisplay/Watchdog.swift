@@ -6,7 +6,6 @@
 // 抗误杀保护：
 //   - 心跳记录单调时钟 systemUptime（兼容旧版 pid:connected 格式），免疫系统时间跳变
 //   - 检测 sleep 期间壁钟跳变（> interval + 4s，系统休眠/DarkWake 唤醒），自动重置超时计数并给予唤醒宽限
-import CoreGraphics
 import Darwin
 import Foundation
 import ServiceManagement

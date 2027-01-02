@@ -14,24 +14,15 @@ struct UUDevice: Hashable {
 struct UUAXTreeNode {
     let role: String
     let value: String?
-    let description: String?
-    let identifier: String?
-    let positionY: CGFloat
     let children: [UUAXTreeNode]
 
     init(
         role: String,
         value: String? = nil,
-        description: String? = nil,
-        identifier: String? = nil,
-        positionY: CGFloat = 0,
         children: [UUAXTreeNode] = []
     ) {
         self.role = role
         self.value = value
-        self.description = description
-        self.identifier = identifier
-        self.positionY = positionY
         self.children = children
     }
 }
@@ -366,7 +357,7 @@ enum UUReader {
 
     /// 读取「本机被控中」表格里的控制端设备名。主窗口不存在或遍历不完整返回 nil，无人控制返回 []
     /// 采用单遍低 IPC 遍历：先仅查 kAXRoleAttribute 并跳过叶子节点的 kAXChildrenAttribute；
-    /// 绝大多数空闲帧没有 AXRow 或没有「远程控制」行，可零 kAXValueAttribute IPC 直接返回。
+    /// 无 AXRow 时零 kAXValueAttribute IPC 直接返回，有 AXRow 时仅按需读取行内文本检测「远程控制」并跳过全树构造。
     static func readControllers() -> [String]? {
         let wins = windows()
         guard !wins.isEmpty else { return nil }

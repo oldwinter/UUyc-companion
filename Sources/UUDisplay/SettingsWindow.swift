@@ -7,11 +7,6 @@ import ServiceManagement
 import SwiftUI
 import SystemSettingsKit
 
-enum SettingsPane: String, CaseIterable, Identifiable {
-    case controller, controlled, fallback
-    var id: String { rawValue }
-}
-
 final class SettingsModel: ObservableObject {
     @Published var expanded: SettingsPane?
     @Published var autoVirtual: Bool
@@ -977,7 +972,7 @@ struct SettingsView: View {
     @ViewBuilder private var expandedContent: some View {
         switch model.expanded {
         case .controller:
-            WizardView(model: model.devices, openPermissions: model.openPermissions, embedded: true,
+            WizardView(model: model.devices, openPermissions: model.openPermissions,
                        savedHint: model.savedHint)
                 .frame(height: forRender ? 630 : 450)
         case .controlled:
@@ -1002,7 +997,7 @@ struct SettingsView: View {
     }
 
     private var statusBadgeColor: Color {
-        if model.builtInRecoveryRequired { return .red }
+        if model.builtInRecoveryRequired || model.isWedged { return .red }
         if !model.axGranted { return .orange }
         if !model.autoVirtual { return .secondary }
         if model.physicalOff || model.builtInDimmed { return .blue }
@@ -1016,7 +1011,7 @@ struct SettingsView: View {
                 Circle().fill(statusBadgeColor).frame(width: 8, height: 8)
                 Text(model.headerStatusText)
                     .font(.caption)
-                    .foregroundStyle(model.builtInRecoveryRequired || !model.axGranted ? .primary : .secondary)
+                    .foregroundStyle(model.builtInRecoveryRequired || model.isWedged || !model.axGranted ? .primary : .secondary)
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 Text(model.hostProfile.formFactor.label)

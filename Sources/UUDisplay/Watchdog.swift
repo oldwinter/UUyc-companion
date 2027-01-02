@@ -298,6 +298,7 @@ enum Watchdog {
     }
 
     static func run() -> Never {
+        Darwin.signal(SIGPIPE, SIG_IGN)
         try? FileManager.default.createDirectory(at: ConfigStore.dir, withIntermediateDirectories: true)
         let expectedAppPath = expectedAppExecutablePath()
         Log.info("[看门狗] 启动 pid=\(getpid())（appMaxAge=\(Int(appMaxAge))s, 连续超时阈值=\(consecutiveTimeoutThreshold)）")
@@ -333,11 +334,19 @@ enum Watchdog {
 
                 if let pid = action.killPid {
                     Log.info("[看门狗] 主程序连续心跳超时（age=\(Int(hb?.age ?? 0))s），校验进程身份后结束 pid=\(pid)")
-                    _ = safeKillTarget(
+                    let killed = safeKillTarget(
                         pid: pid,
                         expectedStartTime: hb?.startTime,
                         expectedExecutablePath: expectedAppPath
                     )
+                    if killed {
+                        // 等待被强杀的主进程真正退出且 WindowServer 释放其虚拟屏端口后再恢复物理屏
+                        let deadline = ProcessInfo.processInfo.systemUptime + 2.0
+                        while Darwin.kill(pid, 0) == 0 && ProcessInfo.processInfo.systemUptime < deadline {
+                            Thread.sleep(forTimeInterval: 0.1)
+                        }
+                        Thread.sleep(forTimeInterval: 0.3)
+                    }
                 }
                 if let reason = action.restoreReason {
                     // 先恢复内建屏亮度，再恢复被禁用的物理屏
@@ -413,8 +422,13 @@ enum WatchdogAgent {
         let data = plistData
         let changed = (try? Data(contentsOf: plistURL)) != data
         if changed {
-            try? FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: plistURL, options: .atomic)
+            do {
+                try FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: plistURL, options: .atomic)
+            } catch {
+                Log.info("❌ 写入看门狗 LaunchAgent 配置失败，跳过加载：\(error.localizedDescription)")
+                return
+            }
         }
         if changed && isLoaded { launchctl(["bootout", "\(domain)/\(label)"]) }
         if !isLoaded {

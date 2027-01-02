@@ -103,9 +103,14 @@ enum Log {
         appendData(data)
     }
 
-    private static func writeAll(fd: Int32, data: Data) {
+    @discardableResult
+    static func writeAll(fd: Int32, data: Data) -> Bool {
+        var writeOK = true
         data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
+            guard let base = raw.baseAddress else {
+                writeOK = raw.isEmpty
+                return
+            }
             var written = 0
             while written < raw.count {
                 let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
@@ -114,10 +119,12 @@ enum Log {
                 } else if n < 0 && errno == EINTR {
                     continue
                 } else {
+                    writeOK = false
                     break
                 }
             }
         }
+        return writeOK
     }
 
     private static func appendData(_ data: Data) {

@@ -423,6 +423,90 @@ private func waitUntil(_ timeout: TimeInterval = 2.0, _ condition: () -> Bool) -
             precondition(FileManager.default.fileExists(atPath: logFile.path), "轮转后新日志应继续写入主日志文件")
         }
 
-        print("PASS: Coordinator swapOrientation/openUUWindow-cap/externalMode/controllerSwitch/graceOrphan/paused/shutdown/rollback, WindowCalibratorModel & Log rotation/folding")
+        // MARK: - 9. Coordinator 显式状态机转换表校验 + 回归测试（断线宽限期内 swapOrientation 必须取消宽限定时器，防止到期误删虚拟屏）
+        do {
+            precondition(Coordinator.Lifecycle.canTransition(from: .created, to: .running))
+            precondition(Coordinator.Lifecycle.canTransition(from: .running, to: .shuttingDown))
+            precondition(!Coordinator.Lifecycle.canTransition(from: .shuttingDown, to: .running))
+            precondition(!Coordinator.Lifecycle.canTransition(from: .running, to: .created))
+
+            precondition(!Coordinator.SessionOverridePolicy.canTransition(from: .automatic, to: .noAdjust, isConnected: false),
+                         "离线态禁止进入 sessionNoAdjust")
+            precondition(Coordinator.SessionOverridePolicy.canTransition(from: .automatic, to: .noAdjust, isConnected: true))
+            precondition(Coordinator.SessionOverridePolicy.canTransition(from: .manual, to: .automatic, isConnected: false))
+
+            precondition(Coordinator.UUWindowProbe.canTransition(from: .idle, to: .opening))
+            precondition(!Coordinator.UUWindowProbe.canTransition(from: .opening, to: .opening))
+            precondition(!Coordinator.UUWindowProbe.canTransition(from: .exhausted, to: .opening))
+            precondition(Coordinator.UUWindowProbe.canTransition(from: .exhausted, to: .idle))
+
+            let store = ConfigStore(url: tempDir.appendingPathComponent("swap-grace-config.json"))
+            precondition(store.update { cfg in
+                cfg.devices = [DeviceConfig(name: "GracePad", kind: .tablet, width: 2360, height: 1640, hiDPI: true, customEnabled: true)]
+                cfg.disconnectGraceSeconds = 8
+            })
+            var onlineIDs: [CGDirectDisplayID] = []
+            var nextVD: CGDirectDisplayID = 8400
+            let dm = DisplayManager(
+                physicalMarkerURL: tempDir.appendingPathComponent("sg-p.json"),
+                sessionMarkerURL: tempDir.appendingPathComponent("sg-s.json"),
+                brightnessMarkerURL: tempDir.appendingPathComponent("sg-d.json"),
+                sleepGuard: NoopSleepGuard()
+            )
+            dm.settleTimeScale = 0.005
+            dm.realPhysicalDisplaysProvider = { _, _ in [] }
+            dm.onlineDisplaysProvider = { onlineIDs }
+            dm.isMainDisplayProvider = { onlineIDs.contains($0) }
+            dm.promoteMainHandler = { _, _ in .success }
+            dm.verifyModeProvider = { _, _ in true }
+            dm.virtualDisplayFactory = { _, _, _, _ in
+                nextVD += 1
+                onlineIDs = [nextVD]
+                return FakeVirtualDisplay(displayID: nextVD)
+            }
+            let axLock = NSLock()
+            var overlayOn = true
+            var controllers: [String]? = ["GracePad"]
+            let monitor = UUMonitor(
+                trusted: { true },
+                readControllers: { axLock.lock(); defer { axLock.unlock() }; return controllers },
+                hasOverlay: { axLock.lock(); defer { axLock.unlock() }; return overlayOn },
+                isUURunning: { true },
+                tickInterval: 0.04,
+                cacheTTL: 0.15,
+                staleReadLimit: 1.0,
+                idleAXInterval: 0.1,
+                stableAXInterval: 0.1,
+                disconnectDebounce: 0.06
+            )
+            let coord = Coordinator(
+                store: store,
+                display: dm,
+                monitor: monitor,
+                isTrusted: { true },
+                hasUUMainWindow: { true },
+                showUUMainWindow: {},
+                physicalAvailable: { false },
+                hasBuiltInOnline: { false },
+                wakeNotificationCenter: NotificationCenter(),
+                timeScale: 0.015, // 8s * 0.015 = 120ms 宽限期
+                observeExternalChanges: false
+            )
+            coord.start()
+            defer { coord.shutdown {} }
+
+            precondition(waitUntil(2.0) { dm.isActive && !dm.isBusy && coord.controllerName == "GracePad" })
+            axLock.lock(); overlayOn = false; controllers = []; axLock.unlock()
+            precondition(waitUntil(2.0) { !coord.connected && coord.graceState.active && dm.isActive })
+
+            // 在宽限期内手动横竖屏互换：必须取消宽限态及宽限定时器，到期后仍保持 1640×2360 不被删除！
+            coord.swapOrientation()
+            precondition(!coord.graceState.active && coord.manualOverride?.width == 1640 && coord.manualOverride?.height == 2360)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            precondition(dm.isActive && dm.current?.width == 1640 && dm.current?.height == 2360,
+                         "断线宽限期内 swapOrientation 后宽限定时器不得误删已切换的虚拟屏，实际 active=\(dm.isActive), current=\(String(describing: dm.current))")
+        }
+
+        print("PASS: Coordinator swapOrientation/openUUWindow-cap/externalMode/controllerSwitch/graceOrphan/graceSwap/paused/shutdown/rollback/explicitStateTables, WindowCalibratorModel & Log rotation/folding")
     }
 }

@@ -273,18 +273,36 @@ final class SettingsModel: ObservableObject {
         clearSavedHint()
     }
 
-    func setKeepWarmDevice(_ name: String) {
-        let target: String? = name.isEmpty ? nil : name
-        let ok = store.update { $0.keepWarmDevice = target }
-        keepWarmDevice = store.config.keepWarmDevice ?? ""
+    @discardableResult
+    private func persistSetting(
+        _ mutate: (inout AppConfig) -> Void,
+        syncLocal: () -> Void,
+        failureLogPrefix: String,
+        onSuccess: () -> Void
+    ) -> Bool {
+        let ok = store.update(mutate)
+        syncLocal()
         if ok {
             clearSyncErrorHintIfNeeded()
-            Log.info("设置：空闲时保持虚拟屏就绪 → \(name.isEmpty ? "关" : name)")
-            onConfigChanged?()
+            onSuccess()
         } else {
-            Log.info("❌ 保存空闲保活设备设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
+            Log.info("❌ \(failureLogPrefix)（已回滚）：\(store.lastSaveError ?? "unknown_error")")
             showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
         }
+        return ok
+    }
+
+    func setKeepWarmDevice(_ name: String) {
+        let target: String? = name.isEmpty ? nil : name
+        persistSetting(
+            { $0.keepWarmDevice = target },
+            syncLocal: { keepWarmDevice = store.config.keepWarmDevice ?? "" },
+            failureLogPrefix: "保存空闲保活设备设置失败",
+            onSuccess: {
+                Log.info("设置：空闲时保持虚拟屏就绪 → \(name.isEmpty ? "关" : name)")
+                onConfigChanged?()
+            }
+        )
     }
 
     func toggleLaunchAtLogin(_ on: Bool) {
@@ -314,40 +332,37 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleRememberLastResolution(_ on: Bool) {
-        let ok = store.update { $0.rememberLastResolution = on }
-        rememberLastResolution = store.config.shouldRememberLastResolution
-        if ok {
-            clearSyncErrorHintIfNeeded()
-            Log.info("设置：自动记住各设备上次分辨率 → \(on ? "开" : "关")")
-            onConfigChanged?()
-        } else {
-            Log.info("❌ 保存自动记住分辨率设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
-        }
+        persistSetting(
+            { $0.rememberLastResolution = on },
+            syncLocal: { rememberLastResolution = store.config.shouldRememberLastResolution },
+            failureLogPrefix: "保存自动记住分辨率设置失败",
+            onSuccess: {
+                Log.info("设置：自动记住各设备上次分辨率 → \(on ? "开" : "关")")
+                onConfigChanged?()
+            }
+        )
     }
 
     func setDisconnectGraceSeconds(_ seconds: Int) {
-        let ok = store.update { $0.disconnectGraceSeconds = seconds }
-        disconnectGraceSeconds = store.config.effectiveDisconnectGraceSeconds
-        if ok {
-            clearSyncErrorHintIfNeeded()
-            Log.info("设置：断线虚拟屏复用宽限期 → \(seconds) 秒")
-        } else {
-            Log.info("❌ 保存断线宽限期设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
-        }
+        persistSetting(
+            { $0.disconnectGraceSeconds = seconds },
+            syncLocal: { disconnectGraceSeconds = store.config.effectiveDisconnectGraceSeconds },
+            failureLogPrefix: "保存断线宽限期设置失败",
+            onSuccess: {
+                Log.info("设置：断线虚拟屏复用宽限期 → \(seconds) 秒")
+            }
+        )
     }
 
     func toggleFallbackToLastOnUnknown(_ on: Bool) {
-        let ok = store.update { $0.fallbackToLastOnUnknown = on }
-        fallbackToLastOnUnknown = store.config.shouldFallbackToLastOnUnknown
-        if ok {
-            clearSyncErrorHintIfNeeded()
-            Log.info("设置：未读到控制端名时回退最近一次规格 → \(on ? "开" : "关")")
-        } else {
-            Log.info("❌ 保存未知设备容错回退设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
-        }
+        persistSetting(
+            { $0.fallbackToLastOnUnknown = on },
+            syncLocal: { fallbackToLastOnUnknown = store.config.shouldFallbackToLastOnUnknown },
+            failureLogPrefix: "保存未知设备容错回退设置失败",
+            onSuccess: {
+                Log.info("设置：未读到控制端名时回退最近一次规格 → \(on ? "开" : "关")")
+            }
+        )
     }
 
     func toggleDimBuiltInDisplay(_ on: Bool) {
@@ -390,30 +405,28 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleWindowSyncEnabled(_ on: Bool) {
-        let ok = store.update { $0.windowSyncEnabled = on }
-        windowSyncEnabled = store.config.isWindowSyncEnabled
-        if ok {
-            clearSyncErrorHintIfNeeded()
-            Log.info("设置：窗口尺寸同步服务 → \(on ? "开" : "关")")
-            onWindowSyncConfigChanged?()
-        } else {
-            Log.info("❌ 保存窗口同步服务开关失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
-        }
+        persistSetting(
+            { $0.windowSyncEnabled = on },
+            syncLocal: { windowSyncEnabled = store.config.isWindowSyncEnabled },
+            failureLogPrefix: "保存窗口同步服务开关失败",
+            onSuccess: {
+                Log.info("设置：窗口尺寸同步服务 → \(on ? "开" : "关")")
+                onWindowSyncConfigChanged?()
+            }
+        )
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh() }
     }
 
     func toggleWindowSyncBindAll(_ on: Bool) {
-        let ok = store.update { $0.windowSyncBindAll = on }
-        windowSyncBindAll = store.config.shouldWindowSyncBindAll
-        if ok {
-            clearSyncErrorHintIfNeeded()
-            Log.info("设置：允许局域网/Tailscale 访问窗口同步服务 → \(on ? "开 (0.0.0.0)" : "关 (仅 127.0.0.1)")")
-            onWindowSyncConfigChanged?()
-        } else {
-            Log.info("❌ 保存窗口同步监听地址设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
-        }
+        persistSetting(
+            { $0.windowSyncBindAll = on },
+            syncLocal: { windowSyncBindAll = store.config.shouldWindowSyncBindAll },
+            failureLogPrefix: "保存窗口同步监听地址设置失败",
+            onSuccess: {
+                Log.info("设置：允许局域网/Tailscale 访问窗口同步服务 → \(on ? "开 (0.0.0.0)" : "关 (仅 127.0.0.1)")")
+                onWindowSyncConfigChanged?()
+            }
+        )
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refresh() }
     }
 
@@ -471,21 +484,20 @@ final class SettingsModel: ObservableObject {
     }
 
     func toggleWatchdog(_ on: Bool) {
-        let ok = store.update { $0.watchdogEnabled = on }
-        watchdogEnabled = store.config.shouldRunWatchdog
-        guard ok else {
-            Log.info("❌ 保存看门狗开关失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
-            showSyncHint("⚠️ 保存配置失败，已恢复原设置", isError: true)
-            return
-        }
-        clearSyncErrorHintIfNeeded()
-        Log.info("设置：看门狗 → \(on ? "开" : "关")")
-        if on {
-            onWatchdogEnabled?()
-            WatchdogAgent.ensureInstalled()
-        } else {
-            WatchdogAgent.uninstall()
-        }
+        guard persistSetting(
+            { $0.watchdogEnabled = on },
+            syncLocal: { watchdogEnabled = store.config.shouldRunWatchdog },
+            failureLogPrefix: "保存看门狗开关失败",
+            onSuccess: {
+                Log.info("设置：看门狗 → \(on ? "开" : "关")")
+                if on {
+                    onWatchdogEnabled?()
+                    WatchdogAgent.ensureInstalled()
+                } else {
+                    WatchdogAgent.uninstall()
+                }
+            }
+        ) else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refresh() }
     }
 

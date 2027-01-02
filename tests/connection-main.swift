@@ -37,6 +37,13 @@ import Foundation
   precondition(stable.update(overlay: false, controllers: ["vivo X Fold6"], now: t.addingTimeInterval(1.6)) == nil)
   precondition(stable.connected)
   precondition(stable.controller == "vivo X Fold6")
-  print("PASS: Android without overlay, unchanged session, debounce, delayed name, device switch, disconnect, no-flap")
+  // 显式状态机转换表校验（禁止 disconnected -> debouncing）
+  precondition(!UUConnectionState.canTransition(from: .disconnected, to: .debouncing))
+  precondition(UUConnectionState.canTransition(from: .disconnected, to: .connected))
+  precondition(UUConnectionState.canTransition(from: .connected, to: .debouncing))
+  precondition(UUConnectionState.canTransition(from: .debouncing, to: .connected))
+  precondition(UUConnectionState.canTransition(from: .debouncing, to: .disconnected))
+  precondition(stable.phase.kind == .connected && idle.phase.kind == .connected && s.phase == .disconnected)
+  print("PASS: Android without overlay, unchanged session, debounce, delayed name, device switch, disconnect, no-flap & UUConnectionState transition table")
  }
 }

@@ -175,6 +175,29 @@ import Foundation
                 == "/Applications/UUyc companion.app/Contents/MacOS/UUDisplay"
         )
 
-        print("PASS: Watchdog heartbeat compat, monotonic uptime, 2x consecutive timeout, wake-jump grace, PID verification & anti-PID-reuse")
+        // 6. 显式状态机转换表校验 + 回归测试（uuGone 后主程序短暂卡顿再恢复，绝不复用过期 uuGoneSince 立即误触发恢复）
+        precondition(!WatchdogEvaluator.canTransition(from: .wakeGrace, to: .heartbeatTimingOut))
+        precondition(!WatchdogEvaluator.canTransition(from: .wakeGrace, to: .uuGone))
+        precondition(!WatchdogEvaluator.canTransition(from: .wakeGrace, to: .monitoring))
+        precondition(WatchdogEvaluator.canTransition(from: .wakeGrace, to: .idle))
+        precondition(WatchdogEvaluator.canTransition(from: .uuGone, to: .heartbeatTimingOut))
+
+        var crossStateEval = WatchdogEvaluator(interval: 5, appMaxAge: 25, uuGoneLimit: 5, consecutiveTimeoutThreshold: 2, wakeGraceSeconds: 15)
+        let t0 = baseNow
+        // t0: UU 断开 -> 进入 .uuGone(since: t0)
+        precondition(crossStateEval.evaluate(now: t0, hasPendingWork: true, heartbeat: idleHB, appProcessExists: true, uuActiveSignal: false) == WatchdogAction())
+        precondition(crossStateEval.phase == .uuGone(since: t0))
+        // t0+3s: 主程序短暂单次超时 -> 进入 .heartbeatTimingOut(count: 1)，自动清除旧 uuGone(t0)
+        precondition(crossStateEval.evaluate(now: t0.addingTimeInterval(3), hasPendingWork: true, heartbeat: staleHB, appProcessExists: true, uuActiveSignal: false) == WatchdogAction())
+        precondition(crossStateEval.phase == .heartbeatTimingOut(count: 1))
+        // t0+8s: 主程序心跳恢复健康但 UU 仍断开 -> 必须从 t0+8s 重新计时，绝不能按过期 t0（已过 8s > 5s）立即恢复！
+        let freshAfterStall = crossStateEval.evaluate(now: t0.addingTimeInterval(8), hasPendingWork: true, heartbeat: idleHB, appProcessExists: true, uuActiveSignal: false)
+        precondition(freshAfterStall == WatchdogAction() && crossStateEval.phase == .uuGone(since: t0.addingTimeInterval(8)),
+                     "主程序卡顿恢复后必须重新记录 uuGone 起点，绝不能沿用过期 uuGoneSince 立即误恢复，实际 \(freshAfterStall)")
+        // t0+14s: 真正满 6s > 5s 后正常触发恢复
+        let expiredAfterReset = crossStateEval.evaluate(now: t0.addingTimeInterval(14), hasPendingWork: true, heartbeat: idleHB, appProcessExists: true, uuActiveSignal: false)
+        precondition(expiredAfterReset.killPid == nil && expiredAfterReset.restoreReason != nil)
+
+        print("PASS: Watchdog heartbeat compat, monotonic uptime, 2x consecutive timeout, wake-jump grace, PID verification, anti-PID-reuse & explicit Phase transition table")
     }
 }

@@ -194,34 +194,66 @@ enum WindowSyncClient {
         let detail: String?
     }
 
-    private final class SendFitState: @unchecked Sendable {
+    /// 单次落定（first-wins）的请求结果状态机，杜绝 completed 与 timedOut 同时为真
+    final class SendFitState: @unchecked Sendable {
+        enum PhaseKind: Equatable { case pending, completed, timedOut }
+
+        enum Phase {
+            case pending
+            case completed((ok: Bool, statusCode: Int, message: String))
+            case timedOut
+
+            var kind: PhaseKind {
+                switch self {
+                case .pending: return .pending
+                case .completed: return .completed
+                case .timedOut: return .timedOut
+                }
+            }
+        }
+
+        static let timeoutFallback: (ok: Bool, statusCode: Int, message: String) = (false, 0, "request timed out")
+
+        static func canTransition(from: PhaseKind, to: PhaseKind) -> Bool {
+            from == .pending && (to == .completed || to == .timedOut)
+        }
+
         private let lock = NSLock()
-        private var result: (ok: Bool, statusCode: Int, message: String) = (false, 0, "request timed out")
-        private var completed = false
-        private var timedOut = false
+        private var phase: Phase = .pending
+
+        var phaseKind: PhaseKind {
+            lock.lock(); defer { lock.unlock() }
+            return phase.kind
+        }
 
         func complete(with value: (ok: Bool, statusCode: Int, message: String)) {
             lock.lock()
-            if !timedOut {
-                result = value
-                completed = true
+            if Self.canTransition(from: phase.kind, to: .completed) {
+                phase = .completed(value)
             }
             lock.unlock()
         }
 
         func markTimedOut() -> (ok: Bool, statusCode: Int, message: String) {
             lock.lock()
-            timedOut = true
-            let out = completed ? result : (false, 0, "request timed out")
-            lock.unlock()
-            return out
+            defer { lock.unlock() }
+            if Self.canTransition(from: phase.kind, to: .timedOut) {
+                phase = .timedOut
+            }
+            return readLocked()
         }
 
         func readResult() -> (ok: Bool, statusCode: Int, message: String) {
             lock.lock()
-            let out = result
-            lock.unlock()
-            return out
+            defer { lock.unlock() }
+            return readLocked()
+        }
+
+        private func readLocked() -> (ok: Bool, statusCode: Int, message: String) {
+            switch phase {
+            case .completed(let value): return value
+            case .pending, .timedOut: return Self.timeoutFallback
+            }
         }
     }
 

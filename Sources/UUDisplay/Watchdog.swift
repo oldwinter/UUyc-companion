@@ -91,17 +91,46 @@ struct WatchdogAction: Equatable {
     var restoreReason: String?
 }
 
-/// 可测试的纯看门狗决策状态机（连续超时确认 + 休眠/唤醒跳变防误杀）
+/// 可测试的纯看门狗决策状态机（显式状态枚举：互斥隔离 wakeGrace / heartbeatTimingOut / uuGone，杜绝跨态污染）
 struct WatchdogEvaluator {
+    enum PhaseKind: Equatable {
+        case idle
+        case wakeGrace
+        case monitoring
+        case heartbeatTimingOut
+        case uuGone
+    }
+
+    enum Phase: Equatable {
+        case idle
+        case wakeGrace(until: Date)
+        case monitoring
+        case heartbeatTimingOut(count: Int)
+        case uuGone(since: Date)
+
+        var kind: PhaseKind {
+            switch self {
+            case .idle: return .idle
+            case .wakeGrace: return .wakeGrace
+            case .monitoring: return .monitoring
+            case .heartbeatTimingOut: return .heartbeatTimingOut
+            case .uuGone: return .uuGone
+            }
+        }
+    }
+
     let interval: TimeInterval
     let appMaxAge: TimeInterval
     let uuGoneLimit: TimeInterval
     let consecutiveTimeoutThreshold: Int
     let wakeGraceSeconds: TimeInterval
 
-    private(set) var consecutiveTimeoutCount = 0
-    private(set) var uuGoneSince: Date?
-    private(set) var wakeGraceUntil: Date?
+    private(set) var phase: Phase = .idle
+
+    var consecutiveTimeoutCount: Int {
+        if case .heartbeatTimingOut(let count) = phase { return count }
+        return 0
+    }
 
     init(
         interval: TimeInterval = Watchdog.interval,
@@ -117,13 +146,34 @@ struct WatchdogEvaluator {
         self.wakeGraceSeconds = wakeGraceSeconds
     }
 
+    static func canTransition(from: PhaseKind, to: PhaseKind) -> Bool {
+        switch (from, to) {
+        case (.wakeGrace, .monitoring),
+             (.wakeGrace, .heartbeatTimingOut),
+             (.wakeGrace, .uuGone):
+            // 唤醒宽限期必须先自然到期或因无待恢复/主进程退出回到 idle，绝不能直接进入超时/断线判定
+            return false
+        default:
+            return true
+        }
+    }
+
+    private mutating func transition(to next: Phase) {
+        precondition(
+            Self.canTransition(from: phase.kind, to: next.kind),
+            "Invalid WatchdogEvaluator transition: \(phase.kind) -> \(next.kind)"
+        )
+        if case .heartbeatTimingOut(let count) = next {
+            precondition(count >= 1 && count < consecutiveTimeoutThreshold)
+        }
+        phase = next
+    }
+
     /// 记录一次 sleep(interval) 实际消耗的壁钟时长；若明显超过 interval + 4s，说明刚经历休眠/DarkWake
     @discardableResult
     mutating func recordSleepElapsed(_ actualElapsed: TimeInterval, now: Date) -> Bool {
         if actualElapsed > interval + 4.0 {
-            consecutiveTimeoutCount = 0
-            uuGoneSince = nil
-            wakeGraceUntil = now.addingTimeInterval(wakeGraceSeconds)
+            transition(to: .wakeGrace(until: now.addingTimeInterval(wakeGraceSeconds)))
             return true
         }
         return false
@@ -137,54 +187,56 @@ struct WatchdogEvaluator {
         uuActiveSignal: Bool
     ) -> WatchdogAction {
         guard hasPendingWork else {
-            consecutiveTimeoutCount = 0
-            uuGoneSince = nil
+            transition(to: .idle)
             return WatchdogAction()
         }
 
         // 系统刚从休眠唤醒：若主程序进程还在，绝不在宽限期内误杀或误判超时
-        if let graceUntil = wakeGraceUntil {
+        if case .wakeGrace(let graceUntil) = phase {
             if now < graceUntil {
                 if !appProcessExists {
-                    consecutiveTimeoutCount = 0
+                    transition(to: .idle)
                     return WatchdogAction(killPid: nil, restoreReason: "看门狗：主程序不在")
                 }
-                consecutiveTimeoutCount = 0
-                uuGoneSince = nil
                 return WatchdogAction()
             } else {
-                wakeGraceUntil = nil
+                transition(to: .idle)
             }
         }
 
         if !appProcessExists {
-            consecutiveTimeoutCount = 0
+            transition(to: .idle)
             return WatchdogAction(killPid: nil, restoreReason: "看门狗：主程序不在")
         }
 
         let appHealthy = (heartbeat?.age ?? .infinity) < appMaxAge
         if !appHealthy {
-            consecutiveTimeoutCount += 1
-            if consecutiveTimeoutCount >= consecutiveTimeoutThreshold {
-                let count = consecutiveTimeoutCount
-                consecutiveTimeoutCount = 0
+            let nextCount = consecutiveTimeoutCount + 1
+            if nextCount >= consecutiveTimeoutThreshold {
+                transition(to: .idle)
                 return WatchdogAction(
                     killPid: heartbeat?.pid,
-                    restoreReason: "看门狗：主程序卡死（连续 \(count) 次心跳超时）"
+                    restoreReason: "看门狗：主程序卡死（连续 \(nextCount) 次心跳超时）"
                 )
             }
+            transition(to: .heartbeatTimingOut(count: nextCount))
             return WatchdogAction()
         }
 
-        consecutiveTimeoutCount = 0
         let uuActive = uuActiveSignal || (heartbeat?.connected ?? false)
         if uuActive {
-            uuGoneSince = nil
+            transition(to: .monitoring)
             return WatchdogAction()
         }
 
-        uuGoneSince = uuGoneSince ?? now
-        if let goneAt = uuGoneSince, now.timeIntervalSince(goneAt) > uuGoneLimit {
+        let goneAt: Date
+        if case .uuGone(let since) = phase {
+            goneAt = since
+        } else {
+            goneAt = now
+            transition(to: .uuGone(since: now))
+        }
+        if now.timeIntervalSince(goneAt) > uuGoneLimit {
             return WatchdogAction(killPid: nil, restoreReason: "看门狗：UU 已断开但屏幕未恢复")
         }
         return WatchdogAction()

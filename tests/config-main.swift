@@ -1002,6 +1002,12 @@ import Foundation
         precondition(!noopRes && staleErrStore.lastSaveError == nil,
                      "后续无写错的 updateIf 返回 false 后 lastSaveError 必须清空，实际 \(String(describing: staleErrStore.lastSaveError))")
 
-        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile strict validation, legacy v1 lossless load, corrupt backup, DisconnectGraceState, ConfigStore atomic update/IO rollback, no-truncation prefix guard & slot-17 failure semantics")
+        // 25. DisconnectGraceState 显式状态机转换表校验（禁止直接 awaitingReconnect -> awaitingReconnect）
+        precondition(DisconnectGraceState.canTransition(from: .idle, to: .awaitingReconnect))
+        precondition(DisconnectGraceState.canTransition(from: .awaitingReconnect, to: .idle))
+        precondition(DisconnectGraceState.canTransition(from: .idle, to: .idle))
+        precondition(!DisconnectGraceState.canTransition(from: .awaitingReconnect, to: .awaitingReconnect))
+
+        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile strict validation, legacy v1 lossless load, corrupt backup, DisconnectGraceState explicit Phase, ConfigStore atomic update/IO rollback, no-truncation prefix guard & slot-17 failure semantics")
     }
 }

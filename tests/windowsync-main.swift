@@ -759,6 +759,36 @@ private func httpRequest(
         precondition(WindowSyncClient.endpointURL(base: "http://100.64.0.1:18421/v1/fit-window///")?.absoluteString == "http://100.64.0.1:18421/v1/fit-window")
         precondition(WindowSyncClient.endpointURL(base: "ftp://100.64.0.1:18421") == nil)
 
-        print("PASS: WindowSyncServer real localhost HTTP (401/400/200/404/408-no-side-effect/409/413-overflow/500/503-limit/100-continue/dup-CL/TE, atomic 0600 token, 16KB limit, input normalization) & WindowSyncClient timeout-cancel/minimal-ok-false/URL/inf guards")
+        // 12. 显式状态机转换表校验（WindowSyncServer.ServerState / ConnectionPhase & WindowSyncClient.SendFitState）
+        precondition(WindowSyncServer.ServerState.canTransition(from: .stopped, to: .starting))
+        precondition(!WindowSyncServer.ServerState.canTransition(from: .stopped, to: .running))
+        precondition(!WindowSyncServer.ServerState.canTransition(from: .stopped, to: .waiting))
+        precondition(!WindowSyncServer.ServerState.canTransition(from: .failed, to: .running))
+        precondition(WindowSyncServer.ServerState.canTransition(from: .starting, to: .running))
+        precondition(WindowSyncServer.ServerState.canTransition(from: .waiting, to: .running))
+        precondition(WindowSyncServer.ServerState.canTransition(from: .running, to: .stopped))
+
+        precondition(WindowSyncServer.ConnectionPhase.canTransition(from: .reading, to: .routing))
+        precondition(WindowSyncServer.ConnectionPhase.canTransition(from: .routing, to: .responding))
+        precondition(WindowSyncServer.ConnectionPhase.canTransition(from: .responding, to: .closed))
+        precondition(!WindowSyncServer.ConnectionPhase.canTransition(from: .closed, to: .reading))
+        precondition(!WindowSyncServer.ConnectionPhase.canTransition(from: .responding, to: .routing))
+
+        precondition(WindowSyncClient.SendFitState.canTransition(from: .pending, to: .completed))
+        precondition(WindowSyncClient.SendFitState.canTransition(from: .pending, to: .timedOut))
+        precondition(!WindowSyncClient.SendFitState.canTransition(from: .completed, to: .timedOut))
+        precondition(!WindowSyncClient.SendFitState.canTransition(from: .timedOut, to: .completed))
+        let fitState = WindowSyncClient.SendFitState()
+        fitState.complete(with: (true, 200, "ok"))
+        let raced = fitState.markTimedOut()
+        precondition(fitState.phaseKind == .completed && raced.ok && raced.statusCode == 200,
+                     "已 completed 的 SendFitState 遇并发超时必须保持 first-wins 终态")
+        let timedOutState = WindowSyncClient.SendFitState()
+        let firstTimeout = timedOutState.markTimedOut()
+        timedOutState.complete(with: (true, 200, "late"))
+        precondition(timedOutState.phaseKind == .timedOut && !firstTimeout.ok && !timedOutState.readResult().ok,
+                     "已 timedOut 的 SendFitState 绝不能被迟到 complete 覆写")
+
+        print("PASS: WindowSyncServer real localhost HTTP (401/400/200/404/408-no-side-effect/409/413-overflow/500/503-limit/100-continue/dup-CL/TE, atomic 0600 token, 16KB limit, input normalization) & WindowSyncClient timeout-cancel/minimal-ok-false/URL/inf guards & explicit state transition tables")
     }
 }

@@ -40,25 +40,104 @@ final class Coordinator {
         self.observeExternalChanges = observeExternalChanges
     }
 
+    /// Coordinator 运行生命周期（单向进入 shuttingDown，防止关机后继续接受连接或配置变更）
+    enum Lifecycle: Equatable {
+        case created
+        case running
+        case shuttingDown
+
+        static func canTransition(from: Lifecycle, to: Lifecycle) -> Bool {
+            switch (from, to) {
+            case (.created, .running),
+                 (.created, .shuttingDown),
+                 (.running, .shuttingDown):
+                return true
+            default:
+                return from == to
+            }
+        }
+    }
+
+    /// 会话分辨率覆盖策略（显式互斥：`manual` 与 `noAdjust` 绝不同时为真，且离线禁止进入 `noAdjust`）
+    enum SessionOverridePolicy: Equatable {
+        enum Kind: Equatable { case automatic, manual, noAdjust }
+
+        case automatic
+        case manual(DeviceConfig)
+        case noAdjust
+
+        var kind: Kind {
+            switch self {
+            case .automatic: return .automatic
+            case .manual: return .manual
+            case .noAdjust: return .noAdjust
+            }
+        }
+
+        static func canTransition(from: Kind, to: Kind, isConnected: Bool) -> Bool {
+            if to == .noAdjust && !isConnected { return false }
+            return true
+        }
+    }
+
+    /// 未知控制端时异步唤起 UU 主窗口的有界探针状态机（严格封顶 2 次，杜绝并发重入与无限 2s 循环）
+    enum UUWindowProbe {
+        enum Kind: Equatable { case idle, opening, waitingRetry, exhausted }
+
+        case idle
+        case opening(attempt: Int, epoch: UInt64)
+        case waitingRetry(completedAttempts: Int, epoch: UInt64, timer: DispatchWorkItem)
+        case exhausted(epoch: UInt64)
+
+        static let maxAttempts = 2
+
+        var kind: Kind {
+            switch self {
+            case .idle: return .idle
+            case .opening: return .opening
+            case .waitingRetry: return .waitingRetry
+            case .exhausted: return .exhausted
+            }
+        }
+
+        static func canTransition(from: Kind, to: Kind) -> Bool {
+            switch (from, to) {
+            case (.idle, .idle),
+                 (.idle, .opening),
+                 (.opening, .waitingRetry),
+                 (.opening, .exhausted),
+                 (.opening, .idle),
+                 (.waitingRetry, .opening),
+                 (.waitingRetry, .idle),
+                 (.exhausted, .idle):
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     /// 状态变化时通知菜单栏刷新
     var onChange: (() -> Void)?
 
+    private(set) var lifecycle: Lifecycle = .created
     private(set) var controllerName: String?
+    private(set) var overridePolicy: SessionOverridePolicy = .automatic
     /// 当前远控会话（或手动预览）内用户通过菜单栏/校准器/HTTP 指定的虚拟屏规格，优先于自动识别
-    private(set) var manualOverride: DeviceConfig?
+    var manualOverride: DeviceConfig? {
+        if case .manual(let cfg) = overridePolicy { return cfg }
+        return nil
+    }
     /// 当前远控会话内用户显式选择了「本机屏幕 / 不调整」
-    private(set) var sessionNoAdjust = false
+    var sessionNoAdjust: Bool { overridePolicy == .noAdjust }
     /// 断线虚拟屏复用宽限期状态
     private(set) var graceState = DisconnectGraceState()
     var lastOpenedSettingsPane: SettingsPane?
 
-    private var uuWindowRetries = 0
-    private var openingUUWindow = false
+    private var uuWindowProbe: UUWindowProbe = .idle
     private var sessionEpoch: UInt64 = 0
-    private var uuRetryWorkItem: DispatchWorkItem?
     private var unknownFallbackWorkItem: DispatchWorkItem?
     private var graceWorkItem: DispatchWorkItem?
-    private var shuttingDown = false
     private var wakeObserver: NSObjectProtocol?
     private var systemWakeObserver: NSObjectProtocol?
 
@@ -66,6 +145,46 @@ final class Coordinator {
     var simulatedName: String?
 
     var connected: Bool { monitor.connected || simulatedName != nil }
+    private var shuttingDown: Bool { lifecycle == .shuttingDown }
+
+    private func transitionLifecycle(to next: Lifecycle) {
+        precondition(
+            Lifecycle.canTransition(from: lifecycle, to: next),
+            "Invalid Coordinator.Lifecycle transition: \(lifecycle) -> \(next)"
+        )
+        lifecycle = next
+    }
+
+    private func setOverridePolicy(_ next: SessionOverridePolicy) {
+        precondition(
+            SessionOverridePolicy.canTransition(from: overridePolicy.kind, to: next.kind, isConnected: connected),
+            "Invalid Coordinator.SessionOverridePolicy transition: \(overridePolicy.kind) -> \(next.kind) (connected=\(connected))"
+        )
+        overridePolicy = next
+    }
+
+    private func transitionUUWindowProbe(to next: UUWindowProbe) {
+        if case .waitingRetry(_, _, let oldTimer) = uuWindowProbe {
+            oldTimer.cancel()
+        }
+        precondition(
+            UUWindowProbe.canTransition(from: uuWindowProbe.kind, to: next.kind),
+            "Invalid Coordinator.UUWindowProbe transition: \(uuWindowProbe.kind) -> \(next.kind)"
+        )
+        uuWindowProbe = next
+    }
+
+    private func resetIdentificationProbes() {
+        transitionUUWindowProbe(to: .idle)
+        unknownFallbackWorkItem?.cancel()
+        unknownFallbackWorkItem = nil
+    }
+
+    private func cancelGraceRetention() {
+        graceWorkItem?.cancel()
+        graceWorkItem = nil
+        graceState.cancel()
+    }
 
     deinit {
         cancelTimers()
@@ -78,6 +197,8 @@ final class Coordinator {
     }
 
     func start() {
+        guard lifecycle == .created else { return }
+        transitionLifecycle(to: .running)
         display.shouldDisablePhysical = { [weak self] in self?.physicalDisableAllowed ?? false }
         display.shouldAllowDisableBuiltIn = { [weak self] in self?.store.config.shouldAllowDisableBuiltIn ?? false }
         display.shouldDimBuiltInDisplay = { [weak self] in self?.builtInDimAllowed ?? false }
@@ -120,10 +241,7 @@ final class Coordinator {
     }
 
     private func cancelTimers() {
-        uuRetryWorkItem?.cancel()
-        uuRetryWorkItem = nil
-        unknownFallbackWorkItem?.cancel()
-        unknownFallbackWorkItem = nil
+        resetIdentificationProbes()
         graceWorkItem?.cancel()
         graceWorkItem = nil
     }
@@ -285,20 +403,15 @@ final class Coordinator {
     }
 
     func handleDisconnect() {
+        guard !shuttingDown else { return }
         sessionEpoch &+= 1
-        uuRetryWorkItem?.cancel()
-        uuRetryWorkItem = nil
-        unknownFallbackWorkItem?.cancel()
-        unknownFallbackWorkItem = nil
+        resetIdentificationProbes()
         graceWorkItem?.cancel()
         graceWorkItem = nil
 
         let previousController = controllerName
         controllerName = nil
-        manualOverride = nil
-        sessionNoAdjust = false
-        uuWindowRetries = 0
-        openingUUWindow = false
+        setOverridePolicy(.automatic)
         display.clearPhysicalOverride()
 
         // 无论是否进入宽限期，断线瞬间立刻还原内建屏背光亮度，避免本地用户黑屏
@@ -347,10 +460,7 @@ final class Coordinator {
         // 明确读到空列表 [] 时绝不回退读取 monitor.currentController，避免断开瞬间把旧控制端又重新匹配一次
         let candidate = controllers?.first ?? (controllers == nil ? monitor.currentController : nil)
         if let name = candidate {
-            uuRetryWorkItem?.cancel()
-            uuRetryWorkItem = nil
-            unknownFallbackWorkItem?.cancel()
-            unknownFallbackWorkItem = nil
+            resetIdentificationProbes()
             resolve(name)
         } else if controllers == nil, controllerName == nil {
             openUUWindowOnceIfNeeded()
@@ -359,32 +469,45 @@ final class Coordinator {
 
     /// 唤醒/未读到控制端名容错：首次检查并按需打开 UU 主窗口；若 2 秒仍未读到设备名，自动补试 1 次（严格封顶 2 次，杜绝主窗口已在时无限 2s 循环）
     private func openUUWindowOnceIfNeeded() {
-        guard uuWindowRetries < 2, !openingUUWindow, isTrustedProvider(), simulatedName == nil, !shuttingDown else { return }
-        openingUUWindow = true
-        let attempt = uuWindowRetries + 1
+        guard isTrustedProvider(), simulatedName == nil, !shuttingDown else { return }
+        let completedAttempts: Int
+        switch uuWindowProbe {
+        case .idle:
+            completedAttempts = 0
+        case .waitingRetry(let count, _, _):
+            completedAttempts = count
+        case .opening, .exhausted:
+            return
+        }
+        guard completedAttempts < UUWindowProbe.maxAttempts else { return }
+        let attempt = completedAttempts + 1
         let epoch = sessionEpoch
+        transitionUUWindowProbe(to: .opening(attempt: attempt, epoch: epoch))
         let hasWindowFn = hasUUMainWindowProvider
         let showWindowFn = showUUMainWindowHandler
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let hasWindow = hasWindowFn()
             if !hasWindow || attempt > 1 {
-                Log.info("UU 主窗口未读到控制端名，异步尝试唤起（第 \(attempt)/2 次）")
+                Log.info("UU 主窗口未读到控制端名，异步尝试唤起（第 \(attempt)/\(UUWindowProbe.maxAttempts) 次）")
                 showWindowFn()
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.sessionEpoch == epoch else { return }
-                self.openingUUWindow = false
-                // 无论本次是否调用了 showMainWindow，均推进重试计数，防止主窗口已打开但无控制端时死循环
-                self.uuWindowRetries = attempt
-                guard self.connected, self.controllerName == nil, !self.shuttingDown, !self.store.config.paused else { return }
+                guard let self, self.sessionEpoch == epoch,
+                      case .opening(let activeAttempt, let activeEpoch) = self.uuWindowProbe,
+                      activeAttempt == attempt, activeEpoch == epoch else { return }
+                guard self.connected, self.controllerName == nil, !self.shuttingDown, !self.store.config.paused else {
+                    self.transitionUUWindowProbe(to: .idle)
+                    return
+                }
                 self.monitor.poke()
-                if self.uuWindowRetries < 2 {
-                    self.uuRetryWorkItem?.cancel()
+                if attempt >= UUWindowProbe.maxAttempts {
+                    self.transitionUUWindowProbe(to: .exhausted(epoch: epoch))
+                } else {
                     let retry = DispatchWorkItem { [weak self] in
                         guard let self, self.sessionEpoch == epoch, self.connected, self.controllerName == nil, !self.shuttingDown else { return }
                         self.openUUWindowOnceIfNeeded()
                     }
-                    self.uuRetryWorkItem = retry
+                    self.transitionUUWindowProbe(to: .waitingRetry(completedAttempts: attempt, epoch: epoch, timer: retry))
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2.0 * self.timeScale, execute: retry)
                 }
             }
@@ -426,12 +549,14 @@ final class Coordinator {
         if controllerName != name {
             // 从已知控制端 A 切换到已知控制端 B 时清除 A 的会话手动覆盖，避免 B 误继承 A 的规格
             if controllerName != nil {
-                manualOverride = nil
+                setOverridePolicy(.automatic)
+            } else if sessionNoAdjust {
+                setOverridePolicy(.automatic)
             }
-            sessionNoAdjust = false
             controllerName = name
             Log.info("控制端：\(name)")
         }
+        resetIdentificationProbes()
 
         let plan: ResolvedDisplayPlan
         if simulatedName != nil,
@@ -527,8 +652,7 @@ final class Coordinator {
         }
         let updated = DeviceConfig(name: name, kind: .tablet, width: pixelWidth, height: pixelHeight, hiDPI: hiDPI, customEnabled: true)
         // 即使关闭跨会话记忆，本会话内用户在系统设置或 UU 里改过的分辨率也应写入 manualOverride，防止 5s 后 AX 轮询强行打回静态配置
-        manualOverride = updated
-        sessionNoAdjust = false
+        setOverridePolicy(.manual(updated))
         rememberIfEnabled(width: pixelWidth, height: pixelHeight, hiDPI: hiDPI, label: "系统/UU 调整", forDevice: name)
         onChange?()
     }
@@ -543,12 +667,10 @@ final class Coordinator {
             onChange?()
             return false
         }
-        graceWorkItem?.cancel()
-        graceWorkItem = nil
-        graceState.cancel()
+        cancelGraceRetention()
         if paused {
-            manualOverride = nil
-            sessionNoAdjust = false
+            resetIdentificationProbes()
+            setOverridePolicy(.automatic)
             display.remove()
         } else if connected {
             handleConnect()
@@ -562,12 +684,10 @@ final class Coordinator {
     /// 菜单栏手动切换虚拟屏规格（传入 nil 则恢复自动按设备匹配）
     func applyManualOverride(_ cfg: DeviceConfig?, slotName: String? = nil, remember: Bool = true) {
         guard !shuttingDown else { return }
-        sessionNoAdjust = false
-        graceWorkItem?.cancel()
-        graceWorkItem = nil
-        graceState.cancel()
+        cancelGraceRetention()
 
         if let cfg {
+            resetIdentificationProbes()
             let effective = DeviceConfig(
                 name: controllerName ?? cfg.name,
                 kind: cfg.kind,
@@ -576,7 +696,7 @@ final class Coordinator {
                 hiDPI: cfg.hiDPI,
                 customEnabled: true
             )
-            manualOverride = effective
+            setOverridePolicy(.manual(effective))
             Log.info("手动切换虚拟屏规格：\(cfg.name) (\(effective.sizeLabel))")
             display.create(effective)
             if remember && connected {
@@ -592,7 +712,7 @@ final class Coordinator {
             return
         }
 
-        manualOverride = nil
+        setOverridePolicy(.automatic)
         Log.info("恢复自动按设备匹配虚拟屏")
         if connected && !store.config.paused {
             if let name = simulatedName ?? controllerName ?? monitor.currentController {
@@ -612,12 +732,10 @@ final class Coordinator {
     /// 菜单栏显式选择「本机屏幕 / 不调整」；若开启记忆且已识别控制端，记为 .noAdjust 避免下次强行切屏
     func selectNoAdjustForCurrentSession(remember: Bool = true) {
         guard !shuttingDown else { return }
-        manualOverride = nil
-        // 仅在活跃远控会话中标记 sessionNoAdjust，避免离线点选泄漏到下次未知连入
-        sessionNoAdjust = connected
-        graceWorkItem?.cancel()
-        graceWorkItem = nil
-        graceState.cancel()
+        resetIdentificationProbes()
+        // 仅在活跃远控会话中标记 .noAdjust，离线点选保持 .automatic 绝不泄漏到下次未知连入
+        setOverridePolicy(connected ? .noAdjust : .automatic)
+        cancelGraceRetention()
 
         if remember, let name = controllerName {
             let saved = store.updateIf { cfg in
@@ -641,8 +759,7 @@ final class Coordinator {
             onChange?()
             return false
         }
-        manualOverride = nil
-        sessionNoAdjust = false
+        setOverridePolicy(.automatic)
         Log.info("已忘记「\(name)」的上次分辨率记忆")
         if connected && !store.config.paused {
             resolve(name)
@@ -754,11 +871,9 @@ final class Coordinator {
         let displayName = outcome.device ?? "窗口适配"
         let cfg = DeviceConfig(name: displayName, kind: .tablet, width: alignedW, height: alignedH, hiDPI: hiDPI, customEnabled: true)
 
-        sessionNoAdjust = false
-        graceWorkItem?.cancel()
-        graceWorkItem = nil
-        graceState.cancel()
-        manualOverride = cfg
+        resetIdentificationProbes()
+        cancelGraceRetention()
+        setOverridePolicy(.manual(cfg))
         display.create(cfg)
 
         let ls = cfg.logicalSize
@@ -790,14 +905,15 @@ final class Coordinator {
         onChange?()
     }
 
-    /// 一键切换当前虚拟屏横竖屏（快捷键 ⌃⌥⌘0 / 菜单栏；以 manualOverride 为唯一真相源，绝不再二次翻转）
+    /// 一键切换当前虚拟屏横竖屏（快捷键 ⌃⌥⌘0 / 菜单栏；以 manualOverride 为唯一真相源，绝不再二次翻转；并同步结束断线宽限防止定时器误删）
     func swapOrientation() {
         guard !shuttingDown, display.isActive, let current = display.current, current.width != current.height else { return }
         var flipped = current
         flipped.width = current.height
         flipped.height = current.width
-        manualOverride = flipped
-        sessionNoAdjust = false
+        resetIdentificationProbes()
+        cancelGraceRetention()
+        setOverridePolicy(.manual(flipped))
         Log.info("横竖屏互换：\(current.sizeLabel) → \(flipped.sizeLabel)")
         display.create(flipped)
         if connected {
@@ -894,7 +1010,11 @@ final class Coordinator {
     }
 
     func shutdown(completion: @escaping () -> Void) {
-        shuttingDown = true
+        guard lifecycle != .shuttingDown else {
+            display.remove(completion: completion)
+            return
+        }
+        transitionLifecycle(to: .shuttingDown)
         sessionEpoch &+= 1
         cancelTimers()
         graceState.cancel()

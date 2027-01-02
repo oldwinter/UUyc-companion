@@ -375,6 +375,19 @@ private func waitUntil(_ timeout: TimeInterval = 2.0, _ condition: () -> Bool) -
             cal.setHiDPI(false)
             precondition(!cal.hiDPI && cal.logicalSize == (cal.width, cal.height))
 
+            // P0-1 回归：WindowCalibratorModel.setHiDPI 切换 1x ↔ 2x 时锁定逻辑显示大小不变
+            let lockCal = WindowCalibratorModel(deviceName: "home win11", width: 1920, height: 1080, hiDPI: false)
+            precondition(lockCal.logicalSize == (1920, 1080))
+            lockCal.setHiDPI(true)
+            precondition(lockCal.hiDPI && lockCal.width == 3840 && lockCal.height == 2160 && lockCal.logicalSize == (1920, 1080),
+                         "校准器 1x → 2x 必须保持逻辑 1920×1080 且物理倍增为 3840×2160，实际 \(lockCal.width)×\(lockCal.height)")
+            lockCal.setHiDPI(false)
+            precondition(!lockCal.hiDPI && lockCal.width == 1920 && lockCal.height == 1080 && lockCal.logicalSize == (1920, 1080),
+                         "校准器 2x → 1x 必须保持逻辑 1920×1080 且物理折半为 1920×1080，实际 \(lockCal.width)×\(lockCal.height)")
+            let hugeCal = WindowCalibratorModel(deviceName: "Big", width: 9000, height: 5000, hiDPI: false)
+            hugeCal.setHiDPI(true)
+            precondition(hugeCal.hiDPI && hugeCal.width == 16384 && hugeCal.height == 10000, "校准器切 2x 超上限应安全夹紧至 16384")
+
             cal.slotName = "  半屏  "
             var savedSlotArg: String?
             cal.onSave = { _, _, _, slot in
@@ -507,6 +520,127 @@ private func waitUntil(_ timeout: TimeInterval = 2.0, _ condition: () -> Bool) -
                          "断线宽限期内 swapOrientation 后宽限定时器不得误删已切换的虚拟屏，实际 active=\(dm.isActive), current=\(String(describing: dm.current))")
         }
 
-        print("PASS: Coordinator swapOrientation/openUUWindow-cap/externalMode/controllerSwitch/graceOrphan/graceSwap/paused/shutdown/rollback/explicitStateTables, WindowCalibratorModel & Log rotation/folding")
+        // MARK: - 10. P0-2 & P0-4 回归：一键升级 1x → 2x 高清、原地 2x ↔ 1x 切换与设置页编辑当前设备自动解除旧 manualOverride
+        do {
+            let store = ConfigStore(url: tempDir.appendingPathComponent("p0-hidpi-config.json"))
+            precondition(store.update { cfg in
+                cfg.devices = [
+                    DeviceConfig(name: "home win11", kind: .computer, width: 0, height: 0, hiDPI: true, uuComputer: true, customEnabled: false),
+                    DeviceConfig(name: "OtherPC", kind: .computer, width: 2560, height: 1440, hiDPI: false, uuComputer: true, customEnabled: true),
+                ]
+                cfg.rememberLastResolution = true
+            })
+
+            var onlineIDs: [CGDirectDisplayID] = []
+            var nextVD: CGDirectDisplayID = 8500
+            let headless1xSnap = LiveDisplaySnapshot(
+                displayID: 1,
+                pixelWidth: 1920,
+                pixelHeight: 1080,
+                logicalWidth: 1920,
+                logicalHeight: 1080,
+                refreshRate: 60,
+                isMain: true,
+                isActive: true,
+                isAsleep: false,
+                isVirtual: false,
+                isBuiltIn: false,
+                isHeadlessPlaceholder: true,
+                vendor: PhysicalDisplays.headlessVendorID,
+                model: PhysicalDisplays.headlessModelID,
+                serial: 0,
+                availableHiDPIModeCount: 0
+            )
+            let dm = DisplayManager(
+                physicalMarkerURL: tempDir.appendingPathComponent("p0-p.json"),
+                sessionMarkerURL: tempDir.appendingPathComponent("p0-s.json"),
+                brightnessMarkerURL: tempDir.appendingPathComponent("p0-d.json"),
+                sleepGuard: NoopSleepGuard()
+            )
+            dm.settleTimeScale = 0.005
+            dm.realPhysicalDisplaysProvider = { _, _ in [] }
+            dm.builtInDisplayIDsProvider = { [] }
+            dm.onlineDisplaysProvider = { onlineIDs }
+            dm.isMainDisplayProvider = { onlineIDs.contains($0) }
+            dm.promoteMainHandler = { _, _ in .success }
+            dm.verifyModeProvider = { _, _ in true }
+            dm.virtualDisplayFactory = { _, _, _, _ in
+                nextVD += 1
+                onlineIDs = [nextVD]
+                return FakeVirtualDisplay(displayID: nextVD)
+            }
+
+            let monitor = UUMonitor(
+                trusted: { true },
+                readControllers: { ["home win11"] },
+                hasOverlay: { true },
+                isUURunning: { true },
+                tickInterval: 0.05,
+                cacheTTL: 0.25,
+                staleReadLimit: 1.0,
+                idleAXInterval: 0.1,
+                stableAXInterval: 0.1,
+                disconnectDebounce: 0.15
+            )
+            let coord = Coordinator(
+                store: store,
+                display: dm,
+                monitor: monitor,
+                isTrusted: { true },
+                hasUUMainWindow: { true },
+                showUUMainWindow: {},
+                physicalAvailable: { false },
+                hasBuiltInOnline: { false },
+                liveDisplaySnapshotProvider: { preferredID in
+                    if preferredID == nil { return headless1xSnap }
+                    return nil
+                },
+                wakeNotificationCenter: NotificationCenter(),
+                timeScale: 0.01,
+                observeExternalChanges: false
+            )
+            coord.start()
+            defer { coord.shutdown {} }
+
+            precondition(waitUntil(2.0) { coord.connected && coord.controllerName == "home win11" && !dm.isActive })
+            precondition(coord.canUpgradeCurrentTo2xHiDPI, "连入 1080p 1x 无头占位屏时应允许一键升级 2x 高清")
+            precondition(coord.currentHiDPIToggleInfo?.menuTitle.contains("1x → 2x 高清") == true)
+            precondition(coord.statusSummary.primary.contains("显示 1920×1080 · 1x 标准"),
+                         "未建虚拟屏时状态栏应回显当前真实屏幕：\(coord.statusSummary.primary)")
+
+            // 一键升级为 1080p 2x 高清 (3840×2160)
+            precondition(coord.upgradeCurrentTo2xHiDPI())
+            precondition(waitUntil(2.0) { dm.isActive && !dm.isBusy && dm.current?.width == 3840 && dm.current?.height == 2160 && dm.current?.hiDPI == true },
+                         "一键切 2x 高清应创建 3840×2160 HiDPI 虚拟屏，实际 \(String(describing: dm.current))")
+            precondition(!coord.canUpgradeCurrentTo2xHiDPI)
+            precondition(coord.currentHiDPIToggleInfo?.menuTitle.contains("2x → 1x 标准") == true)
+            precondition(coord.statusSummary.primary.contains("显示 1920×1080 · 2x 高清 (3840×2160)"),
+                         "活跃 2x 虚拟屏状态摘要应展示统一逻辑+物理格式，实际：\(coord.statusSummary.primary)")
+            precondition(store.config.rememberedChoice(for: "home win11")?.width == 3840)
+
+            // 一级菜单再切回 1x 标准（锁定逻辑 1920×1080）
+            precondition(coord.toggleCurrentHiDPI())
+            precondition(waitUntil(2.0) { dm.isActive && !dm.isBusy && dm.current?.width == 1920 && dm.current?.height == 1080 && dm.current?.hiDPI == false },
+                         "再切 1x 标准应锁定逻辑 1920×1080 并将渲染像素降为 1920×1080，实际 \(String(describing: dm.current))")
+            precondition(coord.manualOverride != nil && store.config.rememberedChoice(for: "home win11")?.width == 1920)
+
+            // 编辑其他设备不影响当前会话的 manualOverride
+            coord.configChanged(editedDeviceNames: ["OtherPC"])
+            precondition(coord.manualOverride?.width == 1920, "编辑非当前设备不应解除当前手动覆盖")
+
+            // 在设置页显式编辑当前设备 home win11 为 2K 高清 (5120×2880) 并清除旧记忆 -> configChanged 必须解除 manualOverride 并立即生效！
+            let editedWin = DeviceConfig(name: "home win11", kind: .computer, width: 5120, height: 2880, hiDPI: true, uuComputer: true, customEnabled: true)
+            var changedNames: Set<String> = []
+            precondition(store.update { cfg in
+                changedNames = cfg.mergeEditedDeviceRows([editedWin], clearRememberedForEdited: true)
+            })
+            precondition(changedNames == ["home win11"] && store.config.rememberedChoice(for: "home win11") == nil)
+            coord.configChanged(editedDeviceNames: changedNames)
+            precondition(coord.manualOverride == nil, "修改当前已连接设备后必须解除旧 manualOverride")
+            precondition(waitUntil(2.0) { dm.isActive && !dm.isBusy && dm.current?.width == 5120 && dm.current?.height == 2880 && dm.current?.hiDPI == true },
+                         "修改当前设备默认分辨率后必须立即原地生效为 5120×2880 2x，实际 \(String(describing: dm.current))")
+        }
+
+        print("PASS: Coordinator swapOrientation/openUUWindow-cap/externalMode/controllerSwitch/graceOrphan/graceSwap/paused/shutdown/rollback/explicitStateTables/P0-HiDPI-toggle-and-configChanged-override, WindowCalibratorModel & Log rotation/folding")
     }
 }

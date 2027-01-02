@@ -1572,6 +1572,83 @@ private func makeIsolatedDisplayManager(
             precondition(!FileManager.default.fileExists(atPath: markerURL.path))
         }
 
-        print("PASS: PhysicalDisplays host-mode, built-in protection, legacy offline 1001 guard, batch/single verify, disable rollback, async recoverIfNeeded, BuiltInBrightness asleep/corrupt/rollback/IO-check, DisplayManager steady-drop/in-place/wedged/sleep-pause/retiring-drain/bounded-retry/allowBuiltIn-restore/manual recovery, DisplaySleepGuard race, clearResidualMarkers protection & explicit DisplayManager/MarkerIO state machines")
+        // 27. P0-2 回归测试：LiveDisplaySnapshot 准确识别 2x HiDPI、1x 标准、缩放倍率、刷新率与诊断摘要格式化
+        do {
+            let snap2x = LiveDisplaySnapshot(
+                displayID: 11,
+                pixelWidth: 3840,
+                pixelHeight: 2160,
+                logicalWidth: 1920,
+                logicalHeight: 1080,
+                refreshRate: 60.0,
+                isMain: true,
+                isActive: true,
+                isAsleep: false,
+                isVirtual: true,
+                isBuiltIn: false,
+                isHeadlessPlaceholder: false,
+                vendor: PhysicalDisplays.virtualVendorID,
+                model: 0x0001,
+                serial: 0x12CEDE90,
+                availableHiDPIModeCount: 1
+            )
+            precondition(snap2x.isHiDPI == true)
+            precondition(abs(snap2x.scaleFactor - 2.0) < 0.001)
+            precondition(snap2x.scaleBadge == "2x 高清")
+            precondition(snap2x.displaySummary == "显示 1920×1080 · 2x 高清 (3840×2160)", "实际：\(snap2x.displaySummary)")
+            precondition(snap2x.diagnosticSummary == "渲染 3840×2160px · 逻辑 1920×1080 (2x 高清 @ 60Hz)", "实际：\(snap2x.diagnosticSummary)")
+            precondition(!snap2x.canUpgradeTo2xHiDPI && snap2x.upgraded2xPixels == nil)
+            precondition(snap2x.displayKindTag == "虚拟屏")
+
+            let snap1x = LiveDisplaySnapshot(
+                displayID: 2,
+                pixelWidth: 1920,
+                pixelHeight: 1080,
+                logicalWidth: 1920,
+                logicalHeight: 1080,
+                refreshRate: 59.94,
+                isMain: true,
+                isActive: true,
+                isAsleep: false,
+                isVirtual: false,
+                isBuiltIn: false,
+                isHeadlessPlaceholder: true,
+                vendor: PhysicalDisplays.headlessVendorID,
+                model: PhysicalDisplays.headlessModelID,
+                serial: 0,
+                availableHiDPIModeCount: 0
+            )
+            precondition(snap1x.isHiDPI == false)
+            precondition(abs(snap1x.scaleFactor - 1.0) < 0.001)
+            precondition(snap1x.scaleBadge == "1x 标准")
+            precondition(snap1x.displaySummary == "显示 1920×1080 · 1x 标准", "实际：\(snap1x.displaySummary)")
+            precondition(snap1x.diagnosticSummary == "渲染 1920×1080px · 逻辑 1920×1080 (1x @ 59.94Hz)", "实际：\(snap1x.diagnosticSummary)")
+            precondition(snap1x.canUpgradeTo2xHiDPI && snap1x.upgraded2xPixels?.width == 3840 && snap1x.upgraded2xPixels?.height == 2160)
+            precondition(snap1x.displayKindTag == "macOS 无头占位屏（不纳入禁用）")
+
+            let huge1x = LiveDisplaySnapshot(
+                displayID: 3,
+                pixelWidth: 9000,
+                pixelHeight: 5000,
+                logicalWidth: 9000,
+                logicalHeight: 5000,
+                refreshRate: 0,
+                isMain: false,
+                isActive: true,
+                isAsleep: false,
+                isVirtual: false,
+                isBuiltIn: false,
+                isHeadlessPlaceholder: false,
+                vendor: 0x10AC,
+                model: 0xD123,
+                serial: 1,
+                availableHiDPIModeCount: nil
+            )
+            precondition(!huge1x.canUpgradeTo2xHiDPI && huge1x.upgraded2xPixels == nil)
+            precondition(huge1x.refreshRateText == nil)
+            precondition(huge1x.displayKindTag == "外接物理屏")
+        }
+
+        print("PASS: PhysicalDisplays host-mode, LiveDisplaySnapshot, built-in protection, legacy offline 1001 guard, batch/single verify, disable rollback, async recoverIfNeeded, BuiltInBrightness asleep/corrupt/rollback/IO-check, DisplayManager steady-drop/in-place/wedged/sleep-pause/retiring-drain/bounded-retry/allowBuiltIn-restore/manual recovery, DisplaySleepGuard race, clearResidualMarkers protection & explicit DisplayManager/MarkerIO state machines")
     }
 }

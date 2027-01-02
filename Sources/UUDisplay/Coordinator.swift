@@ -10,6 +10,7 @@ final class Coordinator {
     private let showUUMainWindowHandler: () -> Void
     private let physicalAvailableProvider: () -> Bool
     private let hasBuiltInOnlineProvider: () -> Bool
+    private let liveDisplaySnapshotProvider: (CGDirectDisplayID?) -> LiveDisplaySnapshot?
     private let wakeNotificationCenter: NotificationCenter
     private let timeScale: Double
     private let observeExternalChanges: Bool
@@ -23,6 +24,9 @@ final class Coordinator {
         showUUMainWindow: @escaping () -> Void = { UUReader.showMainWindow() },
         physicalAvailable: @escaping () -> Bool = { PhysicalDisplays.available },
         hasBuiltInOnline: @escaping () -> Bool = { PhysicalDisplays.currentHostProfile().hasBuiltInOnline },
+        liveDisplaySnapshotProvider: @escaping (CGDirectDisplayID?) -> LiveDisplaySnapshot? = { preferredID in
+            PhysicalDisplays.activePrimaryDisplaySnapshot(preferredID: preferredID)
+        },
         wakeNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
         timeScale: Double = 1.0,
         observeExternalChanges: Bool = true
@@ -35,6 +39,7 @@ final class Coordinator {
         self.showUUMainWindowHandler = showUUMainWindow
         self.physicalAvailableProvider = physicalAvailable
         self.hasBuiltInOnlineProvider = hasBuiltInOnline
+        self.liveDisplaySnapshotProvider = liveDisplaySnapshotProvider
         self.wakeNotificationCenter = wakeNotificationCenter
         self.timeScale = max(0.001, timeScale)
         self.observeExternalChanges = observeExternalChanges
@@ -261,13 +266,124 @@ final class Coordinator {
         return current.width != current.height
     }
 
+    struct HiDPIToggleInfo: Equatable {
+        let canToggle: Bool
+        let currentlyHiDPI: Bool
+        let targetHiDPI: Bool
+        let logicalWidth: Int
+        let logicalHeight: Int
+        let targetPixelWidth: Int
+        let targetPixelHeight: Int
+        let menuTitle: String
+    }
+
     var swappedSizeText: String? {
         guard canSwapOrientation, let current = display.current else { return nil }
         var flipped = current
         flipped.width = current.height
         flipped.height = current.width
-        let ep = flipped.effectivePixels
-        return "\(ep.width)×\(ep.height)"
+        let ls = flipped.logicalSize
+        return "\(ls.width)×\(ls.height)"
+    }
+
+    /// 实时感知当前主活跃屏幕模式（优先读取活跃虚拟屏的真实 CoreGraphics 模式；过渡期或无虚拟屏时自动兜底真实主屏）
+    var activeDisplaySnapshot: LiveDisplaySnapshot? {
+        if display.isActive, let current = display.current, current.hasSize {
+            let activeID = display.activeDisplayID
+            if let live = liveDisplaySnapshotProvider(activeID),
+               activeID == nil || live.displayID == activeID {
+                return live
+            }
+            let ep = current.effectivePixels
+            let ls = current.logicalSize
+            return LiveDisplaySnapshot(
+                displayID: activeID ?? 0,
+                pixelWidth: ep.width,
+                pixelHeight: ep.height,
+                logicalWidth: ls.width,
+                logicalHeight: ls.height,
+                refreshRate: 60,
+                isMain: true,
+                isActive: true,
+                isAsleep: false,
+                isVirtual: true,
+                isBuiltIn: false,
+                isHeadlessPlaceholder: false,
+                vendor: PhysicalDisplays.virtualVendorID,
+                model: 0x0001,
+                serial: 0,
+                availableHiDPIModeCount: nil
+            )
+        }
+        return liveDisplaySnapshotProvider(nil)
+    }
+
+    /// 当前屏幕锁定逻辑显示大小原地切换 1x ↔ 2x 高清的信息（供菜单栏一级直达项与设置顶栏使用）
+    var currentHiDPIToggleInfo: HiDPIToggleInfo? {
+        let currentlyHiDPI: Bool
+        let logicalW: Int
+        let logicalH: Int
+        let physW: Int
+        let physH: Int
+
+        if display.isActive, let cur = display.current, cur.hasSize {
+            let ep = cur.effectivePixels
+            let ls = cur.logicalSize
+            currentlyHiDPI = cur.hiDPI
+            logicalW = ls.width
+            logicalH = ls.height
+            physW = ep.width
+            physH = ep.height
+        } else if let live = activeDisplaySnapshot {
+            currentlyHiDPI = live.isHiDPI
+            logicalW = live.logicalWidth
+            logicalH = live.logicalHeight
+            physW = live.pixelWidth
+            physH = live.pixelHeight
+        } else {
+            return nil
+        }
+
+        let targetHiDPI = !currentlyHiDPI
+        let rawTargetW = targetHiDPI ? (logicalW * 2) : (logicalW & ~1)
+        let rawTargetH = targetHiDPI ? (logicalH * 2) : (logicalH & ~1)
+        let validExact = DeviceConfig.validSize.contains(rawTargetW) && DeviceConfig.validSize.contains(rawTargetH)
+        let converted = DeviceConfig.pixelsTogglingHiDPI(
+            physicalWidth: physW,
+            physicalHeight: physH,
+            from: currentlyHiDPI,
+            to: targetHiDPI
+        )
+        let targetW = validExact ? (rawTargetW & ~1) : converted.width
+        let targetH = validExact ? (rawTargetH & ~1) : converted.height
+        let canToggle = validExact && DeviceConfig.validSize.contains(targetW) && DeviceConfig.validSize.contains(targetH)
+
+        let title: String
+        if targetHiDPI {
+            title = canToggle
+                ? "切换高清模式（当前 1x → 2x 高清 · 显示 \(logicalW)×\(logicalH)）"
+                : "切换高清模式（当前 1x · 超过 2x 像素上限）"
+        } else {
+            title = canToggle
+                ? "切换标准模式（当前 2x → 1x 标准 · 显示 \(logicalW)×\(logicalH)）"
+                : "切换标准模式（当前 2x · 低于 1x 像素下限）"
+        }
+        return HiDPIToggleInfo(
+            canToggle: canToggle,
+            currentlyHiDPI: currentlyHiDPI,
+            targetHiDPI: targetHiDPI,
+            logicalWidth: logicalW,
+            logicalHeight: logicalH,
+            targetPixelWidth: targetW,
+            targetPixelHeight: targetH,
+            menuTitle: title
+        )
+    }
+
+    var canUpgradeCurrentTo2xHiDPI: Bool {
+        guard connected, !store.config.paused, !display.wedged, !display.builtInRecoveryRequired else { return false }
+        guard let info = currentHiDPIToggleInfo else { return false }
+        return info.canToggle && !info.currentlyHiDPI && info.targetHiDPI
     }
 
     var hasRememberedForCurrentDevice: Bool {
@@ -311,35 +427,38 @@ final class Coordinator {
         if !isTrustedProvider() && simulatedName == nil {
             if connected {
                 if let c = display.current, display.isActive, manualOverride != nil {
-                    return ("远控已连接 · 手动虚拟屏 \(c.sizeLabel)", "缺少辅助功能权限，可授予权限以恢复自动识别")
+                    return ("远控已连接 · \(c.displaySummary)", "手动虚拟屏 · 缺少辅助功能权限，可授权恢复自动识别")
                 }
                 return ("⚠️ 远控已连接 · 缺少辅助功能权限", "无法自动识别设备，请授权或在下方手动切屏")
             }
             if let c = display.current, display.isActive {
-                return ("⚠️ 缺少辅助功能权限", "待机虚拟屏 \(c.sizeLabel) · 暂无法自动识别设备")
+                return ("⚠️ 缺少辅助功能权限", "待机虚拟屏 · \(c.displaySummary)")
             }
             return ("⚠️ 缺少辅助功能权限", "暂无法自动识别控制端设备")
         }
         if !connected {
             if graceState.active, let c = display.current, display.isActive {
                 let who = graceState.deviceName ?? "上次设备"
-                return ("断线宽限保留中 · \(c.sizeLabel)", "若「\(who)」在宽限期内重连将直接复用虚拟屏")
+                return ("断线宽限保留中 · \(c.displaySummary)", "若「\(who)」在宽限期内重连将直接复用虚拟屏")
             }
             if let c = display.current, display.isActive {
                 if manualOverride != nil {
-                    return ("手动虚拟屏 \(c.sizeLabel)", c.detailSummary)
+                    return ("手动虚拟屏 · \(c.displaySummary)", c.renderSummary)
                 }
-                return ("待机就绪 · 虚拟屏已预备 \(c.sizeLabel)", c.detailSummary)
+                return ("待机就绪 · \(c.displaySummary)", c.renderSummary)
+            }
+            if let live = activeDisplaySnapshot {
+                return ("等待其它设备连接中", "当前屏幕 · \(live.displaySummary)")
             }
             return ("等待其它设备连接中", nil)
         }
         let who = controllerName ?? "未知设备"
         if let c = display.current, display.isActive {
             let mode = manualOverride != nil ? "手动指定" : "虚拟屏已匹配"
-            var tags: [String] = [c.detailSummary]
+            var tags: [String] = [mode, c.orientationLabel]
             if display.physicalOff { tags.append("外接物理屏已软关闭") }
             if display.builtInDimmed { tags.append("内建屏已隐私暗屏") }
-            return ("\(who) 已连接 · \(mode) \(c.sizeLabel)", tags.joined(separator: " · "))
+            return ("\(who) 已连接 · \(c.displaySummary)", tags.joined(separator: " · "))
         }
         let plan = DisplayResolutionResolver.resolve(
             controllerName: controllerName,
@@ -352,6 +471,9 @@ final class Coordinator {
             reason = r
         } else {
             reason = controllerName == nil ? "正在或未能读取控制端设备名" : "该设备当前不调整分辨率"
+        }
+        if let live = activeDisplaySnapshot {
+            return ("\(who) 已连接 · \(live.displaySummary)", "未切换虚拟屏 · \(reason)")
         }
         return ("\(who) 已连接 · 虚拟屏没有调整", reason)
     }
@@ -885,16 +1007,59 @@ final class Coordinator {
         )
     }
 
-    /// 配置变更后，若正在被控则按新配置重新应用；否则刷新待机保活
-    func configChanged() {
+    /// 锁定当前逻辑显示大小，一键在 1x 标准与 2x 高清 (HiDPI) 之间原地平滑切换
+    @discardableResult
+    func toggleCurrentHiDPI() -> Bool {
+        guard !shuttingDown, let info = currentHiDPIToggleInfo, info.canToggle else { return false }
+        let targetName = controllerName ?? display.current?.name ?? "当前屏幕"
+        let baseKind = display.current?.kind ?? store.device(named: targetName)?.kind ?? .computer
+        let nextCfg = DeviceConfig(
+            name: targetName,
+            kind: baseKind,
+            width: info.targetPixelWidth,
+            height: info.targetPixelHeight,
+            hiDPI: info.targetHiDPI,
+            customEnabled: true
+        )
+        Log.info("一键切换高清模式：显示 \(info.logicalWidth)×\(info.logicalHeight) → \(info.targetHiDPI ? "2x 高清" : "1x 标准")（\(info.targetPixelWidth)×\(info.targetPixelHeight)）")
+        applyManualOverride(nextCfg, slotName: nil, remember: true)
+        return true
+    }
+
+    /// 顶栏快捷升级：当前活跃屏为 1x 时原地升级为同逻辑大小的 2x 高清虚拟屏
+    @discardableResult
+    func upgradeCurrentTo2xHiDPI() -> Bool {
+        guard canUpgradeCurrentTo2xHiDPI else { return false }
+        return toggleCurrentHiDPI()
+    }
+
+    /// 配置变更后，若正在被控则按新配置重新应用；否则刷新待机保活。
+    /// 若用户刚刚在设置页修改的是当前正在连接的设备，主动解除陈旧的 manualOverride / sessionNoAdjust 并立即生效。
+    func configChanged(editedDeviceNames: Set<String> = []) {
         guard !shuttingDown else { return }
+        let activeName = simulatedName ?? controllerName ?? monitor.currentController
+        let editedCurrentDevice: Bool
+        if let activeName, !editedDeviceNames.isEmpty {
+            let activeNorm = AppConfig.normalizeKey(activeName)
+            editedCurrentDevice = editedDeviceNames.contains { raw in
+                raw == activeName || (!activeNorm.isEmpty && AppConfig.normalizeKey(raw) == activeNorm)
+            }
+        } else {
+            editedCurrentDevice = false
+        }
+
+        if editedCurrentDevice && (manualOverride != nil || sessionNoAdjust) {
+            Log.info("当前连接设备「\(activeName ?? "")」的默认配置已更新，自动解除旧手动覆盖并立即应用新规格")
+            setOverridePolicy(.automatic)
+        }
+
         if manualOverride != nil {
             display.syncSessionState()
             onChange?()
             return
         }
         if connected, !store.config.paused {
-            if let name = simulatedName ?? controllerName ?? monitor.currentController {
+            if let name = activeName {
                 resolve(name)
             } else {
                 handleConnect()

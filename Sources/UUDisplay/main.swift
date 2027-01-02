@@ -190,6 +190,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.openPermissions = { [weak self] in self?.permissions.show() }
         settings.openDiagnostics = { [weak self] in self?.diagnostics.show() }
         settings.onConfigChanged = { [weak self] in self?.coordinator.configChanged() }
+        settings.onConfigChangedWithDevices = { [weak self] changed in
+            self?.coordinator.configChanged(editedDeviceNames: changed)
+        }
         settings.onPaneChanged = { [weak self] in self?.coordinator.lastOpenedSettingsPane = $0 }
         settings.onWatchdogEnabled = { [weak self] in self?.beatHeartbeatIfNeeded(force: true) }
         settings.setDisablePhysical = { [weak self] in self?.coordinator.setDisablePhysical($0) ?? false }
@@ -201,6 +204,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.isWedgedProvider = { [weak self] in
             guard let self else { return false }
             return self.coordinator.display.wedged || self.coordinator.display.stateRestoreGaveUp
+        }
+        settings.liveSessionProvider = { [weak self] in
+            guard let self else { return (false, nil, nil, false, nil) }
+            return (
+                connected: self.coordinator.connected,
+                controllerName: self.coordinator.controllerName,
+                activeVirtual: self.coordinator.display.isActive ? self.coordinator.display.current : nil,
+                isManualOverride: self.coordinator.manualOverride != nil,
+                liveDisplay: self.coordinator.activeDisplaySnapshot
+            )
+        }
+        settings.upgradeCurrentTo2xHiDPI = { [weak self] in
+            _ = self?.coordinator.upgradeCurrentTo2xHiDPI()
         }
         settings.openTour = { [weak self] in self?.tour.show() }
         settings.windowSyncServer = windowSyncServer

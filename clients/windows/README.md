@@ -61,6 +61,7 @@ powershell -ExecutionPolicy Bypass -File .\uuyc-window-sync.ps1 `
 | `-Device` | 写入被控 Mac 记忆/槽位的设备名（建议与 UU 设备名一致） | 本机 `$env:COMPUTERNAME` |
 | `-SlotName` | 可选命名槽位（如 `半屏`、`全屏`） | 空 |
 | `-Save` | 是否保存到被控 Mac 的按设备记忆中 | 关 |
+| `-HiDPI` | 高清策略：`Auto`（标准桌面逻辑尺寸 ≤ 2560×1600 或缩放 ≥ 150% 时自动按逻辑客户区开启 2x HiDPI，兼顾 1080p@100%/125%/150%）、`Force2x`（强制按逻辑客户区 2x 高清）、`Off`（1x 原始物理像素） | `Auto` |
 | `-InsetTop` / `-InsetBottom` | 扣除窗口内顶部/底部物理像素 | `0` |
 | `-WindowTitleContains` | 多窗口场景按标题关键字过滤 | 空（自动选面积最大的 UURemote 窗口） |
 | `-Once` / `-Watch` | 单次同步或持续监听变化 | `-Once` |

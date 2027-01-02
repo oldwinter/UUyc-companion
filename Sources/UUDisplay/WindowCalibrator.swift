@@ -109,10 +109,22 @@ final class WindowCalibratorModel: ObservableObject {
     }
 
     func setHiDPI(_ on: Bool) {
+        guard on != hiDPI else { return }
+        let converted = DeviceConfig.pixelsTogglingHiDPI(
+            physicalWidth: width,
+            physicalHeight: height,
+            from: hiDPI,
+            to: on
+        )
         hiDPI = on
-        width = clampEven(width)
-        height = clampEven(height)
+        width = converted.width
+        height = converted.height
         savedHint = false
+        let ls = logicalSize
+        let ep = effectivePixels
+        statusNote = converted.clamped
+            ? "已切换为 \(on ? "2x 高清" : "1x 标准")（渲染像素触及边界已夹紧至 \(ep.width)×\(ep.height)）"
+            : "保持显示大小 \(ls.width)×\(ls.height)，切换为 \(on ? "2x 高清" : "1x 标准")（渲染 \(ep.width)×\(ep.height)）"
         applyLive()
     }
 
@@ -252,25 +264,33 @@ struct WindowCalibratorView: View {
                 .frame(width: 158)
             }
 
-            // 实时像素 / 逻辑尺寸 / 宽高比读数条
+            // 实时显示大小（逻辑） / 倍率 / 渲染像素 / 宽高比读数条
             HStack(spacing: 12) {
                 let ep = model.effectivePixels
                 let ls = model.logicalSize
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("物理像素")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text(verbatim: "\(ep.width) × \(ep.height) px")
+                    HStack(spacing: 5) {
+                        Text("显示大小")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(model.hiDPI ? "2x 高清" : "1x 标准")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(model.hiDPI ? Color.white : Color.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(model.hiDPI ? Color.accentColor : Color.primary.opacity(0.10)))
+                    }
+                    Text(verbatim: "\(ls.width) × \(ls.height)")
                         .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 Divider().frame(height: 26)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("逻辑尺寸")
+                    Text("渲染像素")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text(verbatim: "\(ls.width) × \(ls.height) pt")
+                    Text(verbatim: "\(ep.width) × \(ep.height)")
                         .font(.system(size: 13, weight: .medium, design: .monospaced))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -335,7 +355,7 @@ struct WindowCalibratorView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
             }
 
-            // 常见比例快选 + HiDPI 开关
+            // 常见比例快选 + 倍率切换（锁定逻辑显示大小）
             HStack(spacing: 6) {
                 Text("比例")
                     .font(.caption)
@@ -346,9 +366,15 @@ struct WindowCalibratorView: View {
                         .controlSize(.small)
                 }
                 Spacer(minLength: 6)
-                Toggle("HiDPI", isOn: Binding(get: { model.hiDPI }, set: { model.setHiDPI($0) }))
-                    .toggleStyle(.checkbox)
-                    .font(.callout)
+                Picker("", selection: Binding(get: { model.hiDPI }, set: { model.setHiDPI($0) })) {
+                    Text("1x 标准").tag(false)
+                    Text("2x 高清").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 132)
+                .help("保持当前显示大小不变：选「2x 高清」将渲染像素倍增（2x）让文字更清晰")
             }
 
             // 槽位命名与保存操作
@@ -639,11 +665,12 @@ final class WindowCalibratorController {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let sample = WindowCalibratorModel(deviceName: "Windows 办公本", width: 2560, height: 1440, hiDPI: true)
         sample.slotName = "半屏"
+        let dark = ProcessInfo.processInfo.environment["UUDISPLAY_RENDER_DARK"] == "1"
         let root = WindowCalibratorView(model: sample)
             .background(Color(nsColor: .windowBackgroundColor))
-            .environment(\.colorScheme, .light)
+            .environment(\.colorScheme, dark ? .dark : .light)
         let view = NSHostingView(rootView: root)
-        view.appearance = NSAppearance(named: .aqua)
+        view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         view.frame = NSRect(origin: .zero, size: view.fittingSize)
         view.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))

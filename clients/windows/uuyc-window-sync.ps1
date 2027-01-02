@@ -24,6 +24,9 @@ param(
 
     [switch]$Save,
 
+    [ValidateSet("Auto", "Force2x", "Off")]
+    [string]$HiDPI = "Auto",
+
     [int]$InsetTop = 0,
 
     [int]$InsetBottom = 0,
@@ -280,18 +283,75 @@ function Get-CurrentTargetSize {
     $snap = [UURemoteWindowHelper]::FindBestUURemoteWindow($WindowTitleContains)
     if ($null -eq $snap) { return $null }
 
-    $w = [int]($snap.ClientWidth -band -2)
-    $h = [int](($snap.ClientHeight - $InsetTop - $InsetBottom) -band -2)
-    if ($w -lt 320 -or $h -lt 320 -or $w -gt 16384 -or $h -gt 16384) {
+    $rawPhysW = [int]$snap.ClientWidth
+    $rawPhysH = [int]($snap.ClientHeight - $InsetTop - $InsetBottom)
+    if ($rawPhysW -lt 320 -or $rawPhysH -lt 240) {
         return $null
     }
-    $scale = [Math]::Round($snap.Dpi / 96.0, 2)
+
+    $scale = [Math]::Max(1.0, [Math]::Round($snap.Dpi / 96.0, 2))
+    $physW = [int]($rawPhysW -band -2)
+    $physH = [int]($rawPhysH -band -2)
+    $logicalW = ([int][Math]::Round($rawPhysW / $scale)) -band -2
+    $logicalH = ([int][Math]::Round($rawPhysH / $scale)) -band -2
+
+    $useLogicalMode = $false
+    $useHiDPI = $false
+    $sendW = $physW
+    $sendH = $physH
+
+    if ($HiDPI -eq "Off") {
+        $useLogicalMode = $false
+        $useHiDPI = $false
+        $sendW = $physW
+        $sendH = $physH
+    }
+    elseif ($HiDPI -eq "Force2x") {
+        $useLogicalMode = $true
+        $useHiDPI = $true
+        $sendW = $logicalW
+        $sendH = $logicalH
+    }
+    else {
+        # Auto：对标准桌面逻辑窗口（<= 2560x1600，覆盖 1080p@100%/125%/150%、2K@100%/125%/150%、4K@150%/200%）
+        # 以及任何 >= 150% DPI 缩放屏幕，统一按 Windows 逻辑客户区大小上报 logicalMode=true + hiDPI=true，
+        # 由被控 Mac 自动 x2 渲染高清虚拟屏，彻底消除 1080p 糊屏与 150% DPI 误缩成 960x540 问题。
+        if (($logicalW -le 2560 -and $logicalH -le 1600) -or ($scale -ge 1.5)) {
+            $useLogicalMode = $true
+            $useHiDPI = $true
+            $sendW = $logicalW
+            $sendH = $logicalH
+        }
+        else {
+            $useLogicalMode = $false
+            $useHiDPI = $false
+            $sendW = $physW
+            $sendH = $physH
+        }
+    }
+
+    if ($useLogicalMode -and $useHiDPI) {
+        if ($sendW -lt 160 -or $sendH -lt 160 -or $sendW -gt 16384 -or $sendH -gt 16384) {
+            return $null
+        }
+    }
+    else {
+        if ($sendW -lt 320 -or $sendH -lt 320 -or $sendW -gt 16384 -or $sendH -gt 16384) {
+            return $null
+        }
+    }
+
     return [PSCustomObject]@{
-        Width  = $w
-        Height = $h
-        Scale  = $scale
-        HiDPI  = ($scale -ge 1.5)
-        Title  = $snap.Title
+        Width       = $sendW
+        Height      = $sendH
+        LogicalW    = $logicalW
+        LogicalH    = $logicalH
+        PhysicalW   = $physW
+        PhysicalH   = $physH
+        Scale       = $scale
+        HiDPI       = $useHiDPI
+        LogicalMode = $useLogicalMode
+        Title       = $snap.Title
     }
 }
 
@@ -299,12 +359,13 @@ function Send-FitWindow {
     param($Size)
 
     $bodyObj = [ordered]@{
-        device = $Device
-        width  = $Size.Width
-        height = $Size.Height
-        scale  = $Size.Scale
-        hiDPI  = $Size.HiDPI
-        save   = [bool]($Save -or -not [string]::IsNullOrWhiteSpace($SlotName))
+        device      = $Device
+        width       = $Size.Width
+        height      = $Size.Height
+        scale       = $Size.Scale
+        hiDPI       = $Size.HiDPI
+        logicalMode = [bool]$Size.LogicalMode
+        save        = [bool]($Save -or -not [string]::IsNullOrWhiteSpace($SlotName))
     }
     if (-not [string]::IsNullOrWhiteSpace($SlotName)) {
         $bodyObj.slotName = $SlotName
@@ -324,7 +385,9 @@ function Send-FitWindow {
             return $false
         }
         $savedVal = if ($resp.PSObject.Properties.Name -contains "saved") { [bool]$resp.saved } else { $false }
-        Write-Host ("[{0}] 已同步 {1}x{2} (scale={3}, hiDPI={4}) -> ok={5} saved={6}" -f (Get-Date -Format "HH:mm:ss"), $Size.Width, $Size.Height, $Size.Scale, $Size.HiDPI, $resp.ok, $savedVal) -ForegroundColor Green
+        $appliedPhys = if ($resp.PSObject.Properties.Name -contains "width" -and $resp.PSObject.Properties.Name -contains "height") { "{0}x{1}" -f $resp.width, $resp.height } else { "{0}x{1}" -f $Size.Width, $Size.Height }
+        $appliedLog = if ($resp.PSObject.Properties.Name -contains "logicalWidth" -and $resp.PSObject.Properties.Name -contains "logicalHeight") { "{0}x{1}" -f $resp.logicalWidth, $resp.logicalHeight } else { "{0}x{1}" -f $Size.LogicalW, $Size.LogicalH }
+        Write-Host ("[{0}] 已同步 显示 {1} / 渲染 {2} (winScale={3}, hiDPI={4}, logicalMode={5}) -> ok={6} saved={7}" -f (Get-Date -Format "HH:mm:ss"), $appliedLog, $appliedPhys, $Size.Scale, $Size.HiDPI, $Size.LogicalMode, $resp.ok, $savedVal) -ForegroundColor Green
         return $true
     }
     catch {
@@ -377,7 +440,7 @@ while ($true) {
     $cur = Get-CurrentTargetSize
     if ($null -ne $cur) {
         $nowMs = $watchClock.ElapsedMilliseconds
-        $key = "{0}x{1}:{2}" -f $cur.Width, $cur.Height, $cur.HiDPI
+        $key = "{0}x{1}:{2}:{3}" -f $cur.Width, $cur.Height, $cur.HiDPI, $cur.LogicalMode
         if ($key -ne $pendingKey) {
             $pendingKey = $key
             $pendingSize = $cur

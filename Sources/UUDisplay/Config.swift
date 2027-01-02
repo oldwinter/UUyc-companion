@@ -24,7 +24,24 @@ struct ResolutionPreset: Identifiable, Hashable {
     let hiDPI: Bool
 
     var id: String { "\(category)|\(title)|\(width)x\(height)|\(hiDPI)" }
-    var sizeText: String { "\(width)×\(height)\(hiDPI ? " 高清" : "")" }
+
+    var effectivePixels: (width: Int, height: Int) {
+        hiDPI ? (width & ~1, height & ~1) : (width, height)
+    }
+
+    var logicalSize: (width: Int, height: Int) {
+        let ep = effectivePixels
+        return hiDPI ? (ep.width / 2, ep.height / 2) : ep
+    }
+
+    var sizeText: String {
+        let ep = effectivePixels
+        let ls = logicalSize
+        if hiDPI {
+            return "显示 \(ls.width)×\(ls.height) · 2x 高清 (\(ep.width)×\(ep.height))"
+        }
+        return "显示 \(ep.width)×\(ep.height) · 1x 标准"
+    }
 }
 
 enum Presets {
@@ -35,9 +52,20 @@ enum Presets {
         return (lower.contains("pad") || lower.contains("平板")) ? .tablet : .phone
     }
 
-    static let categories = ["折叠屏", "平板", "手机", "桌面"]
+    static let categories = ["桌面", "折叠屏", "平板", "手机"]
 
     static let all: [ResolutionPreset] = [
+        // 桌面（以逻辑显示大小 + 2x HiDPI 高清作为首选）
+        ResolutionPreset(category: "桌面", title: "1080p 高清 · 2x HiDPI", width: 3840, height: 2160, hiDPI: true),
+        ResolutionPreset(category: "桌面", title: "1080p 标准 · 1x", width: 1920, height: 1080, hiDPI: false),
+        ResolutionPreset(category: "桌面", title: "2K 高清 · 2x HiDPI", width: 5120, height: 2880, hiDPI: true),
+        ResolutionPreset(category: "桌面", title: "2K 标准 · 1x", width: 2560, height: 1440, hiDPI: false),
+        ResolutionPreset(category: "桌面", title: "1600×900 高清 · 2x HiDPI", width: 3200, height: 1800, hiDPI: true),
+        ResolutionPreset(category: "桌面", title: "MacBook Air 13\" (显示 1280×832)", width: 2560, height: 1664, hiDPI: true),
+        ResolutionPreset(category: "桌面", title: "MacBook Pro 14\" (显示 1512×982)", width: 3024, height: 1964, hiDPI: true),
+        ResolutionPreset(category: "桌面", title: "MacBook Pro 16\" (显示 1728×1117)", width: 3456, height: 2234, hiDPI: true),
+        ResolutionPreset(category: "桌面", title: "带鱼屏 21:9 高清 · 2x HiDPI", width: 5120, height: 2160, hiDPI: true),
+        ResolutionPreset(category: "桌面", title: "带鱼屏 21:9 标准 · 1x", width: 3440, height: 1440, hiDPI: false),
         // 折叠屏
         ResolutionPreset(category: "折叠屏", title: "vivo X Fold6 内屏（竖）", width: 2312, height: 2504, hiDPI: true),
         ResolutionPreset(category: "折叠屏", title: "vivo X Fold6 内屏（横）", width: 2504, height: 2312, hiDPI: true),
@@ -59,14 +87,6 @@ enum Presets {
         ResolutionPreset(category: "手机", title: "iPhone 17 / 16 Pro（横）", width: 2622, height: 1206, hiDPI: true),
         ResolutionPreset(category: "手机", title: "iPhone 17 / 16 Pro Max（横）", width: 2868, height: 1320, hiDPI: true),
         ResolutionPreset(category: "手机", title: "通用手机 20:9（横）", width: 2400, height: 1080, hiDPI: true),
-        // 桌面
-        ResolutionPreset(category: "桌面", title: "1080p 桌面 (16:9)", width: 1920, height: 1080, hiDPI: false),
-        ResolutionPreset(category: "桌面", title: "2K 桌面 (16:9)", width: 2560, height: 1440, hiDPI: false),
-        ResolutionPreset(category: "桌面", title: "MacBook Air 13\"", width: 2560, height: 1664, hiDPI: true),
-        ResolutionPreset(category: "桌面", title: "MacBook Pro 14\"", width: 3024, height: 1964, hiDPI: true),
-        ResolutionPreset(category: "桌面", title: "MacBook Pro 16\"", width: 3456, height: 2234, hiDPI: true),
-        ResolutionPreset(category: "桌面", title: "带鱼屏 21:9", width: 3440, height: 1440, hiDPI: false),
-        ResolutionPreset(category: "桌面", title: "4K 桌面 (16:9)", width: 3840, height: 2160, hiDPI: true),
     ]
 
     static func suggestedPreset(for name: String) -> ResolutionPreset? {
@@ -99,7 +119,7 @@ enum Presets {
             return all.first { $0.title.contains("MacBook Air 13\"") }
         }
         if lower.contains("win") || lower.contains("pc") || lower.contains("台式") || lower.contains("desktop") {
-            return all.first { $0.title.contains("1080p 桌面") }
+            return all.first { $0.title.contains("1080p 高清") }
         }
         return nil
     }
@@ -223,11 +243,27 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
         return "\(ep.width)×\(ep.height)\(hiDPI ? " 高清" : "")"
     }
 
-    /// 逻辑分辨率（HiDPI 为对齐后物理像素的一半）
+    var scaleBadgeLabel: String {
+        hiDPI ? "2x 高清" : "1x 标准"
+    }
+
+    /// 逻辑显示大小（HiDPI 为对齐后物理像素的一半）
     var logicalSize: (width: Int, height: Int) {
         let ep = effectivePixels
         guard hiDPI else { return ep }
         return (ep.width / 2, ep.height / 2)
+    }
+
+    /// 统一人类可读规格摘要（用于菜单栏、设置顶栏、列表提示）：
+    /// - 2x 高清：`显示 1920×1080 · 2x 高清 (3840×2160)`
+    /// - 1x 标准：`显示 1920×1080 · 1x 标准`
+    var displaySummary: String {
+        let ep = effectivePixels
+        let ls = logicalSize
+        if hiDPI {
+            return "显示 \(ls.width)×\(ls.height) · 2x 高清 (\(ep.width)×\(ep.height))"
+        }
+        return "显示 \(ep.width)×\(ep.height) · 1x 标准"
     }
 
     var orientationLabel: String {
@@ -236,9 +272,124 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
         return ep.width > ep.height ? "横屏" : "竖屏"
     }
 
+    /// 紧贴逻辑显示大小输入框的实时渲染像素旁注（淘汰开发术语 pt）
+    var renderSummary: String {
+        let ep = effectivePixels
+        if hiDPI {
+            return "渲染 \(ep.width)×\(ep.height) · \(orientationLabel)"
+        }
+        return "渲染 \(ep.width)×\(ep.height) (1x) · \(orientationLabel)"
+    }
+
     var detailSummary: String {
-        let ls = logicalSize
-        return "逻辑 \(ls.width)×\(ls.height) pt · \(orientationLabel)"
+        renderSummary
+    }
+
+    /// 逻辑单边 → 底层物理像素单边（保留未完成输入 0 与越界值供校验拦截，防止静默截断）
+    static func physicalDimension(fromLogical logical: Int, hiDPI: Bool) -> Int {
+        guard logical > 0 else { return 0 }
+        guard hiDPI else { return logical }
+        let safeLogical = min(logical, Int.max / 2)
+        return safeLogical * 2
+    }
+
+    /// 底层物理像素单边 → 逻辑显示单边
+    static func logicalDimension(fromPhysical physical: Int, hiDPI: Bool) -> Int {
+        guard physical > 0 else { return 0 }
+        guard hiDPI else { return physical }
+        return (physical & ~1) / 2
+    }
+
+    /// 逻辑宽高 → 物理像素宽高（带边界合法校验与 2x 偶数对齐）
+    static func physicalPixels(fromLogicalWidth lw: Int, logicalHeight lh: Int, hiDPI: Bool) -> (width: Int, height: Int)? {
+        let pw = physicalDimension(fromLogical: lw, hiDPI: hiDPI)
+        let ph = physicalDimension(fromLogical: lh, hiDPI: hiDPI)
+        let alignedW = hiDPI ? (pw & ~1) : pw
+        let alignedH = hiDPI ? (ph & ~1) : ph
+        guard validSize.contains(alignedW), validSize.contains(alignedH) else { return nil }
+        return (alignedW, alignedH)
+    }
+
+    /// 锁定逻辑显示大小不变，在 1x 与 2x HiDPI 之间切换物理像素：
+    /// - 1x → 2x：物理宽高 ×2，并夹紧对齐到合法偶数上限（320...16384）
+    /// - 2x → 1x：物理宽高 ÷2，并夹紧对齐到合法偶数区间（320...16384）
+    static func pixelsTogglingHiDPI(
+        physicalWidth: Int,
+        physicalHeight: Int,
+        from oldHiDPI: Bool,
+        to newHiDPI: Bool
+    ) -> (width: Int, height: Int, clamped: Bool) {
+        func clampEven(_ value: Int) -> (val: Int, clamped: Bool) {
+            let clampedVal = min(max(value, validSize.lowerBound), validSize.upperBound)
+            let aligned = clampedVal & ~1
+            let didClamp = (clampedVal != value)
+            return (aligned, didClamp)
+        }
+
+        if oldHiDPI == newHiDPI {
+            let w = oldHiDPI ? (physicalWidth & ~1) : physicalWidth
+            let h = oldHiDPI ? (physicalHeight & ~1) : physicalHeight
+            return (w, h, false)
+        }
+        if physicalWidth <= 0 && physicalHeight <= 0 {
+            return (0, 0, false)
+        }
+
+        var anyClamped = false
+        func convertDim(_ dim: Int) -> Int {
+            guard dim > 0 else { return 0 }
+            let raw: Int
+            if newHiDPI {
+                // 1x → 2x：逻辑即原物理，物理像素 ×2
+                raw = min(dim, Int.max / 2) * 2
+            } else {
+                // 2x → 1x：先取偶数逻辑值（物理 ÷2）再偶数对齐
+                raw = (dim & ~1) / 2
+            }
+            let res = clampEven(raw)
+            if res.clamped { anyClamped = true }
+            return res.val
+        }
+
+        return (convertDim(physicalWidth), convertDim(physicalHeight), anyClamped)
+    }
+
+    /// 锁定逻辑显示大小原地切换 HiDPI；返回是否因触及边界而发生夹紧
+    @discardableResult
+    mutating func setHiDPILockingLogical(_ newHiDPI: Bool) -> Bool {
+        let converted = DeviceConfig.pixelsTogglingHiDPI(
+            physicalWidth: width,
+            physicalHeight: height,
+            from: hiDPI,
+            to: newHiDPI
+        )
+        hiDPI = newHiDPI
+        width = converted.width
+        height = converted.height
+        return converted.clamped
+    }
+
+    /// 返回锁定逻辑显示大小切换 HiDPI 后的副本
+    func togglingHiDPILockingLogical(_ newHiDPI: Bool) -> DeviceConfig {
+        var copy = self
+        copy.setHiDPILockingLogical(newHiDPI)
+        return copy
+    }
+
+    /// 物理像素误填护栏：在 2x 高清模式下，如果用户输入了明显属于物理 4K/超宽的数值（逻辑边 ≥ 3840 导致渲染 ≥ 8K，
+    /// 或 ×2 后超过合法上限 16384），且输入值本身作为物理像素合法，则返回建议的逻辑/物理修正值。
+    var suspectedPhysicalInputAsLogical: (logicalWidth: Int, logicalHeight: Int, physicalWidth: Int, physicalHeight: Int)? {
+        guard hiDPI, width > 0, height > 0 else { return nil }
+        let lw = (width & ~1) / 2
+        let lh = (height & ~1) / 2
+        let exceedsUpper = width > DeviceConfig.validSize.upperBound || height > DeviceConfig.validSize.upperBound
+        let looksLikePhysical4KPlus = max(lw, lh) >= 3840
+        guard exceedsUpper || looksLikePhysical4KPlus else { return nil }
+        let candidatePhysW = lw & ~1
+        let candidatePhysH = lh & ~1
+        guard DeviceConfig.validSize.contains(candidatePhysW),
+              DeviceConfig.validSize.contains(candidatePhysH) else { return nil }
+        return (candidatePhysW / 2, candidatePhysH / 2, candidatePhysW, candidatePhysH)
     }
 
     static func make(name: String, kind: DeviceKind) -> DeviceConfig {
@@ -281,10 +432,43 @@ struct RememberedDisplayChoice: Codable, Equatable, Hashable {
         mode == .custom && DeviceConfig.validSize.contains(width) && DeviceConfig.validSize.contains(height)
     }
 
+    var effectivePixels: (width: Int, height: Int) {
+        hiDPI ? (width & ~1, height & ~1) : (width, height)
+    }
+
+    var logicalSize: (width: Int, height: Int) {
+        let ep = effectivePixels
+        return hiDPI ? (ep.width / 2, ep.height / 2) : ep
+    }
+
     var sizeLabel: String {
         guard mode == .custom else { return "本机屏幕（不调整）" }
-        let ep = hiDPI ? (width & ~1, height & ~1) : (width, height)
-        return "\(ep.0)×\(ep.1)\(hiDPI ? " 高清" : "")"
+        let ep = effectivePixels
+        return "\(ep.width)×\(ep.height)\(hiDPI ? " 高清" : "")"
+    }
+
+    var displaySummary: String {
+        guard mode == .custom else { return "本机屏幕（不调整）" }
+        let ep = effectivePixels
+        let ls = logicalSize
+        if hiDPI {
+            return "显示 \(ls.width)×\(ls.height) · 2x 高清 (\(ep.width)×\(ep.height))"
+        }
+        return "显示 \(ep.width)×\(ep.height) · 1x 标准"
+    }
+
+    /// 判断当前记忆与静态默认配置是否不一致（不一致时记忆会优先覆盖静态配置）
+    func conflictsWithStatic(_ device: DeviceConfig) -> Bool {
+        switch mode {
+        case .noAdjust:
+            return device.shouldApplyStaticResolution
+        case .custom:
+            guard hasValidSize else { return false }
+            if !device.shouldApplyStaticResolution { return true }
+            let devEP = device.effectivePixels
+            let memEP = effectivePixels
+            return devEP.width != memEP.width || devEP.height != memEP.height || device.hiDPI != hiDPI
+        }
     }
 
     func toDeviceConfig(deviceName: String, kind: DeviceKind = .tablet) -> DeviceConfig? {
@@ -337,9 +521,23 @@ struct NamedDisplaySlot: Codable, Equatable, Hashable, Identifiable {
         hiDPI ? (width & ~1, height & ~1) : (width, height)
     }
 
+    var logicalSize: (width: Int, height: Int) {
+        let ep = effectivePixels
+        return hiDPI ? (ep.width / 2, ep.height / 2) : ep
+    }
+
     var sizeLabel: String {
         let ep = effectivePixels
         return "\(ep.width)×\(ep.height)\(hiDPI ? " 高清" : "")"
+    }
+
+    var displaySummary: String {
+        let ep = effectivePixels
+        let ls = logicalSize
+        if hiDPI {
+            return "显示 \(ls.width)×\(ls.height) · 2x 高清 (\(ep.width)×\(ep.height))"
+        }
+        return "显示 \(ep.width)×\(ep.height) · 1x 标准"
     }
 
     func toDeviceConfig(deviceName: String) -> DeviceConfig {
@@ -360,9 +558,23 @@ struct CustomQuickSpec: Codable, Equatable, Hashable, Identifiable {
         hiDPI ? (width & ~1, height & ~1) : (width, height)
     }
 
+    var logicalSize: (width: Int, height: Int) {
+        let ep = effectivePixels
+        return hiDPI ? (ep.width / 2, ep.height / 2) : ep
+    }
+
     var sizeLabel: String {
         let ep = effectivePixels
         return "\(ep.width)×\(ep.height)\(hiDPI ? " 高清" : "")"
+    }
+
+    var displaySummary: String {
+        let ep = effectivePixels
+        let ls = logicalSize
+        if hiDPI {
+            return "显示 \(ls.width)×\(ls.height) · 2x 高清 (\(ep.width)×\(ep.height))"
+        }
+        return "显示 \(ep.width)×\(ep.height) · 1x 标准"
     }
 
     func toDeviceConfig() -> DeviceConfig {
@@ -370,10 +582,10 @@ struct CustomQuickSpec: Codable, Equatable, Hashable, Identifiable {
     }
 
     static let defaults: [CustomQuickSpec] = [
-        CustomQuickSpec(title: "1080p 桌面", width: 1920, height: 1080, hiDPI: false),
-        CustomQuickSpec(title: "2K 桌面", width: 2560, height: 1440, hiDPI: false),
-        CustomQuickSpec(title: "iPad Air 11\"", width: 2360, height: 1640, hiDPI: true),
-        CustomQuickSpec(title: "4K 桌面", width: 3840, height: 2160, hiDPI: true),
+        CustomQuickSpec(title: "1080p 高清 (2x)", width: 3840, height: 2160, hiDPI: true),
+        CustomQuickSpec(title: "2K 高清 (2x)", width: 5120, height: 2880, hiDPI: true),
+        CustomQuickSpec(title: "1080p 标准 (1x)", width: 1920, height: 1080, hiDPI: false),
+        CustomQuickSpec(title: "iPad Air 11\" (2x)", width: 2360, height: 1640, hiDPI: true),
     ]
 }
 
@@ -1233,14 +1445,25 @@ struct AppConfig: Codable, Equatable {
     /// 完整保留外部并发写入（如菜单栏一键保存）的其他设备；非法半途尺寸回退保留既有记录，不写入非法值也不误清 `keepWarmDevice`。
     @discardableResult
     mutating func mergeEditedDeviceRows(_ dirtyRows: [DeviceConfig]) -> Bool {
-        guard !dirtyRows.isEmpty else { return false }
-        var changed = false
+        !mergeEditedDeviceRows(dirtyRows, clearRememberedForEdited: false).isEmpty
+    }
+
+    /// 按行增量合并 UI 编辑过的脏设备行，返回实际发生变更的设备名集合；
+    /// 当 `clearRememberedForEdited == true` 时，同步清除已修改设备的旧 `lastUsedByDevice` 记忆，
+    /// 防止旧的临时切屏记忆在后台静默覆盖用户刚刚亲手保存的默认配置。
+    @discardableResult
+    mutating func mergeEditedDeviceRows(
+        _ dirtyRows: [DeviceConfig],
+        clearRememberedForEdited: Bool
+    ) -> Set<String> {
+        guard !dirtyRows.isEmpty else { return [] }
+        var changedNames: Set<String> = []
         for row in dirtyRows {
             if let idx = devices.firstIndex(where: { $0.name == row.name }) {
                 let resolved = row.isRowValidForSave ? row : devices[idx]
                 if resolved != devices[idx] {
                     devices[idx] = resolved
-                    changed = true
+                    changedNames.insert(resolved.name)
                 }
             } else {
                 let resolved: DeviceConfig
@@ -1253,13 +1476,52 @@ struct AppConfig: Codable, Equatable {
                     resolved = cleared
                 }
                 devices.append(resolved)
-                changed = true
+                changedNames.insert(resolved.name)
             }
         }
-        if changed {
+        if clearRememberedForEdited && !changedNames.isEmpty {
+            for name in changedNames {
+                _ = forgetRememberedChoice(for: name)
+            }
+        }
+        if !changedNames.isEmpty {
             pruneStaleKeepWarmDevice()
         }
-        return changed
+        return changedNames
+    }
+
+    /// 将设备的「上次记忆」写回静态默认配置并清除冲突记忆条目
+    @discardableResult
+    mutating func applyRememberedAsStaticDefault(for deviceName: String) -> Bool {
+        guard let choice = rememberedChoice(for: deviceName) else { return false }
+        let idx: Int
+        if let exact = devices.firstIndex(where: { $0.name == deviceName }) {
+            idx = exact
+        } else {
+            let norm = AppConfig.normalizeKey(deviceName)
+            guard !norm.isEmpty,
+                  let matched = devices.firstIndex(where: { $0.name == norm || AppConfig.normalizeKey($0.name) == norm }) else {
+                return false
+            }
+            idx = matched
+        }
+        switch choice.mode {
+        case .noAdjust:
+            if devices[idx].uuComputer == nil {
+                devices[idx].uuComputer = (devices[idx].kind == .computer)
+            }
+            devices[idx].customEnabled = false
+        case .custom:
+            guard choice.hasValidSize else { return false }
+            let ep = choice.effectivePixels
+            devices[idx].customEnabled = true
+            devices[idx].width = ep.width
+            devices[idx].height = ep.height
+            devices[idx].hiDPI = choice.hiDPI
+        }
+        _ = forgetRememberedChoice(for: deviceName)
+        pruneStaleKeepWarmDevice()
+        return true
     }
 
     /// 将完整设备列表（如从 UU「全部设备」刷新）合并写入配置，并同步清理已失效的 keepWarmDevice；返回是否发生实际变更

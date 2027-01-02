@@ -14,6 +14,8 @@ final class WizardModel: ObservableObject {
     }
     @Published var rememberedByDevice: [String: RememberedDisplayChoice] = [:]
     @Published var slotsByDevice: [String: [NamedDisplaySlot]] = [:]
+    @Published var activeControllerName: String? = nil
+    @Published var liveDisplay: LiveDisplaySnapshot? = nil
     @Published var message: String?
     @Published var hasErrorMessage = false
     @Published var trusted = false
@@ -29,6 +31,8 @@ final class WizardModel: ObservableObject {
 
     /// 自动保存或导入配置成功后回调
     var onSaved: (() -> Void)?
+    /// 自动保存成功后回调发生实际变更的设备名集合（供 Coordinator 立即解除旧手动覆盖并生效）
+    var onSavedDevices: ((Set<String>) -> Void)?
     /// 写盘失败回滚时回调（立即清掉外层“已自动保存”提示并取消旧定时器）
     var onSaveFailed: (() -> Void)?
 
@@ -44,20 +48,39 @@ final class WizardModel: ObservableObject {
         if forRenderSample {
             loading = true
             trusted = true
+            activeControllerName = "Windows 办公本"
+            liveDisplay = LiveDisplaySnapshot(
+                displayID: 11,
+                pixelWidth: 1920,
+                pixelHeight: 1080,
+                logicalWidth: 1920,
+                logicalHeight: 1080,
+                refreshRate: 60,
+                isMain: true,
+                isActive: true,
+                isAsleep: false,
+                isVirtual: false,
+                isBuiltIn: false,
+                isHeadlessPlaceholder: true,
+                vendor: PhysicalDisplays.headlessVendorID,
+                model: PhysicalDisplays.headlessModelID,
+                serial: 0,
+                availableHiDPIModeCount: 0
+            )
             rows = [
                 DeviceConfig(name: "iPad Air 11\"", kind: .tablet, width: 2360, height: 1640, hiDPI: true, uuComputer: false, platform: "ios", customEnabled: true),
                 DeviceConfig(name: "vivo X Fold6", kind: .phone, width: 2312, height: 2504, hiDPI: true, uuComputer: false, platform: "android", customEnabled: true),
                 DeviceConfig(name: "iPhone 17 Pro", kind: .phone, width: 2622, height: 1206, hiDPI: true, uuComputer: false, platform: "ios", customEnabled: true),
-                DeviceConfig(name: "Windows 办公本", kind: .computer, width: 1920, height: 1080, hiDPI: false, uuComputer: true, platform: "windows", customEnabled: true),
+                DeviceConfig(name: "Windows 办公本", kind: .computer, width: 3840, height: 2160, hiDPI: true, uuComputer: true, platform: "windows", customEnabled: true),
                 DeviceConfig(name: "MacBook Pro 14\"", kind: .computer, width: 0, height: 0, hiDPI: true, uuComputer: true, platform: "macos", customEnabled: false),
             ]
             rememberedByDevice = [
-                "Windows 办公本": .custom(width: 1920, height: 1080, hiDPI: false, label: "半屏", slotName: "半屏"),
+                "Windows 办公本": .custom(width: 2560, height: 1440, hiDPI: true, label: "半屏", slotName: "半屏"),
             ]
             slotsByDevice = [
                 "Windows 办公本": [
                     NamedDisplaySlot(name: "半屏", width: 1440, height: 1600, hiDPI: true),
-                    NamedDisplaySlot(name: "全屏", width: 2560, height: 1440, hiDPI: false),
+                    NamedDisplaySlot(name: "全屏", width: 5120, height: 2880, hiDPI: true),
                 ],
             ]
             collapsedComputers = false
@@ -153,35 +176,60 @@ final class WizardModel: ObservableObject {
         }
     }
 
+    func isDeviceCurrentlyConnected(_ name: String) -> Bool {
+        guard let active = activeControllerName, !active.isEmpty else { return false }
+        if active == name { return true }
+        let normA = AppConfig.normalizeKey(active)
+        let normB = AppConfig.normalizeKey(name)
+        return !normA.isEmpty && normA == normB
+    }
+
+    func updateLiveContext(controllerName: String?, liveDisplay: LiveDisplaySnapshot?) {
+        if activeControllerName != controllerName {
+            activeControllerName = controllerName
+            // 若当前连入的是电脑组设备，自动展开电脑分组便于直观查看与修改
+            if controllerName != nil,
+               rows.contains(where: { $0.inComputerGroup && isDeviceCurrentlyConnected($0.name) }) {
+                collapsedComputers = false
+            }
+        }
+        if self.liveDisplay != liveDisplay {
+            self.liveDisplay = liveDisplay
+        }
+    }
+
     func addCustomQuickSpec() {
         let title = newSpecTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty,
-              let w = newSpecWidth, let h = newSpecHeight,
-              DeviceConfig.validSize.contains(w), DeviceConfig.validSize.contains(h) else {
+              let lw = newSpecWidth, let lh = newSpecHeight,
+              let phys = DeviceConfig.physicalPixels(fromLogicalWidth: lw, logicalHeight: lh, hiDPI: newSpecHiDPI) else {
             hasErrorMessage = true
-            message = "请输入快捷规格名称与有效像素（320–16384）。"
+            message = "请输入快捷规格名称与有效显示大小（2x 高清为 160–8192，1x 标准为 320–16384）。"
             onSaveFailed?()
             return
         }
         cancelPendingDebouncedSave()
         onSaveFailed?()
         let dirtyRows = currentDirtyRows()
-        let spec = CustomQuickSpec(title: title, width: w, height: h, hiDPI: newSpecHiDPI)
+        let spec = CustomQuickSpec(title: title, width: phys.width, height: phys.height, hiDPI: newSpecHiDPI)
+        var changedNames: Set<String> = []
         let saved = store.update { cfg in
             // 仅按行增量合并当前界面已编辑的脏行（无脏行时不触碰 cfg.devices），既保留刚改好的有效分辨率又绝不覆盖并发新增设备
-            cfg.mergeEditedDeviceRows(dirtyRows)
+            changedNames = cfg.mergeEditedDeviceRows(dirtyRows, clearRememberedForEdited: true)
             var list = cfg.effectiveQuickSpecs
             list.removeAll { $0.title == title }
             list.append(spec)
             cfg.customQuickSpecs = list
         }
         quickSpecs = store.config.effectiveQuickSpecs
+        rememberedByDevice = store.config.lastUsedByDevice ?? [:]
         if saved {
             markCommittedDirtyRows(dirtyRows)
             newSpecTitle = ""
             newSpecWidth = nil
             newSpecHeight = nil
-            setStatusMessage("已添加快捷规格「\(title)」。")
+            setStatusMessage("已添加快捷规格「\(title)」（\(spec.displaySummary)）。")
+            onSavedDevices?(changedNames)
             onSaved?()
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
@@ -195,16 +243,19 @@ final class WizardModel: ObservableObject {
         cancelPendingDebouncedSave()
         onSaveFailed?()
         let dirtyRows = currentDirtyRows()
+        var changedNames: Set<String> = []
         let saved = store.update { cfg in
-            cfg.mergeEditedDeviceRows(dirtyRows)
+            changedNames = cfg.mergeEditedDeviceRows(dirtyRows, clearRememberedForEdited: true)
             var list = cfg.effectiveQuickSpecs
             list.removeAll { $0.id == spec.id }
             cfg.customQuickSpecs = list.isEmpty ? nil : list
         }
         quickSpecs = store.config.effectiveQuickSpecs
+        rememberedByDevice = store.config.lastUsedByDevice ?? [:]
         if saved {
             markCommittedDirtyRows(dirtyRows)
             clearErrorMessageIfNeeded()
+            onSavedDevices?(changedNames)
             onSaved?()
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
@@ -218,14 +269,17 @@ final class WizardModel: ObservableObject {
         cancelPendingDebouncedSave()
         onSaveFailed?()
         let dirtyRows = currentDirtyRows()
+        var changedNames: Set<String> = []
         let saved = store.update { cfg in
-            cfg.mergeEditedDeviceRows(dirtyRows)
+            changedNames = cfg.mergeEditedDeviceRows(dirtyRows, clearRememberedForEdited: true)
             cfg.customQuickSpecs = nil
         }
         quickSpecs = store.config.effectiveQuickSpecs
+        rememberedByDevice = store.config.lastUsedByDevice ?? [:]
         if saved {
             markCommittedDirtyRows(dirtyRows)
             setStatusMessage("已恢复默认 4 项常用快捷规格。")
+            onSavedDevices?(changedNames)
             onSaved?()
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
@@ -235,11 +289,11 @@ final class WizardModel: ObservableObject {
         }
     }
 
-    /// 存在手机/平板且所有电脑端均未开启自定义且无历史记忆时，默认折叠电脑分组以突出移动设备
+    /// 存在手机/平板且所有电脑端均未开启自定义、无历史记忆且未正在连入时，默认折叠电脑分组以突出移动设备
     private func updateDefaultCollapse() {
         let hasMobiles = rows.contains { !$0.inComputerGroup }
         let allComputersDefault = rows.filter { $0.inComputerGroup }.allSatisfy { dev in
-            !dev.isCustomModeSelected && rememberedByDevice[dev.name] == nil
+            !dev.isCustomModeSelected && rememberedByDevice[dev.name] == nil && !isDeviceCurrentlyConnected(dev.name)
         }
         collapsedComputers = hasMobiles && allComputersDefault
     }
@@ -271,20 +325,80 @@ final class WizardModel: ObservableObject {
         cancelPendingDebouncedSave()
         onSaveFailed?()
         let dirtyRows = currentDirtyRows()
+        var changedNames: Set<String> = []
         let saved = store.update { cfg in
-            cfg.mergeEditedDeviceRows(dirtyRows)
+            changedNames = cfg.mergeEditedDeviceRows(dirtyRows, clearRememberedForEdited: true)
             _ = cfg.forgetRememberedChoice(for: deviceName)
         }
         reloadMetadataFromStore()
         if saved {
             markCommittedDirtyRows(dirtyRows)
             clearErrorMessageIfNeeded()
+            changedNames.insert(deviceName)
+            onSavedDevices?(changedNames)
             onSaved?()
         } else {
             let detail = store.lastSaveError ?? "请检查配置目录写入权限"
             Log.info("❌ 忘记「\(deviceName)」设备记忆写盘失败（已回滚）：\(detail)")
             rollbackRowsFromStore()
             setErrorMessage("忘记设备记忆失败（已恢复原配置）：\(detail)")
+        }
+    }
+
+    /// 将某设备的「上次记忆」直接写回为该设备的静态默认配置并清除冲突记忆条目
+    func applyRememberedAsDefault(for deviceName: String) {
+        cancelPendingDebouncedSave()
+        onSaveFailed?()
+        let otherDirtyRows = currentDirtyRows().filter { $0.name != deviceName }
+        var changedNames: Set<String> = []
+        let saved = store.update { cfg in
+            changedNames = cfg.mergeEditedDeviceRows(otherDirtyRows, clearRememberedForEdited: true)
+            if cfg.applyRememberedAsStaticDefault(for: deviceName) {
+                changedNames.insert(deviceName)
+            }
+        }
+        if saved {
+            if let updated = store.device(named: deviceName),
+               let idx = rows.firstIndex(where: { $0.name == deviceName }) {
+                loading = true
+                rows[idx] = updated
+                loading = false
+            }
+            dirtyDeviceNames.remove(deviceName)
+            markCommittedDirtyRows(otherDirtyRows)
+            reloadMetadataFromStore()
+            setStatusMessage("已将「\(deviceName)」的上次记忆写回为默认配置。")
+            onSavedDevices?(changedNames)
+            onSaved?()
+        } else {
+            let detail = store.lastSaveError ?? "请检查配置目录写入权限"
+            Log.info("❌ 将「\(deviceName)」上次记忆写回默认失败（已回滚）：\(detail)")
+            rollbackRowsFromStore()
+            setErrorMessage("将记忆写回默认失败（已恢复原配置）：\(detail)")
+        }
+    }
+
+    /// 读取当前真实活跃屏幕的逻辑大小与 1x/2x 状态填入指定设备并立即保存
+    func applyLiveDisplay(to deviceName: String) {
+        guard let live = liveDisplay ?? PhysicalDisplays.activePrimaryDisplaySnapshot() else {
+            setErrorMessage("未能读取到当前活跃屏幕信息，请稍后再试。")
+            return
+        }
+        let targetW = live.isHiDPI ? (live.pixelWidth & ~1) : live.pixelWidth
+        let targetH = live.isHiDPI ? (live.pixelHeight & ~1) : live.pixelHeight
+        guard DeviceConfig.validSize.contains(targetW), DeviceConfig.validSize.contains(targetH) else {
+            setErrorMessage("当前屏幕规格（\(targetW)×\(targetH)）超出有效范围，无法填入。")
+            return
+        }
+        guard let idx = rows.firstIndex(where: { $0.name == deviceName }) else { return }
+        var updated = rows[idx]
+        updated.customEnabled = true
+        updated.width = targetW
+        updated.height = targetH
+        updated.hiDPI = live.isHiDPI
+        rows[idx] = updated
+        if saveInternal(isDebounced: false, replaceAll: false) {
+            setStatusMessage("已读取当前屏幕（\(live.displaySummary)）填入「\(deviceName)」。")
         }
     }
 
@@ -419,12 +533,14 @@ final class WizardModel: ObservableObject {
         let editedRows = rows
         let dirtyRows = currentDirtyRows()
         var didChange = false
+        var changedNames: Set<String> = []
         let saved = store.update { cfg in
             if replaceAll {
                 didChange = cfg.applyEditedDevices(editedRows)
             } else {
-                // 常规行编辑按脏行增量合并，绝不用窗口旧快照整表覆盖后台并发新增的设备
-                didChange = cfg.mergeEditedDeviceRows(dirtyRows)
+                // 常规行编辑按脏行增量合并，同步清除已改设备的旧记忆防止静默覆盖默认设置
+                changedNames = cfg.mergeEditedDeviceRows(dirtyRows, clearRememberedForEdited: true)
+                didChange = !changedNames.isEmpty
             }
         }
         guard saved else {
@@ -439,11 +555,13 @@ final class WizardModel: ObservableObject {
         } else {
             markCommittedDirtyRows(dirtyRows)
         }
+        rememberedByDevice = store.config.lastUsedByDevice ?? [:]
         // 无实际写入的空防抖回调绝不覆盖已有失败提示，也不虚闪「已自动保存」
         if isDebounced && !didChange {
             return true
         }
         clearErrorMessageIfNeeded()
+        onSavedDevices?(changedNames)
         onSaved?()
         return true
     }
@@ -496,8 +614,12 @@ struct DeviceIcon: View {
 
 struct DeviceRow: View {
     @Binding var cfg: DeviceConfig
+    var isCurrentConnected: Bool = false
+    var liveDisplay: LiveDisplaySnapshot? = nil
     var remembered: RememberedDisplayChoice? = nil
     var slotCount: Int = 0
+    var onApplyLiveDisplay: (() -> Void)? = nil
+    var onApplyRememberedAsDefault: (() -> Void)? = nil
     var onForgetMemory: (() -> Void)? = nil
 
     /// 两档：不指定 / 自定义（解除电脑组限制，使用 customEnabled 独立记录，不篡改设备类型）
@@ -510,15 +632,32 @@ struct DeviceRow: View {
         })
     }
 
-    private func sizeBinding(_ key: WritableKeyPath<DeviceConfig, Int>) -> Binding<Int?> {
+    /// 输入框统一按「逻辑显示大小」读写，底层自动与物理像素（config.json）双向同步
+    private func logicalSizeBinding(_ key: WritableKeyPath<DeviceConfig, Int>) -> Binding<Int?> {
         Binding(
-            get: { cfg[keyPath: key] == 0 ? nil : cfg[keyPath: key] },
-            set: {
+            get: {
+                let logical = DeviceConfig.logicalDimension(fromPhysical: cfg[keyPath: key], hiDPI: cfg.hiDPI)
+                return logical == 0 ? nil : logical
+            },
+            set: { newValue in
                 // 兼容旧版 customEnabled == nil 的电脑行：开始编辑宽高时显式锁定 customEnabled = true，防止输入中途输入框塌陷消失
                 if cfg.customEnabled == nil {
                     cfg.customEnabled = true
                 }
-                cfg[keyPath: key] = $0 ?? 0
+                cfg[keyPath: key] = DeviceConfig.physicalDimension(fromLogical: newValue ?? 0, hiDPI: cfg.hiDPI)
+            }
+        )
+    }
+
+    /// 切换 1x 标准 / 2x 高清时锁定当前逻辑显示大小不变，自动将底层物理像素 ×2 或 ÷2
+    private var hiDPIBinding: Binding<Bool> {
+        Binding(
+            get: { cfg.hiDPI },
+            set: { newHiDPI in
+                if cfg.customEnabled == nil {
+                    cfg.customEnabled = true
+                }
+                cfg.setHiDPILockingLogical(newHiDPI)
             }
         )
     }
@@ -535,40 +674,67 @@ struct DeviceRow: View {
             HStack(spacing: 10) {
                 DeviceIcon(cfg: cfg)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(cfg.name).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(cfg.name).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                        if isCurrentConnected {
+                            HStack(spacing: 3) {
+                                Circle().fill(Color.green).frame(width: 6, height: 6)
+                                Text("当前连入")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.green)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.green.opacity(0.14)))
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
                     if cfg.isCustomModeSelected {
                         if cfg.hasSize {
-                            Text(cfg.detailSummary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Text(cfg.renderSummary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        } else if cfg.width > 0 || cfg.height > 0 {
+                            Text("显示大小超出有效范围，请调整").font(.caption).foregroundStyle(.orange).lineLimit(1)
                         } else {
-                            Text("待填写分辨率").font(.caption).foregroundStyle(.orange).lineLimit(1)
+                            Text("待填写显示大小").font(.caption).foregroundStyle(.orange).lineLimit(1)
                         }
                     } else if cfg.hasSize {
-                        Text(verbatim: "不指定（已保留 \(cfg.width)×\(cfg.height)）").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(verbatim: "不指定（已保留 \(cfg.displaySummary)）").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     } else {
-                        Text("默认不调整，连入后手动切屏可自动记忆").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text("默认不调整，连入后切屏可自动记忆").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
-                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
+                .frame(minWidth: 132, maxWidth: .infinity, alignment: .leading)
 
                 Picker("", selection: customBinding) {
                     Text("不指定").tag(false)
                     Text("自定义").tag(true)
                 }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 126)
+                .pickerStyle(.segmented).labelsHidden().frame(width: 110)
 
                 if !cfg.isCustomModeSelected {
-                    Text("不指定，由 UU远程 或历史记忆决定")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(width: 298, alignment: .leading)
+                    HStack(spacing: 8) {
+                        Text("由 UU远程 或历史记忆决定")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if let onApplyLiveDisplay, liveDisplay != nil {
+                            Button("读取当前屏幕") { onApplyLiveDisplay() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("读取当前屏幕的显示大小与 1x/2x 状态填入该设备")
+                        }
+                    }
+                    .frame(width: 332, alignment: .leading)
                 } else {
-                    HStack(spacing: 6) {
-                        TextField("宽", value: sizeBinding(\.width), format: .number.grouping(.never))
-                            .frame(width: 56).multilineTextAlignment(.trailing)
+                    HStack(spacing: 5) {
+                        TextField("宽", value: logicalSizeBinding(\.width), format: .number.grouping(.never))
+                            .frame(width: 52).multilineTextAlignment(.trailing)
+                            .help("显示大小（逻辑宽）")
                         Text("×").foregroundStyle(.secondary)
-                        TextField("高", value: sizeBinding(\.height), format: .number.grouping(.never))
-                            .frame(width: 56)
+                        TextField("高", value: logicalSizeBinding(\.height), format: .number.grouping(.never))
+                            .frame(width: 52)
+                            .help("显示大小（逻辑高）")
 
                         Button {
                             let oldW = cfg.width
@@ -581,44 +747,83 @@ struct DeviceRow: View {
                         .help("交换横竖屏宽高")
                         .disabled(cfg.width == 0 && cfg.height == 0)
 
+                        Picker("", selection: hiDPIBinding) {
+                            Text("1x").tag(false)
+                            Text("2x 高清").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 98)
+                        .help("保持显示大小不变，渲染像素倍增（2x）让文字更清晰")
+
                         Menu("预设") {
+                            if let live = liveDisplay, let onApplyLiveDisplay {
+                                Button("读取当前屏幕（\(live.displaySummary)）") { onApplyLiveDisplay() }
+                                Divider()
+                            }
                             if let suggested = Presets.suggestedPreset(for: cfg.name) {
-                                Button("推荐：\(suggested.title) (\(suggested.sizeText))") { applyPreset(suggested) }
+                                Button("推荐：\(suggested.title) · \(suggested.sizeText)") { applyPreset(suggested) }
                                 Divider()
                             }
                             ForEach(Presets.categories, id: \.self) { category in
                                 let items = Presets.all.filter { $0.category == category }
                                 Menu(category) {
                                     ForEach(items) { preset in
-                                        Button("\(preset.title) (\(preset.sizeText))") {
+                                        Button("\(preset.title) · \(preset.sizeText)") {
                                             applyPreset(preset)
                                         }
                                     }
                                 }
                             }
                         }
-                        .frame(width: 64)
-
-                        Toggle("HiDPI", isOn: $cfg.hiDPI)
-                            .help("高清视网膜缩放：开启后物理像素倍增、文字更清晰")
+                        .frame(width: 60)
                     }
-                    .frame(width: 298, alignment: .leading)
+                    .frame(width: 332, alignment: .leading)
                 }
+            }
+
+            if cfg.isCustomModeSelected, let live = liveDisplay, let onApplyLiveDisplay {
+                HStack(spacing: 8) {
+                    Button {
+                        onApplyLiveDisplay()
+                    } label: {
+                        Label(
+                            (isCurrentConnected || !cfg.hasSize)
+                                ? "读取当前屏幕（\(live.displaySummary)）"
+                                : "读取当前屏幕",
+                            systemImage: "display.and.arrow.down"
+                        )
+                        .font(.caption)
+                    }
+                    .buttonStyle(.link)
+                    .foregroundStyle((isCurrentConnected || !cfg.hasSize) ? Color.accentColor : Color.secondary)
+                    .help("一键抓取当前屏幕（\(live.displaySummary)）填入「\(cfg.name)」")
+                    Spacer()
+                }
+                .padding(.leading, 44)
             }
 
             if remembered != nil || slotCount > 0 {
                 HStack(spacing: 8) {
                     if let remembered {
+                        let conflicts = remembered.conflictsWithStatic(cfg)
+                        let slotSuffix = remembered.slotName.map { " [\($0)]" } ?? ""
                         Label(
-                            remembered.mode == .noAdjust
-                                ? "上次记忆：本机屏幕（不调整）"
-                                : "上次记忆：\(remembered.sizeLabel)\(remembered.slotName.map { " [\($0)]" } ?? "")",
-                            systemImage: "clock.arrow.circlepath"
+                            conflicts
+                                ? "当前优先按上次记忆生效：\(remembered.displaySummary)\(slotSuffix)"
+                                : "上次记忆：\(remembered.displaySummary)\(slotSuffix)",
+                            systemImage: conflicts ? "exclamationmark.circle.fill" : "clock.arrow.circlepath"
                         )
                         .font(.caption)
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(conflicts ? .orange : .blue)
+                        if conflicts, let onApplyRememberedAsDefault {
+                            Button("将记忆写回默认") { onApplyRememberedAsDefault() }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                        }
                         if let onForgetMemory {
-                            Button("忘记") { onForgetMemory() }
+                            Button("忘掉记忆") { onForgetMemory() }
                                 .buttonStyle(.link)
                                 .font(.caption)
                         }
@@ -633,7 +838,27 @@ struct DeviceRow: View {
             }
 
             if cfg.isCustomModeSelected {
-                if !cfg.hasSize, let suggested = Presets.suggestedPreset(for: cfg.name) {
+                if let suspect = cfg.suspectedPhysicalInputAsLogical {
+                    Button {
+                        cfg.width = suspect.physicalWidth
+                        cfg.height = suspect.physicalHeight
+                        cfg.hiDPI = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                            Text(verbatim: "填入的是物理像素 \(suspect.physicalWidth)×\(suspect.physicalHeight) 吗？点此按 显示 \(suspect.logicalWidth)×\(suspect.logicalHeight) (2x 高清) 应用")
+                        }
+                        .font(.caption)
+                    }
+                    .buttonStyle(.link)
+                    .foregroundStyle(.orange)
+                    .padding(.leading, 44)
+                } else if !cfg.hasSize && (cfg.width > 0 || cfg.height > 0) {
+                    Text(verbatim: "提示：当前数值超出有效范围（暂保留上次有效配置；2x 高清显示大小支持 160–8192，1x 支持 320–16384）")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .padding(.leading, 44)
+                } else if !cfg.hasSize, let suggested = Presets.suggestedPreset(for: cfg.name) {
                     Button {
                         applyPreset(suggested)
                     } label: {
@@ -645,14 +870,14 @@ struct DeviceRow: View {
                     }
                     .buttonStyle(.link)
                     .padding(.leading, 44)
-                } else if let typo = Presets.typoSuggestion(width: cfg.width, height: cfg.height) {
+                } else if let typo = Presets.typoSuggestion(width: cfg.logicalSize.width, height: cfg.logicalSize.height) {
                     Button {
-                        cfg.width = typo.width
-                        cfg.height = typo.height
+                        cfg.width = DeviceConfig.physicalDimension(fromLogical: typo.width, hiDPI: cfg.hiDPI)
+                        cfg.height = DeviceConfig.physicalDimension(fromLogical: typo.height, hiDPI: cfg.hiDPI)
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "wand.and.stars")
-                            Text(verbatim: "疑似误输 \(cfg.width)×\(cfg.height)，点此一键修正为 \(typo.width)×\(typo.height)")
+                            Text(verbatim: "疑似误输 \(cfg.logicalSize.width)×\(cfg.logicalSize.height)，点此一键修正为 \(typo.width)×\(typo.height)")
                         }
                         .font(.caption)
                     }
@@ -661,7 +886,7 @@ struct DeviceRow: View {
                     .padding(.leading, 44)
                 } else if cfg.needsEvenAlignment {
                     let aligned = cfg.effectivePixels
-                    Text(verbatim: "提示：HiDPI 模式下奇数像素将自动对齐为偶数（实际生成 \(aligned.width)×\(aligned.height)）")
+                    Text(verbatim: "提示：2x 高清模式下奇数渲染像素将自动对齐为偶数（实际渲染 \(aligned.width)×\(aligned.height)）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.leading, 44)
@@ -672,7 +897,11 @@ struct DeviceRow: View {
         .padding(.vertical, 10)
         .frame(minHeight: 54)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.08)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isCurrentConnected ? Color.green.opacity(0.45) : Color.primary.opacity(0.08),
+                        lineWidth: isCurrentConnected ? 1.5 : 1)
+        )
     }
 }
 
@@ -766,15 +995,19 @@ struct WizardView: View {
                         if !mobiles.isEmpty {
                             DeviceGroupHeader(title: "手机/平板", count: mobiles.count, collapsed: $model.collapsedMobiles)
                             if !model.collapsedMobiles {
-                                Text("💡 可从每行右侧「预设」选择手机、折叠屏与 iPad 分辨率，点 ⇄ 切换横竖屏；远控期间切屏也会自动记忆。")
+                                Text("💡 输入框统一为「显示大小」，选「2x 高清」会自动按 2 倍像素渲染让文字更锐利；也可直接从右侧「预设」一键填入。")
                                     .font(.callout).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                                 ForEach(mobiles, id: \.wrappedValue.id) { binding in
                                     let name = binding.wrappedValue.name
                                     DeviceRow(
                                         cfg: binding,
+                                        isCurrentConnected: model.isDeviceCurrentlyConnected(name),
+                                        liveDisplay: model.liveDisplay,
                                         remembered: model.rememberedByDevice[name],
                                         slotCount: model.slotsByDevice[name]?.count ?? 0,
+                                        onApplyLiveDisplay: model.liveDisplay != nil ? { model.applyLiveDisplay(to: name) } : nil,
+                                        onApplyRememberedAsDefault: model.rememberedByDevice[name] != nil ? { model.applyRememberedAsDefault(for: name) } : nil,
                                         onForgetMemory: model.rememberedByDevice[name] != nil ? { model.forgetMemory(for: name) } : nil
                                     )
                                 }
@@ -788,15 +1021,19 @@ struct WizardView: View {
                                 collapsedHint: "默认不调整，切为「自定义」或远控切屏后将自动沿用"
                             )
                             if !model.collapsedComputers {
-                                Text("💻 电脑端默认 0×0 不调整；若从 Windows / Mac 远控遇到比例黑边，可直接切为「自定义」或使用窗口校准保存规格，下次连入自动沿用。")
+                                Text("💻 电脑端推荐直接填入期望的显示大小（如 1920×1080）并选择「2x 高清」，底层自动按 3840×2160 高清渲染，文字清晰不糊屏。")
                                     .font(.caption).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                                 ForEach(computers, id: \.wrappedValue.id) { binding in
                                     let name = binding.wrappedValue.name
                                     DeviceRow(
                                         cfg: binding,
+                                        isCurrentConnected: model.isDeviceCurrentlyConnected(name),
+                                        liveDisplay: model.liveDisplay,
                                         remembered: model.rememberedByDevice[name],
                                         slotCount: model.slotsByDevice[name]?.count ?? 0,
+                                        onApplyLiveDisplay: model.liveDisplay != nil ? { model.applyLiveDisplay(to: name) } : nil,
+                                        onApplyRememberedAsDefault: model.rememberedByDevice[name] != nil ? { model.applyRememberedAsDefault(for: name) } : nil,
                                         onForgetMemory: model.rememberedByDevice[name] != nil ? { model.forgetMemory(for: name) } : nil
                                     )
                                 }
@@ -814,7 +1051,7 @@ struct WizardView: View {
                                 ForEach(model.quickSpecs) { spec in
                                     HStack(spacing: 8) {
                                         Text(spec.title).font(.callout.weight(.medium))
-                                        Text(verbatim: spec.sizeLabel).font(.caption).foregroundStyle(.secondary)
+                                        Text(verbatim: spec.displaySummary).font(.caption).foregroundStyle(.secondary)
                                         Spacer()
                                         Button("删除") { model.removeCustomQuickSpec(spec) }
                                             .buttonStyle(.link)
@@ -825,14 +1062,21 @@ struct WizardView: View {
                                     .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
                                 }
                                 HStack(spacing: 6) {
-                                    TextField("名称（如 半屏 3:2）", text: $model.newSpecTitle)
+                                    TextField("名称（如 1080p 高清）", text: $model.newSpecTitle)
                                         .textFieldStyle(.roundedBorder)
-                                    TextField("宽", value: $model.newSpecWidth, format: .number.grouping(.never))
-                                        .textFieldStyle(.roundedBorder).frame(width: 60)
+                                    TextField("显示宽", value: $model.newSpecWidth, format: .number.grouping(.never))
+                                        .textFieldStyle(.roundedBorder).frame(width: 66)
                                     Text("×").foregroundStyle(.secondary)
-                                    TextField("高", value: $model.newSpecHeight, format: .number.grouping(.never))
-                                        .textFieldStyle(.roundedBorder).frame(width: 60)
-                                    Toggle("HiDPI", isOn: $model.newSpecHiDPI)
+                                    TextField("显示高", value: $model.newSpecHeight, format: .number.grouping(.never))
+                                        .textFieldStyle(.roundedBorder).frame(width: 66)
+                                    Picker("", selection: $model.newSpecHiDPI) {
+                                        Text("1x").tag(false)
+                                        Text("2x 高清").tag(true)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .labelsHidden()
+                                    .controlSize(.small)
+                                    .frame(width: 96)
                                     Button("添加") { model.addCustomQuickSpec() }
                                     Button("恢复默认") { model.resetQuickSpecsToDefaults() }
                                         .foregroundStyle(.secondary)

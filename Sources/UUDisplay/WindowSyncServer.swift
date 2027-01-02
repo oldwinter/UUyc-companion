@@ -114,6 +114,9 @@ struct FitWindowRequest: Codable, Equatable {
     var hiDPI: Bool?
     var save: Bool?
     var slotName: String?
+    /// 可选逻辑尺寸模式：true 时 width/height 表示期望逻辑显示大小，配合 hiDPI=true 由服务端自动 ×2 转为物理渲染像素并安全夹紧至合法偶数范围；
+    /// 省略或 false 时保持原有物理像素语义，完全向后兼容旧客户端。
+    var logicalMode: Bool? = nil
 }
 
 struct FitWindowResponse: Codable, Equatable {
@@ -318,15 +321,44 @@ enum WindowSyncHTTP {
         let detail: String
     }
 
-    /// 校验并规整 FitWindowRequest（320...16384 区间校验 + 偶数对齐 + HiDPI 推断 + device/slotName 合法性校验，绝不静默截断）
+    /// 校验并规整 FitWindowRequest（支持物理模式与 logicalMode 逻辑 2x 换算夹紧 + 偶数对齐 + HiDPI 推断 + device/slotName 合法性校验，绝不静默截断）
     static func normalizeFitRequest(_ req: FitWindowRequest) -> Result<(width: Int, height: Int, hiDPI: Bool), ValidationError> {
-        let sizeDetail = "width/height must be in \(DeviceConfig.validSize.lowerBound)...\(DeviceConfig.validSize.upperBound)"
-        guard DeviceConfig.validSize.contains(req.width),
-              DeviceConfig.validSize.contains(req.height) else {
-            return .failure(ValidationError(code: WindowFitErrorCode.invalidSize.rawValue, detail: sizeDetail))
+        let hiDPI: Bool
+        if let explicit = req.hiDPI {
+            hiDPI = explicit
+        } else if let scale = req.scale {
+            hiDPI = scale >= 1.5
+        } else {
+            hiDPI = true
         }
-        let alignedW = req.width & ~1
-        let alignedH = req.height & ~1
+
+        let alignedW: Int
+        let alignedH: Int
+        let sizeDetail = "width/height must be in \(DeviceConfig.validSize.lowerBound)...\(DeviceConfig.validSize.upperBound)"
+
+        if req.logicalMode == true && hiDPI {
+            let minLogical = DeviceConfig.validSize.lowerBound / 2
+            let maxLogical = DeviceConfig.validSize.upperBound
+            guard req.width >= minLogical, req.width <= maxLogical,
+                  req.height >= minLogical, req.height <= maxLogical else {
+                return .failure(ValidationError(
+                    code: WindowFitErrorCode.invalidSize.rawValue,
+                    detail: "logical width/height in HiDPI mode must be in \(minLogical)...\(maxLogical)"
+                ))
+            }
+            let rawPhysW = min(req.width, Int.max / 2) * 2
+            let rawPhysH = min(req.height, Int.max / 2) * 2
+            alignedW = min(max(rawPhysW, DeviceConfig.validSize.lowerBound), DeviceConfig.validSize.upperBound) & ~1
+            alignedH = min(max(rawPhysH, DeviceConfig.validSize.lowerBound), DeviceConfig.validSize.upperBound) & ~1
+        } else {
+            guard DeviceConfig.validSize.contains(req.width),
+                  DeviceConfig.validSize.contains(req.height) else {
+                return .failure(ValidationError(code: WindowFitErrorCode.invalidSize.rawValue, detail: sizeDetail))
+            }
+            alignedW = req.width & ~1
+            alignedH = req.height & ~1
+        }
+
         guard DeviceConfig.validSize.contains(alignedW),
               DeviceConfig.validSize.contains(alignedH) else {
             return .failure(ValidationError(code: WindowFitErrorCode.invalidSize.rawValue, detail: sizeDetail))
@@ -350,14 +382,6 @@ enum WindowSyncHTTP {
             case .failure(.empty):
                 return .failure(ValidationError(code: WindowFitErrorCode.invalidSlotName.rawValue, detail: "slotName contains only control characters"))
             }
-        }
-        let hiDPI: Bool
-        if let explicit = req.hiDPI {
-            hiDPI = explicit
-        } else if let scale = req.scale {
-            hiDPI = scale >= 1.5
-        } else {
-            hiDPI = true
         }
         return .success((alignedW, alignedH, hiDPI))
     }

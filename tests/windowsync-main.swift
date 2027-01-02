@@ -789,6 +789,73 @@ private func httpRequest(
         precondition(timedOutState.phaseKind == .timedOut && !firstTimeout.ok && !timedOutState.readResult().ok,
                      "已 timedOut 的 SendFitState 绝不能被迟到 complete 覆写")
 
-        print("PASS: WindowSyncServer real localhost HTTP (401/400/200/404/408-no-side-effect/409/413-overflow/500/503-limit/100-continue/dup-CL/TE, atomic 0600 token, 16KB limit, input normalization) & WindowSyncClient timeout-cancel/minimal-ok-false/URL/inf guards & explicit state transition tables")
+        // 13. P0-5 回归：/v1/fit-window logicalMode 逻辑 2x 换算、夹紧与旧物理模式向后兼容
+        do {
+            // 13a. 纯函数 normalizeFitRequest：1080p@100% 逻辑 1920×1080 + hiDPI=true → 物理 3840×2160
+            let req1080 = FitWindowRequest(device: "home win11", width: 1920, height: 1080, scale: 1.0, hiDPI: true, save: true, slotName: nil, logicalMode: true)
+            if case .success(let norm) = WindowSyncHTTP.normalizeFitRequest(req1080) {
+                precondition(norm.width == 3840 && norm.height == 2160 && norm.hiDPI == true, "logicalMode 1920×1080 2x 应转为 3840×2160，实际 \(norm)")
+            } else {
+                preconditionFailure("1080p logicalMode 2x 必须校验通过")
+            }
+
+            // 13b. 1080p@150% Windows DPI（逻辑 1280×720）+ hiDPI=true → 物理 2560×1440（绝非错误 960×540）
+            let req150 = FitWindowRequest(device: "home win11", width: 1280, height: 720, scale: 1.5, hiDPI: true, save: false, slotName: nil, logicalMode: true)
+            if case .success(let norm) = WindowSyncHTTP.normalizeFitRequest(req150) {
+                precondition(norm.width == 2560 && norm.height == 1440 && norm.hiDPI == true, "150% DPI 逻辑 1280×720 应转为 2560×1440，实际 \(norm)")
+            } else {
+                preconditionFailure("1280×720 logicalMode 2x 必须校验通过")
+            }
+
+            // 13c. 逻辑模式超大值安全夹紧至 16384 偶数上限
+            let reqClamp = FitWindowRequest(device: "home win11", width: 9000, height: 5000, scale: 1.0, hiDPI: true, save: false, slotName: nil, logicalMode: true)
+            if case .success(let norm) = WindowSyncHTTP.normalizeFitRequest(reqClamp) {
+                precondition(norm.width == 16384 && norm.height == 10000 && norm.hiDPI == true, "logicalMode 超上限必须安全夹紧至 16384×10000，实际 \(norm)")
+            } else {
+                preconditionFailure("9000×5000 logicalMode 应安全夹紧而非失败")
+            }
+
+            // 13d. 逻辑模式非法下界 (<160) 拒绝；logicalMode=true & hiDPI=false 保持 1x
+            let reqTooSmall = FitWindowRequest(device: "home win11", width: 150, height: 100, scale: 1.0, hiDPI: true, save: false, slotName: nil, logicalMode: true)
+            if case .failure(let err) = WindowSyncHTTP.normalizeFitRequest(reqTooSmall) {
+                precondition(err.code == WindowFitErrorCode.invalidSize.rawValue)
+            } else {
+                preconditionFailure("logicalMode < 160 必须被拒绝")
+            }
+
+            let req1x = FitWindowRequest(device: "home win11", width: 1920, height: 1080, scale: 1.0, hiDPI: false, save: false, slotName: nil, logicalMode: true)
+            if case .success(let norm) = WindowSyncHTTP.normalizeFitRequest(req1x) {
+                precondition(norm.width == 1920 && norm.height == 1080 && norm.hiDPI == false)
+            } else {
+                preconditionFailure("logicalMode 1x 必须校验通过")
+            }
+
+            // 13e. 旧客户端不传 logicalMode（nil）完全保留原有物理语义：1920×1080 hiDPI=true → 1920×1080
+            let reqLegacy = FitWindowRequest(device: "OldClient", width: 1920, height: 1080, scale: 2.0, hiDPI: true, save: false, slotName: nil)
+            if case .success(let norm) = WindowSyncHTTP.normalizeFitRequest(reqLegacy) {
+                precondition(norm.width == 1920 && norm.height == 1080 && norm.hiDPI == true)
+            } else {
+                preconditionFailure("旧物理模式请求必须向后兼容")
+            }
+
+            // 13f. 真实 localhost HTTP POST /v1/fit-window 端到端验证 logicalMode=true
+            let logicBody = Data(#"{"device":"home win11","width":1920,"height":1080,"scale":1.0,"hiDPI":true,"logicalMode":true,"save":true}"#.utf8)
+            var logicResp = (status: 0, bodyText: "")
+            let logicDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                logicResp = httpRequest(port: ePort, method: "POST", path: "/v1/fit-window", token: edgeToken, body: logicBody)
+                logicDone.signal()
+            }
+            let dLogic = Date().addingTimeInterval(3.0)
+            while logicDone.wait(timeout: .now()) != .success && Date() < dLogic {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(logicResp.status == 200, "logicalMode HTTP 请求应返回 200，实际 \(logicResp)")
+            let parsedLogic = try! JSONDecoder().decode(FitWindowResponse.self, from: Data(logicResp.bodyText.utf8))
+            precondition(parsedLogic.ok && parsedLogic.width == 3840 && parsedLogic.height == 2160 && parsedLogic.logicalWidth == 1920 && parsedLogic.logicalHeight == 1080 && parsedLogic.hiDPI == true,
+                         "HTTP /v1/fit-window logicalMode=true 返回不符：\(parsedLogic)")
+        }
+
+        print("PASS: WindowSyncServer real localhost HTTP (401/400/200/404/408-no-side-effect/409/413-overflow/500/503-limit/100-continue/dup-CL/TE, atomic 0600 token, 16KB limit, input normalization, P0 logicalMode 2x scaling/clamping) & WindowSyncClient timeout-cancel/minimal-ok-false/URL/inf guards & explicit state transition tables")
     }
 }

@@ -104,10 +104,41 @@ import Foundation
         precondition(!Watchdog.isVerifiedUUDisplayProcess(pid: getpid(), expectedExecutablePath: expectedApp),
                      "看门狗绝不能通过自身 PID 校验")
 
-        // 即使强行调用 safeKillTarget，也必须拒绝 SIGKILL 且 /bin/sleep 依然存活
-        let didKill = Watchdog.safeKillTarget(pid: sleepPID, expectedExecutablePath: expectedApp)
-        precondition(!didKill, "safeKillTarget 必须拒绝杀无关进程")
+        // 即使强行调用 safeKillTarget（使用注入 mock killFn 防误发真实信号），也必须拒绝 SIGKILL 且 /bin/sleep 依然存活
+        var killInvoked = false
+        let didKill = Watchdog.safeKillTarget(
+            pid: sleepPID,
+            expectedExecutablePath: expectedApp,
+            killFn: { _, _ in killInvoked = true; return 0 }
+        )
+        precondition(!didKill && !killInvoked, "safeKillTarget 必须拒绝杀无关进程")
         precondition(Darwin.kill(sleepPID, 0) == 0 && sleepProc.isRunning, "/bin/sleep 30 必须保持存活未被误杀")
+
+        // 正向路径：路径与启动时间均通过校验时调用 killFn 发送 SIGKILL
+        var killedPID: pid_t = 0
+        var killedSig: Int32 = 0
+        let verifiedKill = Watchdog.safeKillTarget(
+            pid: 55555,
+            expectedStartTime: 1_000_000,
+            currentPid: 12345,
+            expectedExecutablePath: expectedApp,
+            livenessCheck: { _ in true },
+            pathLookup: { _ in expectedApp },
+            startTimeLookup: { _ in 1_000_000 },
+            killFn: { p, s in killedPID = p; killedSig = s; return 0 }
+        )
+        precondition(verifiedKill && killedPID == 55555 && killedSig == SIGKILL, "通过身份校验时应调用 killFn 发送 SIGKILL")
+
+        // 4 字段心跳格式化与解析验证
+        let formatted4 = Heartbeat.format(pid: 4242, connected: true, uptime: 123.45, startTime: 987_654)
+        let parsed4 = Heartbeat.parse(formatted4, fileMtime: baseNow, now: baseNow, currentUptime: 125.45)
+        precondition(parsed4?.pid == 4242 && parsed4?.connected == true && parsed4?.startTime == 987_654 && abs((parsed4?.age ?? -1) - 2.0) < 0.05)
+
+        // 唤醒宽限期内若主程序已经退出（appProcessExists == false），仍应立即触发兜底恢复
+        var wakeDeadEval = WatchdogEvaluator(interval: 5, appMaxAge: 25, uuGoneLimit: 5, consecutiveTimeoutThreshold: 2, wakeGraceSeconds: 15)
+        _ = wakeDeadEval.recordSleepElapsed(30, now: wakeNow)
+        let wakeDeadAct = wakeDeadEval.evaluate(now: wakeNow.addingTimeInterval(3), hasPendingWork: true, heartbeat: veryStale, appProcessExists: false, uuActiveSignal: false)
+        precondition(wakeDeadAct.killPid == nil && wakeDeadAct.restoreReason == "看门狗：主程序不在")
 
         // 配合状态机：因为 appExists=false，应立即触发「主程序不在」兜底恢复且 killPid=nil
         var reuseEval = WatchdogEvaluator()

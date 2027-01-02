@@ -1100,6 +1100,138 @@ import Foundation
         precondition(p04Cfg.applyRememberedAsStaticDefault(for: "WinB"))
         precondition(p04Cfg.deviceConfig(named: "WinB")?.customEnabled == false && p04Cfg.rememberedChoice(for: "WinB") == nil)
 
-        print("PASS: Config presets, computer unlock, P0 logical/HiDPI conversion & guardrails, resolution memory/noAdjust/slots/static-override sync, PortableProfile strict validation, legacy v1 lossless load, corrupt backup, DisconnectGraceState explicit Phase, ConfigStore atomic update/IO rollback, no-truncation prefix guard & slot-17 failure semantics")
+        // 29. P1-1 回归：设备别名映射、防自指/防循环、旧归属自动清理、记忆/槽位归并、已知设备回写默认与旧 JSON 向后兼容
+        do {
+            // 29a. 旧版 config.json 不含 aliases / keepWarmSpec / unknownDeviceFallbackSpec / showCompactSpecInMenuBar 零错误解码
+            let legacyJSON = Data(#"{"devices":[{"name":"vivoV2545A","kind":"phone","width":2312,"height":2504,"hiDPI":true}],"paused":false}"#.utf8)
+            let decodedLegacy = try! JSONDecoder().decode(AppConfig.self, from: legacyJSON)
+            precondition(decodedLegacy.devices.count == 1 && decodedLegacy.devices[0].aliases == nil)
+            precondition(decodedLegacy.keepWarmSpec == nil && decodedLegacy.unknownDeviceFallbackSpec == nil && !decodedLegacy.shouldShowCompactSpecInMenuBar)
+
+            var aliasCfg = decodedLegacy
+            aliasCfg.devices.append(DeviceConfig(name: "FoldBackup", kind: .phone, width: 2504, height: 2312, hiDPI: true, customEnabled: true))
+
+            // 绑定别名 vivo X Fold6 -> vivoV2545A
+            precondition(aliasCfg.bindAlias("  vivo X Fold6  ", toDeviceNamed: "vivoV2545A"))
+            precondition(aliasCfg.devices[0].normalizedAliases == ["vivo X Fold6"])
+            // 精确/大小写/多余空格均能命中主设备
+            precondition(aliasCfg.deviceConfig(named: "vivo X Fold6")?.name == "vivoV2545A")
+            precondition(aliasCfg.deviceConfig(named: "  VIVO   x fold6 ")?.name == "vivoV2545A")
+            precondition(aliasCfg.canonicalDeviceName(for: "vivo X Fold6") == "vivoV2545A")
+
+            // DisplayResolutionResolver 通过别名直接命中主设备静态规格
+            let resolvedAlias = DisplayResolutionResolver.resolve(
+                controllerName: "vivo X Fold6",
+                config: aliasCfg,
+                sessionOverride: nil,
+                sessionNoAdjust: false
+            )
+            if case .useConfig(let matched, .staticDeviceConfig) = resolvedAlias {
+                precondition(matched.name == "vivoV2545A" && matched.width == 2312 && matched.height == 2504)
+            } else {
+                preconditionFailure("别名 vivo X Fold6 应命中 vivoV2545A 静态配置，实际 \(resolvedAlias)")
+            }
+
+            // 记忆与槽位经别名读写删统一归并到主设备
+            precondition(aliasCfg.recordChoice(.custom(width: 2504, height: 2312, hiDPI: true, label: "内屏横"), for: "vivo X Fold6"))
+            precondition(aliasCfg.lastUsedByDevice?.keys.contains("vivoV2545A") == true)
+            precondition(aliasCfg.rememberedChoice(for: "vivo X Fold6")?.width == 2504)
+            precondition(aliasCfg.rememberedChoice(for: "vivoV2545A")?.width == 2504)
+            precondition(aliasCfg.upsertSlot(NamedDisplaySlot(name: "横屏槽位", width: 2504, height: 2312, hiDPI: true), for: "vivo X Fold6"))
+            precondition(aliasCfg.savedSlots(for: "vivoV2545A").count == 1 && aliasCfg.savedSlots(for: "vivo X Fold6").count == 1)
+            precondition(aliasCfg.removeSlot(named: "横屏槽位", for: "vivoV2545A") && aliasCfg.savedSlots(for: "vivo X Fold6").isEmpty)
+
+            // 防自指与防循环：禁止把主设备自身或其他已有主设备名绑成别名
+            precondition(!aliasCfg.bindAlias("vivoV2545A", toDeviceNamed: "vivoV2545A"))
+            precondition(!aliasCfg.bindAlias("FoldBackup", toDeviceNamed: "vivoV2545A"))
+            precondition(!aliasCfg.bindAlias("   ", toDeviceNamed: "vivoV2545A"))
+
+            // 重复绑定大小写变体去重；改绑到 FoldBackup 自动清理原 vivoV2545A 归属
+            precondition(aliasCfg.bindAlias("VIVO X FOLD6", toDeviceNamed: "vivoV2545A"))
+            precondition(aliasCfg.devices[0].normalizedAliases.count == 1)
+            precondition(aliasCfg.bindAlias("vivo X Fold6", toDeviceNamed: "FoldBackup"))
+            precondition(aliasCfg.devices[0].aliases == nil, "改绑别名后必须自动清理旧主设备上的归属")
+            precondition(aliasCfg.devices[1].normalizedAliases == ["vivo X Fold6"])
+            precondition(aliasCfg.deviceConfig(named: "vivo X Fold6")?.name == "FoldBackup")
+
+            // 已知设备通过别名回写当前规格为静态默认并清除冲突记忆
+            precondition(aliasCfg.recordChoice(.custom(width: 2520, height: 1080, hiDPI: true, label: "外屏"), for: "vivo X Fold6"))
+            precondition(aliasCfg.updateStaticSpecToCurrent(width: 2520, height: 1080, hiDPI: true, for: "vivo X Fold6"))
+            precondition(aliasCfg.deviceConfig(named: "FoldBackup")?.width == 2520 && aliasCfg.deviceConfig(named: "FoldBackup")?.height == 1080)
+            precondition(aliasCfg.rememberedChoice(for: "FoldBackup") == nil && aliasCfg.rememberedChoice(for: "vivo X Fold6") == nil)
+
+            // 单条移除别名
+            precondition(aliasCfg.removeAlias("VIVO X FOLD6", fromDeviceNamed: "FoldBackup"))
+            precondition(aliasCfg.devices[1].aliases == nil && aliasCfg.deviceConfig(named: "vivo X Fold6") == nil)
+        }
+
+        // 30. P1-2 回归：无头 Mac keepWarmSpec 独立高清常驻决策、与 keepWarmDevice 优先级及便携配置排除策略
+        do {
+            var warmCfg = AppConfig()
+            warmCfg.keepWarmSpec = .recommended1080p2x
+            let resolvedSpec = warmCfg.resolvedKeepWarmConfig()
+            precondition(resolvedSpec?.width == 3840 && resolvedSpec?.height == 2160 && resolvedSpec?.hiDPI == true,
+                         "无头 Mac 仅配 keepWarmSpec 时应解析为 1080p 高清 2x (3840×2160)，实际 \(String(describing: resolvedSpec))")
+            precondition(warmCfg.keepWarmSummary?.contains("1080p") == true)
+
+            // 同时配置有效 keepWarmDevice 时优先 keepWarmDevice；设备被设为不指定时回退 keepWarmSpec
+            warmCfg.devices = [DeviceConfig(name: "DeskWin", kind: .computer, width: 5120, height: 2880, hiDPI: true, customEnabled: true)]
+            warmCfg.keepWarmDevice = "DeskWin"
+            precondition(warmCfg.resolvedKeepWarmConfig()?.width == 5120)
+            warmCfg.devices[0].customEnabled = false
+            precondition(warmCfg.resolvedKeepWarmConfig()?.width == 3840, "keepWarmDevice 失效时应无缝回退 keepWarmSpec")
+
+            // 非法越界 keepWarmSpec 绝不生效
+            warmCfg.keepWarmDevice = nil
+            warmCfg.keepWarmSpec = VirtualDisplaySpec(title: "Bad", width: 100, height: 100, hiDPI: true)
+            precondition(warmCfg.resolvedKeepWarmConfig() == nil)
+        }
+
+        // 31. P1-4 回归：unknownDeviceFallbackSpec 独立安全桌面兜底（绝不串用上次竖屏手机）与旧行为向后兼容
+        do {
+            var fbCfg = AppConfig()
+            fbCfg.fallbackToLastOnUnknown = true
+            fbCfg.unknownDeviceFallbackSpec = .recommended1080p2x
+            _ = fbCfg.recordChoice(.custom(width: 1206, height: 2622, hiDPI: true, label: "iPhone 竖屏"), for: "iPhone 17")
+
+            let planConfigured = DisplayResolutionResolver.resolve(
+                controllerName: nil,
+                config: fbCfg,
+                sessionOverride: nil,
+                sessionNoAdjust: false,
+                allowUnknownFallback: true
+            )
+            if case .useConfig(let cfg, .fallbackConfiguredSpec) = planConfigured {
+                precondition(cfg.width == 3840 && cfg.height == 2160 && cfg.hiDPI == true,
+                             "配置 unknownDeviceFallbackSpec 后必须优先采用桌面 1080p 2x，绝不串用竖屏手机，实际 \(cfg)")
+            } else {
+                preconditionFailure("应命中 .fallbackConfiguredSpec，实际 \(planConfigured)")
+            }
+
+            // 未配置 unknownDeviceFallbackSpec 时向后兼容回退 mostRecentCustomChoice
+            fbCfg.unknownDeviceFallbackSpec = nil
+            let planLegacy = DisplayResolutionResolver.resolve(
+                controllerName: nil,
+                config: fbCfg,
+                sessionOverride: nil,
+                sessionNoAdjust: false,
+                allowUnknownFallback: true
+            )
+            if case .useConfig(let cfg, .fallbackMostRecent) = planLegacy {
+                precondition(cfg.width == 1206 && cfg.height == 2622)
+            } else {
+                preconditionFailure("未配置独立兜底规格时应向后兼容 .fallbackMostRecent，实际 \(planLegacy)")
+            }
+        }
+
+        // 32. P1-5 回归：菜单栏紧凑规格标签格式化与默认关闭
+        precondition(AppConfig().shouldShowCompactSpecInMenuBar == false)
+        precondition(DeviceConfig.compactLabel(logicalWidth: 1920, logicalHeight: 1080, hiDPI: true) == "1080p 2x")
+        precondition(DeviceConfig.compactLabel(logicalWidth: 1920, logicalHeight: 1080, hiDPI: false) == "1080p 1x")
+        precondition(DeviceConfig.compactLabel(logicalWidth: 2560, logicalHeight: 1440, hiDPI: true) == "2K 2x")
+        precondition(DeviceConfig.compactLabel(logicalWidth: 3840, logicalHeight: 2160, hiDPI: true) == "4K 2x")
+        precondition(DeviceConfig.compactLabel(logicalWidth: 1600, logicalHeight: 900, hiDPI: true) == "1600×900 2x")
+
+        print("PASS: Config presets, computer unlock, P0 logical/HiDPI conversion & guardrails, P1 aliases/keepWarmSpec/unknownFallbackSpec/compactLabel, resolution memory/noAdjust/slots/static-override sync, PortableProfile strict validation, legacy v1 lossless load, corrupt backup, DisconnectGraceState explicit Phase, ConfigStore atomic update/IO rollback, no-truncation prefix guard & slot-17 failure semantics")
     }
 }

@@ -346,13 +346,57 @@ private func waitUntil(_ timeout: TimeInterval = 2.0, _ condition: () -> Bool) -
                          "setDisablePhysical(false) 写盘失败回滚时仍必须强制恢复物理屏，实际 restored=\(restoredOnRollback)")
         }
 
-        // MARK: - 7. WindowCalibratorModel 纯状态机与边界单元测试
+        // MARK: - 7. WindowCalibratorModel 纯状态机、P1-6 180ms 防抖合并、逻辑直输、桌面胶囊与初始快照还原单元测试
         do {
             let m = WindowCalibratorModel(deviceName: "WinPC", width: 99999, height: 101, hiDPI: true)
             precondition(m.width == DeviceConfig.validSize.upperBound && m.height == DeviceConfig.validSize.lowerBound,
                          "WindowCalibratorModel.init 必须钳制上下界并偶数对齐，实际 \(m.width)x\(m.height)")
 
-            let cal = WindowCalibratorModel(deviceName: "WinPC", width: 2560, height: 1440, hiDPI: true)
+            // P1-6 防抖合并测试：默认 180ms 防抖，连续快点 3 次界面立即刷新，停顿后仅合并触发 1 次底层 onApplyPreview
+            let debouncedCal = WindowCalibratorModel(deviceName: "WinPC", width: 2560, height: 1440, hiDPI: true, previewDebounceInterval: 0.08)
+            var previewCalls: [(Int, Int, Bool)] = []
+            debouncedCal.onApplyPreview = { w, h, hi in previewCalls.append((w, h, hi)) }
+            precondition(!debouncedCal.hasChangedFromInitial)
+            debouncedCal.adjust(dw: 64, dh: 0)
+            debouncedCal.adjust(dw: 64, dh: 0)
+            debouncedCal.adjust(dw: 0, dh: -64)
+            precondition(debouncedCal.width == 2688 && debouncedCal.height == 1376 && debouncedCal.logicalWidthInput == "1344" && debouncedCal.logicalHeightInput == "688",
+                         "连续微调时界面读数必须即时刷新")
+            precondition(previewCalls.isEmpty, "防抖窗口内不应立刻触发多次底层预览")
+            precondition(debouncedCal.hasChangedFromInitial)
+            precondition(waitUntil(1.0) { previewCalls.count == 1 })
+            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+            precondition(previewCalls.count == 1 && previewCalls[0] == (2688, 1376, true),
+                         "连续 3 次微调必须合并为 1 次最终预览 (2688×1376)，实际 \(previewCalls)")
+
+            // P1-6 桌面高频胶囊 + 逻辑直输 + 还原打开前
+            debouncedCal.applyDesktopPreset(.p1080_2x)
+            precondition(debouncedCal.width == 3840 && debouncedCal.height == 2160 && debouncedCal.hiDPI && debouncedCal.logicalWidthInput == "1920")
+            debouncedCal.applyDesktopPreset(.p1440_2x)
+            precondition(debouncedCal.width == 5120 && debouncedCal.height == 2880 && debouncedCal.hiDPI)
+            debouncedCal.applyDesktopPreset(.p900_2x)
+            precondition(debouncedCal.width == 3200 && debouncedCal.height == 1800 && debouncedCal.hiDPI)
+
+            // 直接输入合法逻辑宽高
+            debouncedCal.logicalWidthInput = "1920"
+            debouncedCal.logicalHeightInput = "1080"
+            precondition(debouncedCal.commitLogicalInput())
+            precondition(debouncedCal.width == 3840 && debouncedCal.height == 2160 && !debouncedCal.statusNoteIsError)
+
+            // 直接输入非法逻辑宽高：拒绝并恢复输入框为当前合法值
+            debouncedCal.logicalWidthInput = "50"
+            debouncedCal.logicalHeightInput = "abc"
+            precondition(!debouncedCal.commitLogicalInput())
+            precondition(debouncedCal.width == 3840 && debouncedCal.logicalWidthInput == "1920" && debouncedCal.logicalHeightInput == "1080" && debouncedCal.statusNoteIsError)
+
+            // 还原打开前初始快照 (2560×1440 2x)
+            debouncedCal.setHiDPI(false)
+            precondition(debouncedCal.hasChangedFromInitial)
+            debouncedCal.resetToInitial()
+            precondition(!debouncedCal.hasChangedFromInitial && debouncedCal.width == 2560 && debouncedCal.height == 1440 && debouncedCal.hiDPI == true,
+                         "还原打开前必须精确恢复初始宽/高/HiDPI，实际 \(debouncedCal.width)×\(debouncedCal.height) hiDPI=\(debouncedCal.hiDPI)")
+
+            let cal = WindowCalibratorModel(deviceName: "WinPC", width: 2560, height: 1440, hiDPI: true, previewDebounceInterval: 0)
             var lastPreview: (Int, Int, Bool)?
             cal.onApplyPreview = { w, h, hi in lastPreview = (w, h, hi) }
             precondition(cal.stepPixels == 64 && cal.logicalSize == (1280, 720))
@@ -641,6 +685,272 @@ private func waitUntil(_ timeout: TimeInterval = 2.0, _ condition: () -> Bool) -
                          "修改当前设备默认分辨率后必须立即原地生效为 5120×2880 2x，实际 \(String(describing: dm.current))")
         }
 
-        print("PASS: Coordinator swapOrientation/openUUWindow-cap/externalMode/controllerSwitch/graceOrphan/graceSwap/paused/shutdown/rollback/explicitStateTables/P0-HiDPI-toggle-and-configChanged-override, WindowCalibratorModel & Log rotation/folding")
+        // MARK: - 11. P1-3 回归：15 秒安全回滚状态机判定、确认后才写记忆、超时自动回滚、新切屏打断、断开打断与 wedged 打断
+        do {
+            // 11a. 纯函数高风险判定
+            let safe1080 = DeviceConfig(name: "Win", kind: .computer, width: 3840, height: 2160, hiDPI: true, customEnabled: true)
+            let safe2K = DeviceConfig(name: "Win", kind: .computer, width: 5120, height: 2880, hiDPI: true, customEnabled: true)
+            let riskyHuge = DeviceConfig(name: "Win", kind: .computer, width: 6000, height: 3376, hiDPI: true, customEnabled: true)
+            let riskyTiny = DeviceConfig(name: "Win", kind: .computer, width: 800, height: 500, hiDPI: false, customEnabled: true)
+            let riskyWide = DeviceConfig(name: "Win", kind: .computer, width: 4800, height: 1200, hiDPI: false, customEnabled: true)
+
+            precondition(DisplaySafetyGuard.assessRisk(spec: safe1080, source: .verifiedPreset) == nil)
+            precondition(DisplaySafetyGuard.assessRisk(spec: safe2K, source: .userCustomSettings) == nil)
+            precondition(DisplaySafetyGuard.assessRisk(spec: riskyTiny, source: .verifiedPreset) == nil, "已验证手机/折叠屏预设不打扰")
+            precondition(DisplaySafetyGuard.assessRisk(spec: riskyHuge, source: .verifiedPreset) != nil, "物理边 > 5120 必须判定为高风险")
+            precondition(DisplaySafetyGuard.assessRisk(spec: riskyTiny, source: .userCustomSettings) != nil, "自定义逻辑 < 1024×600 必须判定为高风险")
+            precondition(DisplaySafetyGuard.assessRisk(spec: riskyTiny, source: .calibrator) != nil, "校准器逻辑 < 1024×600 必须判定为高风险")
+            precondition(DisplaySafetyGuard.assessRisk(spec: riskyWide, source: .userCustomSettings) != nil, "极端超宽比例 (>3.2) 必须判定为高风险")
+            precondition(DisplaySafetyGuard.assessRisk(spec: riskyHuge, source: .userCustomSettings, confirmedSpecKeys: [DisplaySafetyGuard.specKey(for: riskyHuge)]) == nil,
+                         "本会话已确认过的规格不再重复弹窗")
+
+            // 11b. 纯状态机转换表与过期 ID 忽略校验
+            var sm = DisplayRevertStateMachine()
+            let p1 = sm.begin(
+                targetConfig: riskyHuge,
+                previous: .virtualDisplay(config: safe1080, previousPolicy: .automatic),
+                deviceName: "Win",
+                slotName: nil,
+                reason: "超高渲染像素",
+                shouldRememberOnConfirm: true,
+                rememberLabel: "Win",
+                timeoutSeconds: 2
+            )
+            precondition(sm.isActive && sm.pending?.remainingSeconds == 2)
+            precondition(sm.tick(id: p1.id + 99) == .ignored, "过时 timer ID 必须被忽略")
+            if case .countdown(let c) = sm.tick(id: p1.id) {
+                precondition(c.remainingSeconds == 1)
+            } else {
+                preconditionFailure("第 1 次 tick 应进入 remaining=1")
+            }
+            if case .expired(let exp) = sm.tick(id: p1.id) {
+                precondition(exp.remainingSeconds == 0 && !sm.isActive)
+            } else {
+                preconditionFailure("第 2 次 tick 应触发 expired 并归零回 idle")
+            }
+
+            // 11c. Coordinator 端到端场景：超时回滚 + 确认后才落盘记忆 + 新切屏/断开/wedged 打断防过时覆盖
+            let store = ConfigStore(url: tempDir.appendingPathComponent("p13-revert-config.json"))
+            precondition(store.update { cfg in
+                cfg.devices = [DeviceConfig(name: "WinPC", kind: .computer, width: 3840, height: 2160, hiDPI: true, customEnabled: true)]
+                cfg.rememberLastResolution = true
+            })
+            var onlineIDs: [CGDirectDisplayID] = []
+            var nextVD: CGDirectDisplayID = 8600
+            var failPromoteWithWedged = false
+            var lastFakeVD: FakeVirtualDisplay?
+            let dm = DisplayManager(
+                physicalMarkerURL: tempDir.appendingPathComponent("p13-p.json"),
+                sessionMarkerURL: tempDir.appendingPathComponent("p13-s.json"),
+                brightnessMarkerURL: tempDir.appendingPathComponent("p13-d.json"),
+                sleepGuard: NoopSleepGuard()
+            )
+            dm.settleTimeScale = 0.005
+            dm.realPhysicalDisplaysProvider = { _, _ in [] }
+            dm.builtInDisplayIDsProvider = { [] }
+            dm.onlineDisplaysProvider = { onlineIDs }
+            dm.isMainDisplayProvider = { onlineIDs.contains($0) }
+            dm.promoteMainHandler = { _, _ in failPromoteWithWedged ? CGError(rawValue: 1004)! : .success }
+            dm.verifyModeProvider = { _, _ in true }
+            dm.virtualDisplayFactory = { _, _, _, _ in
+                nextVD += 1
+                onlineIDs = [nextVD]
+                let handle = FakeVirtualDisplay(displayID: nextVD)
+                lastFakeVD = handle
+                return handle
+            }
+
+            let axLock = NSLock()
+            var overlayOn = true
+            var controllers: [String]? = ["WinPC"]
+            let monitor = UUMonitor(
+                trusted: { true },
+                readControllers: { axLock.lock(); defer { axLock.unlock() }; return controllers },
+                hasOverlay: { axLock.lock(); defer { axLock.unlock() }; return overlayOn },
+                isUURunning: { true },
+                tickInterval: 0.04,
+                cacheTTL: 0.15,
+                staleReadLimit: 1.0,
+                idleAXInterval: 0.1,
+                stableAXInterval: 0.1,
+                disconnectDebounce: 0.06
+            )
+            var lastHUDState: PendingDisplayRevert?
+            let coord = Coordinator(
+                store: store,
+                display: dm,
+                monitor: monitor,
+                isTrusted: { true },
+                hasUUMainWindow: { true },
+                showUUMainWindow: {},
+                physicalAvailable: { false },
+                hasBuiltInOnline: { false },
+                wakeNotificationCenter: NotificationCenter(),
+                timeScale: 0.05, // 1s * 0.05 = 50ms per tick
+                observeExternalChanges: false,
+                revertTimeoutSeconds: 3 // 3 ticks = 150ms
+            )
+            coord.onRevertStateChange = { lastHUDState = $0 }
+            coord.start()
+            defer { coord.shutdown {} }
+
+            precondition(waitUntil(2.0) { dm.isActive && !dm.isBusy && dm.current?.width == 3840 && coord.controllerName == "WinPC" })
+
+            // 场景 A：触发高风险规格 (6000×3376 2x) -> 确认前绝不写入 lastUsedByDevice，超时自动回滚至 3840×2160
+            coord.applyManualOverride(riskyHuge, remember: true, source: .userCustomSettings)
+            precondition(coord.revertState.isActive && lastHUDState?.targetConfig.width == 6000,
+                         "高风险规格必须启动安全回滚倒计时并通知 HUD")
+            precondition(store.config.rememberedChoice(for: "WinPC") == nil,
+                         "确认前绝不能将高风险规格写入长期 lastUsedByDevice 记忆")
+            precondition(waitUntil(2.0) { !coord.revertState.isActive && lastHUDState == nil && dm.current?.width == 3840 && dm.current?.height == 2160 },
+                         "倒计时归零必须自动回滚至 3840×2160，实际 \(String(describing: dm.current))")
+            precondition(store.config.rememberedChoice(for: "WinPC") == nil, "超时自动回滚后仍不得污染记忆")
+
+            // 场景 B：倒计时期间触发新安全切屏 (5120×2880) -> 立刻取消旧倒计时，绝不发生过时回滚覆盖 5120×2880
+            coord.applyManualOverride(riskyHuge, remember: true, source: .userCustomSettings)
+            precondition(coord.revertState.isActive)
+            coord.applyManualOverride(safe2K, remember: true, source: .verifiedPreset)
+            precondition(!coord.revertState.isActive && lastHUDState == nil, "新切屏必须立即取消旧倒计时")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.30))
+            precondition(dm.current?.width == 5120 && dm.current?.height == 2880,
+                         "过时倒计时绝不能覆盖新切换的 5120×2880，实际 \(String(describing: dm.current))")
+
+            // 场景 C：用户点击「保留」确认高风险规格 -> 停止倒计时并正式写入 lastUsedByDevice 记忆
+            coord.applyManualOverride(riskyHuge, remember: true, source: .userCustomSettings)
+            precondition(coord.revertState.isActive)
+            precondition(store.config.rememberedChoice(for: "WinPC")?.width == 5120, "确认前记忆应仍为上次安全规格 5120")
+            precondition(coord.confirmPendingDisplaySwitch())
+            precondition(!coord.revertState.isActive && lastHUDState == nil)
+            precondition(store.config.rememberedChoice(for: "WinPC")?.width == 6000,
+                         "点击保留后必须落盘记忆 6000，实际 \(String(describing: store.config.rememberedChoice(for: "WinPC")))")
+
+            // 场景 D：立即还原 + 倒计时期间断开连接取消倒计时（不回滚重开虚拟屏）
+            let riskyTiny2 = DeviceConfig(name: "WinPC", kind: .computer, width: 760, height: 480, hiDPI: false, customEnabled: true)
+            coord.applyManualOverride(riskyTiny2, remember: true, source: .calibrator)
+            precondition(coord.revertState.isActive)
+            precondition(coord.revertPendingDisplaySwitch())
+            precondition(!coord.revertState.isActive && waitUntil(2.0) { dm.current?.width == 6000 })
+
+            coord.applyManualOverride(riskyTiny2, remember: false, source: .calibrator)
+            precondition(coord.revertState.isActive)
+            axLock.lock(); overlayOn = false; controllers = []; axLock.unlock()
+            precondition(waitUntil(2.0) { !coord.connected && !coord.revertState.isActive && lastHUDState == nil })
+            RunLoop.main.run(until: Date().addingTimeInterval(0.30))
+            precondition(!dm.isActive, "断开连接后旧倒计时必须已取消，绝不复活虚拟屏")
+
+            // 场景 E：DisplayManager 进入 wedged 保护态时立即取消倒计时，绝不继续执行回滚
+            axLock.lock(); overlayOn = true; controllers = ["WinPC"]; axLock.unlock()
+            precondition(waitUntil(2.0) { coord.connected && dm.isActive && !dm.isBusy })
+            let riskyTiny3 = DeviceConfig(name: "WinPC", kind: .computer, width: 720, height: 460, hiDPI: false, customEnabled: true)
+            lastFakeVD?.applyResult = false // 强制走重建分支并命中 promoteMainHandler=1004 进入 wedged
+            failPromoteWithWedged = true
+            coord.applyManualOverride(riskyTiny3, remember: false, source: .calibrator)
+            precondition(waitUntil(2.0) { dm.wedged && !coord.revertState.isActive && lastHUDState == nil },
+                         "DisplayManager 进入 wedged 后必须立刻取消安全回滚倒计时，wedged=\(dm.wedged), revertActive=\(coord.revertState.isActive)")
+        }
+
+        // MARK: - 12. P1-1 / P1-2 / P1-4 Coordinator 集成回归：别名绑定即时切换 + 已知设备回写默认 + 无头 keepWarmSpec + 未知设备桌面兜底与节流探查
+        do {
+            let store = ConfigStore(url: tempDir.appendingPathComponent("p1-integration-config.json"))
+            precondition(store.update { cfg in
+                cfg.devices = [
+                    DeviceConfig(name: "vivoV2545A", kind: .phone, width: 2312, height: 2504, hiDPI: true, customEnabled: true),
+                ]
+                cfg.keepWarmSpec = .recommended1080p2x
+                cfg.fallbackToLastOnUnknown = true
+                cfg.unknownDeviceFallbackSpec = .recommended1080p2x
+                cfg.rememberLastResolution = true
+                _ = cfg.recordChoice(.custom(width: 1206, height: 2622, hiDPI: true, label: "旧竖屏手机"), for: "OldPhone")
+            })
+
+            var onlineIDs: [CGDirectDisplayID] = []
+            var nextVD: CGDirectDisplayID = 8700
+            let dm = DisplayManager(
+                physicalMarkerURL: tempDir.appendingPathComponent("p1i-p.json"),
+                sessionMarkerURL: tempDir.appendingPathComponent("p1i-s.json"),
+                brightnessMarkerURL: tempDir.appendingPathComponent("p1i-d.json"),
+                sleepGuard: NoopSleepGuard()
+            )
+            dm.settleTimeScale = 0.005
+            dm.realPhysicalDisplaysProvider = { _, _ in [] }
+            dm.builtInDisplayIDsProvider = { [] }
+            dm.onlineDisplaysProvider = { onlineIDs }
+            dm.isMainDisplayProvider = { onlineIDs.contains($0) }
+            dm.promoteMainHandler = { _, _ in .success }
+            dm.verifyModeProvider = { _, _ in true }
+            dm.virtualDisplayFactory = { _, _, _, _ in
+                nextVD += 1
+                onlineIDs = [nextVD]
+                return FakeVirtualDisplay(displayID: nextVD)
+            }
+
+            let axLock = NSLock()
+            var overlayOn = false
+            var controllers: [String]? = []
+            var forceShowMainCount = 0
+            let monitor = UUMonitor(
+                trusted: { true },
+                readControllers: { axLock.lock(); defer { axLock.unlock() }; return controllers },
+                hasOverlay: { axLock.lock(); defer { axLock.unlock() }; return overlayOn },
+                isUURunning: { true },
+                tickInterval: 0.04,
+                cacheTTL: 0.15,
+                staleReadLimit: 1.0,
+                idleAXInterval: 0.1,
+                stableAXInterval: 0.1,
+                disconnectDebounce: 0.06
+            )
+            let coord = Coordinator(
+                store: store,
+                display: dm,
+                monitor: monitor,
+                isTrusted: { true },
+                hasUUMainWindow: { true },
+                showUUMainWindow: {
+                    axLock.lock(); forceShowMainCount += 1; axLock.unlock()
+                },
+                physicalAvailable: { false },
+                hasBuiltInOnline: { false },
+                wakeNotificationCenter: NotificationCenter(),
+                timeScale: 0.02,
+                observeExternalChanges: false
+            )
+            coord.start()
+            defer { coord.shutdown {} }
+
+            // 12a. P1-2：无头 Mac 未连入时，keepWarmSpec = 1080p 2x 直接自动起待机高清虚拟屏
+            precondition(waitUntil(2.0) { !coord.connected && dm.isActive && !dm.isBusy && dm.current?.width == 3840 && dm.current?.height == 2160 && dm.current?.hiDPI == true },
+                         "无头 keepWarmSpec 应在空闲启动时立即就绪 3840×2160 2x，实际 \(String(describing: dm.current))")
+
+            // 12b. P1-4：未知设备名连入 (overlay=true, controllers=[]) -> 菜单点击唤醒核对触发 showUUMainWindow，兜底自动保持桌面 1080p 2x 绝不切竖屏手机
+            axLock.lock(); overlayOn = true; controllers = []; axLock.unlock()
+            precondition(waitUntil(2.0) { coord.connected && coord.controllerName == nil })
+            let beforeForce = { () -> Int in axLock.lock(); defer { axLock.unlock() }; return forceShowMainCount }()
+            coord.pokeForUnknownController(forceOpenUUWindow: true)
+            precondition(waitUntil(1.0) { axLock.lock(); defer { axLock.unlock() }; return forceShowMainCount > beforeForce },
+                         "点击唤醒 UU远程 核对应异步唤起 UU 主窗口")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+            precondition(dm.current?.width == 3840 && dm.current?.height == 2160,
+                         "未知控制端兜底必须使用独立桌面 1080p 2x，绝不串用旧竖屏手机，实际 \(String(describing: dm.current))")
+
+            // 12c. P1-1：以未认识名称 "vivo X Fold6" 连入 -> 关联别名到 "vivoV2545A" 后立即套用 2312×2504；手动改规格后一键回写默认
+            axLock.lock(); controllers = ["vivo X Fold6"]; axLock.unlock()
+            precondition(waitUntil(2.0) { coord.controllerName == "vivo X Fold6" && coord.isCurrentDeviceUnknown })
+            precondition(coord.bindCurrentDeviceAsAlias(to: "vivoV2545A"))
+            precondition(!coord.isCurrentDeviceUnknown && coord.canonicalCurrentDeviceName == "vivoV2545A")
+            precondition(waitUntil(2.0) { dm.isActive && !dm.isBusy && dm.current?.width == 2312 && dm.current?.height == 2504 },
+                         "绑定别名后必须立即切换至主设备 vivoV2545A 的 2312×2504 规格，实际 \(String(describing: dm.current))")
+
+            // 手动切为外屏横屏 2520×1080 后，菜单栏允许已知设备一键回写默认
+            let outerCfg = DeviceConfig(name: "vivoV2545A", kind: .phone, width: 2520, height: 1080, hiDPI: true, customEnabled: true)
+            coord.applyManualOverride(outerCfg, remember: true, source: .verifiedPreset)
+            precondition(waitUntil(2.0) { dm.current?.width == 2520 && dm.current?.height == 1080 })
+            precondition(coord.canSaveCurrentSpecAsDefaultForKnownDevice, "当前生效规格与主设备静态默认不同，应允许一键回写默认")
+            precondition(coord.updateKnownDeviceDefaultToCurrentSpec())
+            precondition(!coord.canSaveCurrentSpecAsDefaultForKnownDevice)
+            precondition(store.device(named: "vivoV2545A")?.width == 2520 && store.config.rememberedChoice(for: "vivoV2545A") == nil)
+        }
+
+        print("PASS: Coordinator swapOrientation/openUUWindow-cap/externalMode/controllerSwitch/graceOrphan/graceSwap/paused/shutdown/rollback/explicitStateTables/P0-HiDPI-toggle-and-configChanged-override/P1-safetyRevert-alias-keepWarm-unknownFallback, WindowCalibratorModel (debounce/desktopPresets/logicalInput/resetInitial) & Log rotation/folding")
     }
 }

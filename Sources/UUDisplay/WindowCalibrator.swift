@@ -26,25 +26,68 @@ enum CalibratorAspectPreset: String, CaseIterable, Identifiable {
     }
 }
 
+enum CalibratorDesktopPreset: String, CaseIterable, Identifiable {
+    case p1080_2x = "1080p 2x"
+    case p1440_2x = "1440p 2x"
+    case p900_2x = "1600×900 2x"
+
+    var id: String { rawValue }
+
+    var spec: (width: Int, height: Int, hiDPI: Bool) {
+        switch self {
+        case .p1080_2x: return (3840, 2160, true)
+        case .p1440_2x: return (5120, 2880, true)
+        case .p900_2x: return (3200, 1800, true)
+        }
+    }
+}
+
 final class WindowCalibratorModel: ObservableObject {
     @Published var deviceName: String?
     @Published var width: Int
     @Published var height: Int
     @Published var hiDPI: Bool
+    @Published var logicalWidthInput: String
+    @Published var logicalHeightInput: String
     @Published var fineStep = false
     @Published var slotName = ""
     @Published var savedHint = false
     @Published var statusNote: String?
+    @Published var statusNoteIsError = false
+
+    private(set) var initialSnapshot: (width: Int, height: Int, hiDPI: Bool)
+    let previewDebounceInterval: TimeInterval
+    private var previewDebounceWork: DispatchWorkItem?
+
+    var hasPendingPreviewDebounce: Bool { previewDebounceWork != nil }
 
     var onApplyPreview: ((Int, Int, Bool) -> Void)?
     var onSave: ((Int, Int, Bool, String?) -> (saved: Bool, message: String?))?
     var onClose: (() -> Void)?
 
-    init(deviceName: String? = nil, width: Int = 2560, height: Int = 1440, hiDPI: Bool = true) {
+    init(
+        deviceName: String? = nil,
+        width: Int = 2560,
+        height: Int = 1440,
+        hiDPI: Bool = true,
+        previewDebounceInterval: TimeInterval = 0.18
+    ) {
+        let clampedW = min(max(width, DeviceConfig.validSize.lowerBound), DeviceConfig.validSize.upperBound) & ~1
+        let clampedH = min(max(height, DeviceConfig.validSize.lowerBound), DeviceConfig.validSize.upperBound) & ~1
         self.deviceName = deviceName
-        self.width = min(max(width, DeviceConfig.validSize.lowerBound), DeviceConfig.validSize.upperBound) & ~1
-        self.height = min(max(height, DeviceConfig.validSize.lowerBound), DeviceConfig.validSize.upperBound) & ~1
+        self.width = clampedW
+        self.height = clampedH
         self.hiDPI = hiDPI
+        self.initialSnapshot = (clampedW, clampedH, hiDPI)
+        self.previewDebounceInterval = max(0, previewDebounceInterval)
+        let initLogicalW = hiDPI ? clampedW / 2 : clampedW
+        let initLogicalH = hiDPI ? clampedH / 2 : clampedH
+        self.logicalWidthInput = String(initLogicalW)
+        self.logicalHeightInput = String(initLogicalH)
+    }
+
+    deinit {
+        previewDebounceWork?.cancel()
     }
 
     var stepPixels: Int { fineStep ? 16 : 64 }
@@ -56,6 +99,42 @@ final class WindowCalibratorModel: ObservableObject {
     var logicalSize: (width: Int, height: Int) {
         let ep = effectivePixels
         return hiDPI ? (ep.width / 2, ep.height / 2) : ep
+    }
+
+    var hasChangedFromInitial: Bool {
+        let ep = effectivePixels
+        return ep.width != initialSnapshot.width
+            || ep.height != initialSnapshot.height
+            || hiDPI != initialSnapshot.hiDPI
+    }
+
+    func resetInitialSnapshot(width: Int, height: Int, hiDPI: Bool) {
+        cancelPendingPreview()
+        let clampedW = clampEven(width)
+        let clampedH = clampEven(height)
+        self.width = clampedW
+        self.height = clampedH
+        self.hiDPI = hiDPI
+        self.initialSnapshot = (clampedW, clampedH, hiDPI)
+        syncLogicalInputsFromCurrent()
+    }
+
+    func syncExternalDimensions(width: Int, height: Int, hiDPI: Bool) {
+        guard !hasPendingPreviewDebounce else { return }
+        let clampedW = clampEven(width)
+        let clampedH = clampEven(height)
+        self.width = clampedW
+        self.height = clampedH
+        self.hiDPI = hiDPI
+        syncLogicalInputsFromCurrent()
+    }
+
+    private func syncLogicalInputsFromCurrent() {
+        let ls = logicalSize
+        let wStr = String(ls.width)
+        let hStr = String(ls.height)
+        if logicalWidthInput != wStr { logicalWidthInput = wStr }
+        if logicalHeightInput != hStr { logicalHeightInput = hStr }
     }
 
     var aspectRatioText: String {
@@ -77,39 +156,111 @@ final class WindowCalibratorModel: ObservableObject {
         return max(1, x)
     }
 
+    func cancelPendingPreview() {
+        previewDebounceWork?.cancel()
+        previewDebounceWork = nil
+    }
+
+    /// 连续加减微调走 180ms 防抖合并：界面读数即时刷新无延迟，停顿后合并执行一次底层原地变焦
     func adjust(dw: Int = 0, dh: Int = 0) {
         let nextW = clampEven(width + dw)
         let nextH = clampEven(height + dh)
         guard nextW != width || nextH != height else { return }
         width = nextW
         height = nextH
+        syncLogicalInputsFromCurrent()
         savedHint = false
         statusNote = nil
-        applyLive()
+        statusNoteIsError = false
+        scheduleDebouncedPreview()
     }
 
     func swapOrientation() {
+        cancelPendingPreview()
         let oldW = width
         width = clampEven(height)
         height = clampEven(oldW)
+        syncLogicalInputsFromCurrent()
         savedHint = false
+        statusNoteIsError = false
         applyLive()
     }
 
     func applyAspect(_ preset: CalibratorAspectPreset) {
+        cancelPendingPreview()
         let (rw, rh) = preset.ratio
         // 保持当前高度为锚（半屏 8:9 与宽屏切换时视野最自然），同时避免超出合理像素上限
         let baseH = max(640, height)
         let newW = clampEven(Int((Double(baseH) * Double(rw) / Double(rh)).rounded()))
         width = newW
         height = clampEven(baseH)
+        syncLogicalInputsFromCurrent()
         savedHint = false
+        statusNoteIsError = false
         statusNote = "已切换为 \(preset.rawValue) 比例"
+        applyLive()
+    }
+
+    /// P1-6：桌面高频胶囊一键套用（1080p 2x / 1440p 2x / 1600×900 2x）
+    func applyDesktopPreset(_ preset: CalibratorDesktopPreset) {
+        cancelPendingPreview()
+        let spec = preset.spec
+        width = clampEven(spec.width)
+        height = clampEven(spec.height)
+        hiDPI = spec.hiDPI
+        syncLogicalInputsFromCurrent()
+        savedHint = false
+        statusNoteIsError = false
+        let ls = logicalSize
+        statusNote = "已套用 \(preset.rawValue)（显示 \(ls.width)×\(ls.height)）"
+        applyLive()
+    }
+
+    /// P1-6：读数区逻辑显示大小直接编辑提交（回车或失焦触发）
+    @discardableResult
+    func commitLogicalInput() -> Bool {
+        let trimmedW = logicalWidthInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedH = logicalHeightInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let lw = Int(trimmedW), let lh = Int(trimmedH),
+              let phys = DeviceConfig.physicalPixels(fromLogicalWidth: lw, logicalHeight: lh, hiDPI: hiDPI) else {
+            syncLogicalInputsFromCurrent()
+            statusNoteIsError = true
+            statusNote = "请输入有效显示大小（\(hiDPI ? "2x 高清支持 160–8192" : "1x 标准支持 320–16384")）"
+            return false
+        }
+        cancelPendingPreview()
+        let changed = (phys.width != width || phys.height != height)
+        width = phys.width
+        height = phys.height
+        syncLogicalInputsFromCurrent()
+        statusNoteIsError = false
+        if changed {
+            savedHint = false
+            let ls = logicalSize
+            statusNote = "已应用显示大小 \(ls.width)×\(ls.height)（渲染 \(phys.width)×\(phys.height)）"
+            applyLive()
+        }
+        return true
+    }
+
+    /// P1-6：一键还原打开校准器前的初始规格
+    func resetToInitial() {
+        guard hasChangedFromInitial else { return }
+        cancelPendingPreview()
+        width = initialSnapshot.width
+        height = initialSnapshot.height
+        hiDPI = initialSnapshot.hiDPI
+        syncLogicalInputsFromCurrent()
+        savedHint = false
+        statusNoteIsError = false
+        let ls = logicalSize
+        statusNote = "已还原为打开前规格（显示 \(ls.width)×\(ls.height) · \(hiDPI ? "2x 高清" : "1x 标准")）"
         applyLive()
     }
 
     func setHiDPI(_ on: Bool) {
         guard on != hiDPI else { return }
+        cancelPendingPreview()
         let converted = DeviceConfig.pixelsTogglingHiDPI(
             physicalWidth: width,
             physicalHeight: height,
@@ -119,7 +270,9 @@ final class WindowCalibratorModel: ObservableObject {
         hiDPI = on
         width = converted.width
         height = converted.height
+        syncLogicalInputsFromCurrent()
         savedHint = false
+        statusNoteIsError = false
         let ls = logicalSize
         let ep = effectivePixels
         statusNote = converted.clamped
@@ -128,22 +281,40 @@ final class WindowCalibratorModel: ObservableObject {
         applyLive()
     }
 
+    private func scheduleDebouncedPreview() {
+        cancelPendingPreview()
+        guard previewDebounceInterval > 0 else {
+            applyLive()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.previewDebounceWork = nil
+            self.applyLive()
+        }
+        previewDebounceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + previewDebounceInterval, execute: work)
+    }
+
     func applyLive() {
         let ep = effectivePixels
         onApplyPreview?(ep.width, ep.height, hiDPI)
     }
 
     func saveToDevice() {
+        cancelPendingPreview()
         let ep = effectivePixels
         let rawSlot = slotName.trimmingCharacters(in: .whitespacesAndNewlines)
         let res = onSave?(ep.width, ep.height, hiDPI, rawSlot.isEmpty ? nil : rawSlot) ?? (saved: false, message: nil)
         if res.saved {
             savedHint = true
+            statusNoteIsError = false
             statusNote = res.message ?? (rawSlot.isEmpty
                 ? "已保存为「\(deviceName ?? "当前设备")」默认记忆"
                 : "已保存到槽位「\(rawSlot)」")
         } else {
             savedHint = false
+            statusNoteIsError = false
             statusNote = res.message ?? "未能保存当前尺寸（请检查设备名与槽位数量/长度限制）"
         }
     }
@@ -264,11 +435,10 @@ struct WindowCalibratorView: View {
                 .frame(width: 158)
             }
 
-            // 实时显示大小（逻辑） / 倍率 / 渲染像素 / 宽高比读数条
+            // 实时显示大小（可直输逻辑宽高） / 倍率 / 渲染像素 / 宽高比读数条
             HStack(spacing: 12) {
                 let ep = model.effectivePixels
-                let ls = model.logicalSize
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
                         Text("显示大小")
                             .font(.caption2)
@@ -280,12 +450,34 @@ struct WindowCalibratorView: View {
                             .padding(.vertical, 1.5)
                             .background(Capsule().fill(model.hiDPI ? Color.accentColor : Color.primary.opacity(0.10)))
                     }
-                    Text(verbatim: "\(ls.width) × \(ls.height)")
-                        .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 4) {
+                        TextField("宽", text: $model.logicalWidthInput, onEditingChanged: { editing in
+                            if !editing { _ = model.commitLogicalInput() }
+                        }, onCommit: {
+                            _ = model.commitLogicalInput()
+                        })
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .frame(width: 58)
+                        .multilineTextAlignment(.trailing)
+                        .help("直接输入显示逻辑宽度，回车或失焦生效")
+
+                        Text("×")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        TextField("高", text: $model.logicalHeightInput, onEditingChanged: { editing in
+                            if !editing { _ = model.commitLogicalInput() }
+                        }, onCommit: {
+                            _ = model.commitLogicalInput()
+                        })
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .frame(width: 58)
+                        .help("直接输入显示逻辑高度，回车或失焦生效")
+                    }
                 }
-                Divider().frame(height: 26)
+                Divider().frame(height: 30)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("渲染像素")
                         .font(.caption2)
@@ -295,7 +487,7 @@ struct WindowCalibratorView: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                 }
-                Divider().frame(height: 26)
+                Divider().frame(height: 30)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("宽高比")
                         .font(.caption2)
@@ -355,14 +547,20 @@ struct WindowCalibratorView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
             }
 
-            // 常见比例快选 + 倍率切换（锁定逻辑显示大小）
+            // 桌面高频胶囊 + 倍率切换（锁定逻辑显示大小）
             HStack(spacing: 6) {
-                Text("比例")
+                Text("桌面")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                ForEach(CalibratorAspectPreset.allCases) { preset in
-                    Button(preset.rawValue) { model.applyAspect(preset) }
+                    .frame(width: 28, alignment: .leading)
+                ForEach(CalibratorDesktopPreset.allCases) { preset in
+                    let sp = preset.spec
+                    let isSelected = model.effectivePixels.width == sp.width
+                        && model.effectivePixels.height == sp.height
+                        && model.hiDPI == sp.hiDPI
+                    Button(preset.rawValue) { model.applyDesktopPreset(preset) }
                         .buttonStyle(.bordered)
+                        .tint(isSelected ? .accentColor : nil)
                         .controlSize(.small)
                 }
                 Spacer(minLength: 6)
@@ -377,14 +575,32 @@ struct WindowCalibratorView: View {
                 .help("保持当前显示大小不变：选「2x 高清」将渲染像素倍增（2x）让文字更清晰")
             }
 
-            // 槽位命名与保存操作
+            // 常见比例快选
+            HStack(spacing: 6) {
+                Text("比例")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, alignment: .leading)
+                ForEach(CalibratorAspectPreset.allCases) { preset in
+                    Button(preset.rawValue) { model.applyAspect(preset) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                Spacer(minLength: 4)
+            }
+
+            // 槽位命名与保存 / 还原操作
             HStack(spacing: 8) {
                 TextField("槽位名，如「半屏」「全屏」（可选）", text: $model.slotName)
                     .textFieldStyle(.roundedBorder)
+                Button("还原打开前") { model.resetToInitial() }
+                    .buttonStyle(.bordered)
+                    .disabled(!model.hasChangedFromInitial)
+                    .help("一键退回打开校准器前的初始分辨率与倍率")
                 Button {
                     model.saveToDevice()
                 } label: {
-                    Label(model.savedHint ? "已保存" : "保存到当前设备", systemImage: model.savedHint ? "checkmark.circle.fill" : "square.and.arrow.down")
+                    Label(model.savedHint ? "已保存" : "保存", systemImage: model.savedHint ? "checkmark.circle.fill" : "square.and.arrow.down")
                 }
                 .buttonStyle(.borderedProminent)
                 Button("关闭") { model.onClose?() }
@@ -393,7 +609,7 @@ struct WindowCalibratorView: View {
             if let note = model.statusNote {
                 Text(note)
                     .font(.caption)
-                    .foregroundStyle(model.savedHint ? .green : .secondary)
+                    .foregroundStyle(model.statusNoteIsError ? .orange : (model.savedHint ? .green : .secondary))
                     .lineLimit(1)
             } else {
                 Text("观察屏幕四边高亮青色参考框：当四边与四角刚好紧贴远控窗口无黑边时点击保存。")
@@ -403,7 +619,7 @@ struct WindowCalibratorView: View {
             }
         }
         .padding(16)
-        .frame(width: 530)
+        .frame(width: 560)
     }
 }
 
@@ -451,9 +667,7 @@ final class WindowCalibratorController {
                 model.statusNote = nil
                 model.slotName = ""
             }
-            model.width = initialSize.w
-            model.height = initialSize.h
-            model.hiDPI = initialSize.hiDPI
+            model.resetInitialSnapshot(width: initialSize.w, height: initialSize.h, hiDPI: initialSize.hiDPI)
             lastOverlayDisplayID = coordinator.display.activeDisplayID
             updateOverlayFrame(targetDisplayID: coordinator.display.activeDisplayID)
             panel.makeKeyAndOrderFront(nil)
@@ -478,7 +692,8 @@ final class WindowCalibratorController {
                 height: h,
                 hiDPI: hiDPI,
                 save: true,
-                slotName: slotName
+                slotName: slotName,
+                source: .calibrator
             )
             if result.ok && result.saved {
                 let note: String
@@ -522,6 +737,7 @@ final class WindowCalibratorController {
                 self?.lastOverlayDisplayID = nil
                 self?.removeCloseObserver()
                 self?.cleanupOverlayOnly()
+                self?.model?.cancelPendingPreview()
                 self?.panel = nil
                 self?.model = nil
             }
@@ -552,9 +768,7 @@ final class WindowCalibratorController {
             }
             if let config, config.hasSize {
                 let ep = config.effectivePixels
-                model.width = ep.width
-                model.height = ep.height
-                model.hiDPI = config.hiDPI
+                model.syncExternalDimensions(width: ep.width, height: ep.height, hiDPI: config.hiDPI)
             }
         }
         overlaySyncWorkItem?.cancel()
@@ -586,6 +800,7 @@ final class WindowCalibratorController {
         lastOverlayDisplayID = nil
         removeCloseObserver()
         cleanupOverlayOnly()
+        model?.cancelPendingPreview()
         panel?.close()
         panel = nil
         model = nil
@@ -663,7 +878,8 @@ final class WindowCalibratorController {
     /// 调试：离屏渲染校准器面板为 PNG（--render-calibrator <png>）
     static func render(to url: URL) {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let sample = WindowCalibratorModel(deviceName: "Windows 办公本", width: 2560, height: 1440, hiDPI: true)
+        let sample = WindowCalibratorModel(deviceName: "Windows 办公本", width: 3840, height: 2160, hiDPI: true, previewDebounceInterval: 0)
+        sample.adjust(dw: -128, dh: 0)
         sample.slotName = "半屏"
         let dark = ProcessInfo.processInfo.environment["UUDISPLAY_RENDER_DARK"] == "1"
         let root = WindowCalibratorView(model: sample)

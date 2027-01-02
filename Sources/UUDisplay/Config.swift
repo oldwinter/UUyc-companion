@@ -196,9 +196,33 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
     var platform: String?
     /// 显式控制是否启用自定义虚拟屏：nil 时电脑填了有效分辨率或移动设备默认启用；false 表示显式「不指定」（保留旧宽高以便随时切回）
     var customEnabled: Bool?
+    /// 可选设备别名列表（如将 UU 展示名 `vivo X Fold6` 映射到主设备 `vivoV2545A`），向后兼容旧配置
+    var aliases: [String]? = nil
 
     var id: String { name }
     var inComputerGroup: Bool { uuComputer ?? (kind == .computer) }
+
+    /// 规范化去重后的别名列表（排除空白及与主设备名相同的项）
+    var normalizedAliases: [String] {
+        guard let aliases, !aliases.isEmpty else { return [] }
+        let selfKey = AppConfig.aliasCanonicalKey(name)
+        var seen: Set<String> = selfKey.isEmpty ? [] : [selfKey]
+        var result: [String] = []
+        for raw in aliases {
+            let cleaned = AppConfig.normalizeKey(raw)
+            let key = AppConfig.aliasCanonicalKey(cleaned)
+            guard !cleaned.isEmpty, !key.isEmpty, !seen.contains(key) else { continue }
+            seen.insert(key)
+            result.append(cleaned)
+        }
+        return result
+    }
+
+    func matchesAlias(_ rawName: String) -> Bool {
+        let targetKey = AppConfig.aliasCanonicalKey(rawName)
+        guard !targetKey.isEmpty, let aliases, !aliases.isEmpty else { return false }
+        return aliases.contains { AppConfig.aliasCanonicalKey($0) == targetKey }
+    }
 
     /// 填了合理的分辨率才建虚拟屏
     var hasSize: Bool { DeviceConfig.validSize.contains(width) && DeviceConfig.validSize.contains(height) }
@@ -245,6 +269,22 @@ struct DeviceConfig: Codable, Identifiable, Hashable {
 
     var scaleBadgeLabel: String {
         hiDPI ? "2x 高清" : "1x 标准"
+    }
+
+    /// 菜单栏极简紧凑规格标签（如 `1080p 2x`、`2K 2x`、`1440×900 1x`）
+    var compactMenuBarLabel: String {
+        let ls = logicalSize
+        return DeviceConfig.compactLabel(logicalWidth: ls.width, logicalHeight: ls.height, hiDPI: hiDPI)
+    }
+
+    static func compactLabel(logicalWidth: Int, logicalHeight: Int, hiDPI: Bool) -> String {
+        let scale = hiDPI ? "2x" : "1x"
+        switch (logicalWidth, logicalHeight) {
+        case (1920, 1080): return "1080p \(scale)"
+        case (2560, 1440): return "2K \(scale)"
+        case (3840, 2160): return "4K \(scale)"
+        default: return "\(logicalWidth)×\(logicalHeight) \(scale)"
+        }
     }
 
     /// 逻辑显示大小（HiDPI 为对齐后物理像素的一半）
@@ -589,6 +629,58 @@ struct CustomQuickSpec: Codable, Equatable, Hashable, Identifiable {
     ]
 }
 
+/// 独立可序列化的虚拟屏规格（用于无头 Mac 待机常驻保活、未知控制端安全桌面兜底等场景，与既有字段 100% 向后兼容）
+struct VirtualDisplaySpec: Codable, Equatable, Hashable, Identifiable {
+    var title: String
+    var width: Int
+    var height: Int
+    var hiDPI: Bool
+
+    var id: String { "\(title)|\(width)x\(height)|\(hiDPI)" }
+
+    var hasValidSize: Bool {
+        DeviceConfig.validSize.contains(width) && DeviceConfig.validSize.contains(height)
+    }
+
+    var effectivePixels: (width: Int, height: Int) {
+        hiDPI ? (width & ~1, height & ~1) : (width, height)
+    }
+
+    var logicalSize: (width: Int, height: Int) {
+        let ep = effectivePixels
+        return hiDPI ? (ep.width / 2, ep.height / 2) : ep
+    }
+
+    var displaySummary: String {
+        let ep = effectivePixels
+        let ls = logicalSize
+        if hiDPI {
+            return "显示 \(ls.width)×\(ls.height) · 2x 高清 (\(ep.width)×\(ep.height))"
+        }
+        return "显示 \(ep.width)×\(ep.height) · 1x 标准"
+    }
+
+    func toDeviceConfig(defaultName: String? = nil) -> DeviceConfig {
+        let ep = effectivePixels
+        let name = (defaultName?.isEmpty == false) ? defaultName! : title
+        return DeviceConfig(name: name, kind: .computer, width: ep.width, height: ep.height, hiDPI: hiDPI, customEnabled: true)
+    }
+
+    static let recommended1080p2x = VirtualDisplaySpec(
+        title: "1080p 高清 · 2x HiDPI",
+        width: 3840,
+        height: 2160,
+        hiDPI: true
+    )
+
+    static let builtInDesktopSpecs: [VirtualDisplaySpec] = [
+        recommended1080p2x,
+        VirtualDisplaySpec(title: "2K 高清 · 2x HiDPI", width: 5120, height: 2880, hiDPI: true),
+        VirtualDisplaySpec(title: "1600×900 高清 · 2x HiDPI", width: 3200, height: 1800, hiDPI: true),
+        VirtualDisplaySpec(title: "1080p 标准 · 1x", width: 1920, height: 1080, hiDPI: false),
+    ]
+}
+
 enum PortableProfileError: Error, LocalizedError, Equatable {
     case unsupportedSchemaVersion(Int)
     case invalidDeviceName(String, reason: InputLabelValidationError)
@@ -673,6 +765,13 @@ struct PortableProfile: Codable, Equatable {
             }
             rawDeviceByNormalized[cleanName] = rawName
             dev.name = cleanName
+            if dev.aliases != nil {
+                let cleanedAliases = dev.normalizedAliases.filter {
+                    if case .success = AppConfig.validateDeviceName($0) { return true }
+                    return false
+                }
+                dev.aliases = cleanedAliases.isEmpty ? nil : cleanedAliases
+            }
             if !(dev.width == 0 && dev.height == 0) && !dev.hasSize {
                 dev.width = 0
                 dev.height = 0
@@ -903,6 +1002,8 @@ struct AppConfig: Codable, Equatable {
     var tourShown: Bool?
     /// 可选：空闲时保持指定设备的虚拟屏就绪（主要面向无头 Mac mini；带屏 Mac 待机时不抢主屏）
     var keepWarmDevice: String?
+    /// 可选：空闲时直接保持指定内置/自定义高清规格的虚拟屏就绪（无头 Mac mini 无需先配设备即可零秒高清就绪）
+    var keepWarmSpec: VirtualDisplaySpec? = nil
     /// 自动记住每个控制端设备上次使用的分辨率/不调整选择（默认 true）
     var rememberLastResolution: Bool?
     var shouldRememberLastResolution: Bool { rememberLastResolution ?? true }
@@ -919,9 +1020,18 @@ struct AppConfig: Codable, Equatable {
     /// 断线虚拟屏复用宽限期（秒；默认 8，可选 0 / 5 / 8 / 15）
     var disconnectGraceSeconds: Int?
     var effectiveDisconnectGraceSeconds: Int { max(0, disconnectGraceSeconds ?? 8) }
-    /// 持续未读到控制端名时，回退使用最近一次用过的虚拟屏规格（默认 false）
+    /// 持续未读到控制端名时，回退使用指定安全桌面规格或最近一次用过的虚拟屏规格（默认 false）
     var fallbackToLastOnUnknown: Bool?
     var shouldFallbackToLastOnUnknown: Bool { fallbackToLastOnUnknown ?? false }
+    /// 可选：未识别到控制端设备名时优先使用的独立安全桌面规格（避免误复用上次的竖屏手机规格）
+    var unknownDeviceFallbackSpec: VirtualDisplaySpec? = nil
+    var effectiveUnknownFallbackSpec: VirtualDisplaySpec? {
+        guard let spec = unknownDeviceFallbackSpec, spec.hasValidSize else { return nil }
+        return spec
+    }
+    /// 可选：在菜单栏图标旁显示紧凑当前规格（如 `1080p 2x`），默认关闭保持极简
+    var showCompactSpecInMenuBar: Bool? = nil
+    var shouldShowCompactSpecInMenuBar: Bool { showCompactSpecInMenuBar ?? false }
     /// 内置窗口尺寸同步 HTTP 服务（默认关闭、默认仅监听 127.0.0.1:18421）
     var windowSyncEnabled: Bool?
     var isWindowSyncEnabled: Bool { windowSyncEnabled ?? false }
@@ -936,6 +1046,40 @@ struct AppConfig: Codable, Equatable {
     /// 统一规范化键名（移除控制符与换行、裁剪首尾空白；不施加长度截断，供兼容历史长键与读写查删统一匹配）
     static func normalizeKey(_ raw: String) -> String {
         stripControlsAndTrim(raw)
+    }
+
+    /// 别名规范化比对键：去除控制符与首尾空白、折叠连续空白并忽略大小写（如 `vivo  X Fold6` 与 `vivo x fold6` 等价）
+    static func aliasCanonicalKey(_ raw: String) -> String {
+        let trimmed = stripControlsAndTrim(raw)
+        guard !trimmed.isEmpty else { return "" }
+        let collapsed = trimmed.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return collapsed.lowercased()
+    }
+
+    /// 解析当前有效的待机常驻虚拟屏配置：优先已绑定的有效设备，其次独立内置/自定义高清规格
+    func resolvedKeepWarmConfig() -> DeviceConfig? {
+        if let targetName = keepWarmDevice, !targetName.isEmpty,
+           let dev = deviceConfig(named: targetName),
+           dev.shouldApplyStaticResolution {
+            return dev
+        }
+        if let spec = keepWarmSpec, spec.hasValidSize {
+            return spec.toDeviceConfig(defaultName: spec.title)
+        }
+        return nil
+    }
+
+    /// 待机常驻状态可读摘要（未启用返回 nil）
+    var keepWarmSummary: String? {
+        if let targetName = keepWarmDevice, !targetName.isEmpty,
+           let dev = deviceConfig(named: targetName),
+           dev.shouldApplyStaticResolution {
+            return "\(dev.name) · \(dev.displaySummary)"
+        }
+        if let spec = keepWarmSpec, spec.hasValidSize {
+            return "\(spec.title) · \(spec.displaySummary)"
+        }
+        return nil
     }
 
     /// 磁盘既有 v1 配置加载时的无损键平滑迁移：
@@ -958,6 +1102,10 @@ struct AppConfig: Codable, Equatable {
             let norm = AppConfig.normalizeKey(dev.name)
             if !norm.isEmpty, (rawDeviceNamesByNorm[norm]?.count ?? 0) == 1 {
                 updated.name = norm
+            }
+            if updated.aliases != nil {
+                let clean = updated.normalizedAliases
+                updated.aliases = clean.isEmpty ? nil : clean
             }
             return updated
         }
@@ -1030,7 +1178,7 @@ struct AppConfig: Codable, Equatable {
         return copy
     }
 
-    /// 查找静态设备配置：一律优先匹配精确原始键，仅在精确键不存在时回退匹配规范化别名
+    /// 查找静态设备配置：按「精确名称 → 规范化名称 → aliases 别名匹配」解析到规范主设备
     func deviceConfig(named deviceName: String) -> DeviceConfig? {
         if let exact = devices.first(where: { $0.name == deviceName }) {
             return exact
@@ -1040,17 +1188,67 @@ struct AppConfig: Codable, Equatable {
         if let normalized = devices.first(where: { $0.name == norm }) {
             return normalized
         }
-        return devices.first(where: { AppConfig.normalizeKey($0.name) == norm })
+        if let normMatched = devices.first(where: { AppConfig.normalizeKey($0.name) == norm }) {
+            return normMatched
+        }
+        return devices.first(where: { $0.matchesAlias(deviceName) })
+    }
+
+    /// 若 `deviceName` 通过别名（或规范化）命中静态主设备，返回主设备名称；否则返回规范化名称
+    func canonicalDeviceName(for deviceName: String) -> String {
+        if let matched = deviceConfig(named: deviceName) {
+            return matched.name
+        }
+        let norm = AppConfig.normalizeKey(deviceName)
+        return norm.isEmpty ? deviceName : norm
+    }
+
+    private func allLookupKeys(for deviceName: String) -> [String] {
+        var keys: [String] = [deviceName]
+        let norm = AppConfig.normalizeKey(deviceName)
+        if !norm.isEmpty && !keys.contains(norm) {
+            keys.append(norm)
+        }
+        if let primary = deviceConfig(named: deviceName) {
+            if !keys.contains(primary.name) { keys.append(primary.name) }
+            for alias in primary.normalizedAliases where !keys.contains(alias) {
+                keys.append(alias)
+            }
+        }
+        return keys
     }
 
     func rememberedChoice(for deviceName: String) -> RememberedDisplayChoice? {
         guard let map = lastUsedByDevice else { return nil }
-        if let exact = map[deviceName] { return exact }
+        // 若直接命中精确键，且无别名主设备或直接键不早于主设备，则优先返回；若命中别名则协同读取主设备记忆
+        let primary = deviceConfig(named: deviceName)
+        if let exact = map[deviceName] {
+            if let primary, primary.name != deviceName, let primaryChoice = map[primary.name], primaryChoice.updatedAt > exact.updatedAt {
+                return primaryChoice
+            }
+            return exact
+        }
         let norm = AppConfig.normalizeKey(deviceName)
         guard !norm.isEmpty else { return nil }
-        if let normalized = map[norm] { return normalized }
+        if let normalized = map[norm] {
+            if let primary, primary.name != norm, let primaryChoice = map[primary.name], primaryChoice.updatedAt > normalized.updatedAt {
+                return primaryChoice
+            }
+            return normalized
+        }
+        if let primary {
+            if let primaryExact = map[primary.name] { return primaryExact }
+            let primaryNorm = AppConfig.normalizeKey(primary.name)
+            if let primaryNormChoice = map[primaryNorm] { return primaryNormChoice }
+        }
+        let aliasKeys = Set(allLookupKeys(for: deviceName).map { AppConfig.aliasCanonicalKey($0) })
         return map
-            .filter { AppConfig.normalizeKey($0.key) == norm }
+            .filter {
+                let kNorm = AppConfig.normalizeKey($0.key)
+                if kNorm == norm { return true }
+                let kAlias = AppConfig.aliasCanonicalKey($0.key)
+                return !kAlias.isEmpty && aliasKeys.contains(kAlias)
+            }
             .max { $0.value.updatedAt < $1.value.updatedAt }?
             .value
     }
@@ -1059,14 +1257,26 @@ struct AppConfig: Codable, Equatable {
         guard let map = savedSlotsByDevice else { return [] }
         let norm = AppConfig.normalizeKey(deviceName)
         guard !norm.isEmpty else { return map[deviceName] ?? [] }
-        // 优先匹配精确原始键，再按规范化键与遗留别名依次补齐并按规范化槽位名去重
+        let primaryName = deviceConfig(named: deviceName)?.name
+        let primaryNorm = primaryName.map { AppConfig.normalizeKey($0) }
+        let aliasKeys = Set(allLookupKeys(for: deviceName).map { AppConfig.aliasCanonicalKey($0) })
+        // 优先匹配精确原始键，再按主设备名、规范化键与别名依次补齐并按规范化槽位名去重
         var merged: [NamedDisplaySlot] = []
         let matchedKeys = map.keys
-            .filter { $0 == deviceName || $0 == norm || AppConfig.normalizeKey($0) == norm }
+            .filter { key in
+                if key == deviceName || key == norm || AppConfig.normalizeKey(key) == norm { return true }
+                if let primaryName, key == primaryName { return true }
+                if let primaryNorm, !primaryNorm.isEmpty, AppConfig.normalizeKey(key) == primaryNorm { return true }
+                let kAlias = AppConfig.aliasCanonicalKey(key)
+                return !kAlias.isEmpty && aliasKeys.contains(kAlias)
+            }
             .sorted { a, b in
                 let aExact = (a == deviceName)
                 let bExact = (b == deviceName)
                 if aExact != bExact { return aExact }
+                let aPrimary = (primaryName != nil && a == primaryName)
+                let bPrimary = (primaryName != nil && b == primaryName)
+                if aPrimary != bPrimary { return aPrimary }
                 let aClean = (a == norm)
                 let bClean = (b == norm)
                 if aClean != bClean { return aClean }
@@ -1143,7 +1353,15 @@ struct AppConfig: Codable, Equatable {
 
     @discardableResult
     mutating func recordChoice(_ choice: RememberedDisplayChoice, for deviceName: String) -> Bool {
-        guard let cleanDevice = AppConfig.sanitizeDeviceName(deviceName) else { return false }
+        guard let rawClean = AppConfig.sanitizeDeviceName(deviceName) else { return false }
+        // 若传入的是已绑定别名，归并写入到主设备名，防止同一台物理设备因别名分裂为两条记忆
+        let resolvedName: String
+        if let primary = deviceConfig(named: rawClean), primary.matchesAlias(rawClean) {
+            resolvedName = AppConfig.sanitizeDeviceName(primary.name) ?? rawClean
+        } else {
+            resolvedName = rawClean
+        }
+        let cleanDevice = resolvedName
         var cleanChoice = choice
         if let rawSlot = choice.slotName {
             switch AppConfig.validateSlotName(rawSlot) {
@@ -1157,9 +1375,14 @@ struct AppConfig: Codable, Equatable {
         }
         cleanChoice.label = AppConfig.cleanDisplayLabel(choice.label, fallback: choice.mode == .noAdjust ? "本机屏幕（不调整）" : "窗口适配")
         var map = lastUsedByDevice ?? [:]
-        // 清理与 cleanDevice 规范化等价的所有遗留未规范化键（如 `" PC "`），杜绝分裂
-        for legacyKey in map.keys where legacyKey != cleanDevice && AppConfig.normalizeKey(legacyKey) == cleanDevice {
-            map.removeValue(forKey: legacyKey)
+        // 清理与 cleanDevice 规范化等价的遗留键（以及指向该主设备的别名键），杜绝分裂
+        let aliasKeys = Set(allLookupKeys(for: cleanDevice).map { AppConfig.aliasCanonicalKey($0) })
+        for legacyKey in map.keys where legacyKey != cleanDevice {
+            let normMatch = AppConfig.normalizeKey(legacyKey) == cleanDevice
+            let aliasMatch = (cleanDevice != rawClean) && aliasKeys.contains(AppConfig.aliasCanonicalKey(legacyKey))
+            if normMatch || aliasMatch {
+                map.removeValue(forKey: legacyKey)
+            }
         }
         if map[cleanDevice] == nil && map.count >= AppConfig.maxTrackedDevices {
             while map.count >= AppConfig.maxTrackedDevices {
@@ -1181,8 +1404,17 @@ struct AppConfig: Codable, Equatable {
     mutating func forgetRememberedChoice(for deviceName: String) -> Bool {
         guard var map = lastUsedByDevice else { return false }
         let norm = AppConfig.normalizeKey(deviceName)
-        let matchingKeys = map.keys.filter {
-            $0 == deviceName || (!norm.isEmpty && ($0 == norm || AppConfig.normalizeKey($0) == norm))
+        let primary = deviceConfig(named: deviceName)
+        let aliasKeys = Set(allLookupKeys(for: deviceName).map { AppConfig.aliasCanonicalKey($0) })
+        let matchingKeys = map.keys.filter { key in
+            if key == deviceName || (!norm.isEmpty && (key == norm || AppConfig.normalizeKey(key) == norm)) {
+                return true
+            }
+            if let primary, key == primary.name {
+                return true
+            }
+            let kAlias = AppConfig.aliasCanonicalKey(key)
+            return primary != nil && !kAlias.isEmpty && aliasKeys.contains(kAlias)
         }
         guard !matchingKeys.isEmpty else { return false }
         for k in matchingKeys {
@@ -1193,10 +1425,16 @@ struct AppConfig: Codable, Equatable {
     }
 
     mutating func upsertSlotWithResult(_ slot: NamedDisplaySlot, for deviceName: String) -> Result<NamedDisplaySlot, SlotSaveError> {
-        let cleanDevice: String
+        let rawCleanDevice: String
         switch AppConfig.validateDeviceName(deviceName) {
-        case .success(let d): cleanDevice = d
+        case .success(let d): rawCleanDevice = d
         case .failure(let err): return .failure(.invalidDeviceName(err))
+        }
+        let cleanDevice: String
+        if let primary = deviceConfig(named: rawCleanDevice), primary.matchesAlias(rawCleanDevice) {
+            cleanDevice = AppConfig.sanitizeDeviceName(primary.name) ?? rawCleanDevice
+        } else {
+            cleanDevice = rawCleanDevice
         }
         let cleanSlot: String
         switch AppConfig.validateSlotName(slot.name) {
@@ -1261,8 +1499,15 @@ struct AppConfig: Codable, Equatable {
         guard var map = savedSlotsByDevice else { return false }
         let normDev = AppConfig.normalizeKey(deviceName)
         let normSlot = AppConfig.normalizeKey(slotName)
-        let matchingDeviceKeys = map.keys.filter {
-            $0 == deviceName || (!normDev.isEmpty && ($0 == normDev || AppConfig.normalizeKey($0) == normDev))
+        let primary = deviceConfig(named: deviceName)
+        let aliasKeys = Set(allLookupKeys(for: deviceName).map { AppConfig.aliasCanonicalKey($0) })
+        let matchingDeviceKeys = map.keys.filter { key in
+            if key == deviceName || (!normDev.isEmpty && (key == normDev || AppConfig.normalizeKey(key) == normDev)) {
+                return true
+            }
+            if let primary, key == primary.name { return true }
+            let kAlias = AppConfig.aliasCanonicalKey(key)
+            return primary != nil && !kAlias.isEmpty && aliasKeys.contains(kAlias)
         }
         var removedAny = false
         for key in matchingDeviceKeys {
@@ -1539,6 +1784,113 @@ struct AppConfig: Codable, Equatable {
         return changed
     }
 
+    /// 将未知连入名 `alias` 绑定为已有主设备 `targetName` 的别名：
+    /// - 严格防自指/循环（禁止把其他已有主设备名绑成别名）
+    /// - 自动去重并清理旧归属设备上的同名别名
+    /// - 清理该别名下可能残留的冲突记忆，确保立刻沿用目标主设备配置
+    @discardableResult
+    mutating func bindAlias(_ alias: String, toDeviceNamed targetName: String) -> Bool {
+        guard case .success(let cleanAlias) = AppConfig.validateDeviceName(alias) else {
+            return false
+        }
+        let aliasKey = AppConfig.aliasCanonicalKey(cleanAlias)
+        guard !aliasKey.isEmpty else { return false }
+
+        let targetNorm = AppConfig.normalizeKey(targetName)
+        guard let targetIdx = devices.firstIndex(where: {
+            $0.name == targetName || (!targetNorm.isEmpty && AppConfig.normalizeKey($0.name) == targetNorm)
+        }) else {
+            return false
+        }
+
+        // 防自指与防循环：禁止把目标自身或任意已有主设备名作为别名绑定
+        if devices.contains(where: { AppConfig.aliasCanonicalKey($0.name) == aliasKey }) {
+            return false
+        }
+
+        // 清理旧别名归属（保证同一别名只属于唯一一台主设备）
+        for idx in devices.indices where idx != targetIdx {
+            guard let existing = devices[idx].aliases, !existing.isEmpty else { continue }
+            let filtered = existing.filter { AppConfig.aliasCanonicalKey($0) != aliasKey }
+            if filtered.count != existing.count {
+                devices[idx].aliases = filtered.isEmpty ? nil : filtered
+            }
+        }
+
+        // 目标设备内部去重并追加
+        var nextAliases = devices[targetIdx].normalizedAliases.filter {
+            AppConfig.aliasCanonicalKey($0) != aliasKey
+        }
+        nextAliases.append(cleanAlias)
+        devices[targetIdx].aliases = nextAliases
+
+        // 合并该别名下可能存在的槽位至目标主设备（不超上限时保留），并清除别名独立记忆避免反向盖过主设备
+        let primaryName = devices[targetIdx].name
+        if var slotsMap = savedSlotsByDevice {
+            let aliasSlotKeys = slotsMap.keys.filter {
+                $0 != primaryName && AppConfig.aliasCanonicalKey($0) == aliasKey
+            }
+            for k in aliasSlotKeys {
+                let items = slotsMap.removeValue(forKey: k) ?? []
+                savedSlotsByDevice = slotsMap
+                for item in items {
+                    _ = upsertSlot(item, for: primaryName)
+                }
+                slotsMap = savedSlotsByDevice ?? [:]
+            }
+        }
+        if var memMap = lastUsedByDevice {
+            let aliasMemKeys = memMap.keys.filter {
+                $0 != primaryName && AppConfig.aliasCanonicalKey($0) == aliasKey
+            }
+            for k in aliasMemKeys {
+                memMap.removeValue(forKey: k)
+            }
+            lastUsedByDevice = memMap
+        }
+        return true
+    }
+
+    /// 从指定设备移除单条别名
+    @discardableResult
+    mutating func removeAlias(_ alias: String, fromDeviceNamed targetName: String) -> Bool {
+        let aliasKey = AppConfig.aliasCanonicalKey(alias)
+        guard !aliasKey.isEmpty else { return false }
+        let targetNorm = AppConfig.normalizeKey(targetName)
+        guard let targetIdx = devices.firstIndex(where: {
+            $0.name == targetName || (!targetNorm.isEmpty && AppConfig.normalizeKey($0.name) == targetNorm)
+        }) else {
+            return false
+        }
+        guard let existing = devices[targetIdx].aliases, !existing.isEmpty else { return false }
+        let filtered = existing.filter { AppConfig.aliasCanonicalKey($0) != aliasKey }
+        guard filtered.count != existing.count else { return false }
+        devices[targetIdx].aliases = filtered.isEmpty ? nil : filtered
+        return true
+    }
+
+    /// 已知设备一键回写当前生效规格为静态默认（支持通过别名命中主设备），并清理冲突记忆使默认配置立刻成为唯一真相
+    @discardableResult
+    mutating func updateStaticSpecToCurrent(width: Int, height: Int, hiDPI: Bool, for deviceName: String) -> Bool {
+        guard DeviceConfig.validSize.contains(width),
+              DeviceConfig.validSize.contains(height) else {
+            return false
+        }
+        guard let matched = deviceConfig(named: deviceName),
+              let idx = devices.firstIndex(where: { $0.name == matched.name }) else {
+            return false
+        }
+        let ep = hiDPI ? (width & ~1, height & ~1) : (width, height)
+        devices[idx].width = ep.0
+        devices[idx].height = ep.1
+        devices[idx].hiDPI = hiDPI
+        devices[idx].customEnabled = true
+        _ = forgetRememberedChoice(for: matched.name)
+        _ = forgetRememberedChoice(for: deviceName)
+        pruneStaleKeepWarmDevice()
+        return true
+    }
+
     /// 将指定设备的当前活跃虚拟屏规格写入静态设备列表并按设置同步记忆（优先精确匹配已有设备键）
     mutating func saveCurrentSpec(width: Int, height: Int, hiDPI: Bool, for deviceName: String) -> Bool {
         guard DeviceConfig.validSize.contains(width),
@@ -1612,6 +1964,7 @@ enum ResolutionSource: String, Equatable {
     case sessionOverride
     case rememberedLastUsed
     case staticDeviceConfig
+    case fallbackConfiguredSpec
     case fallbackMostRecent
 }
 
@@ -1621,7 +1974,7 @@ enum ResolvedDisplayPlan: Equatable {
 }
 
 enum DisplayResolutionResolver {
-    /// 优先级：当前会话显式操作 → lastUsedByDevice[controllerName]（开启记忆时）→ devices 静态配置 → 未知设备回退最近一次（开启容错时）→ 不调整
+    /// 优先级：当前会话显式操作 → lastUsedByDevice[controllerName/主设备]（开启记忆时）→ devices 静态配置（含别名）→ 未知设备独立安全兜底/最近一次（开启容错时）→ 不调整
     static func resolve(
         controllerName: String?,
         config: AppConfig,
@@ -1637,19 +1990,21 @@ enum DisplayResolutionResolver {
         }
 
         if let name = controllerName {
+            let staticCfg = config.deviceConfig(named: name)
+            let canonicalName = staticCfg?.name ?? name
             if config.shouldRememberLastResolution, let remembered = config.rememberedChoice(for: name) {
                 switch remembered.mode {
                 case .noAdjust:
-                    return .noAdjust(reason: "已记住「\(name)」使用本机屏幕（不调整）")
+                    return .noAdjust(reason: "已记住「\(canonicalName)」使用本机屏幕（不调整）")
                 case .custom:
-                    let existingKind = config.deviceConfig(named: name)?.kind ?? .tablet
-                    if let cfg = remembered.toDeviceConfig(deviceName: name, kind: existingKind) {
+                    let existingKind = staticCfg?.kind ?? .tablet
+                    if let cfg = remembered.toDeviceConfig(deviceName: canonicalName, kind: existingKind) {
                         return .useConfig(cfg, source: .rememberedLastUsed)
                     }
                 }
             }
 
-            if let staticCfg = config.deviceConfig(named: name) {
+            if let staticCfg {
                 if staticCfg.shouldApplyStaticResolution {
                     return .useConfig(staticCfg, source: .staticDeviceConfig)
                 }
@@ -1659,10 +2014,17 @@ enum DisplayResolutionResolver {
             return .noAdjust(reason: "「\(name)」不在设备列表且暂无历史记忆")
         }
 
-        if allowUnknownFallback && config.shouldFallbackToLastOnUnknown,
-           let recent = config.mostRecentCustomChoice(),
-           let cfg = recent.choice.toDeviceConfig(deviceName: recent.deviceName) {
-            return .useConfig(cfg, source: .fallbackMostRecent)
+        if allowUnknownFallback && config.shouldFallbackToLastOnUnknown {
+            if let fallbackSpec = config.effectiveUnknownFallbackSpec {
+                return .useConfig(
+                    fallbackSpec.toDeviceConfig(defaultName: "未识别设备兜底"),
+                    source: .fallbackConfiguredSpec
+                )
+            }
+            if let recent = config.mostRecentCustomChoice(),
+               let cfg = recent.choice.toDeviceConfig(deviceName: recent.deviceName) {
+                return .useConfig(cfg, source: .fallbackMostRecent)
+            }
         }
 
         return .noAdjust(reason: "正在或未能读取控制端设备名")

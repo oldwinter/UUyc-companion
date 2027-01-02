@@ -16,6 +16,8 @@ final class SettingsModel: ObservableObject {
     @Published var rememberLastResolution: Bool
     @Published var disconnectGraceSeconds: Int
     @Published var fallbackToLastOnUnknown: Bool
+    @Published var unknownFallbackSelection: String = "spec:\(VirtualDisplaySpec.recommended1080p2x.id)"
+    @Published var showCompactSpecInMenuBar: Bool = false
     @Published var launchAtLogin = false
     @Published var loginError: String?
     @Published var watchdogEnabled: Bool
@@ -29,12 +31,17 @@ final class SettingsModel: ObservableObject {
     @Published var savedHint = false
     @Published var quickStartShown = false
     @Published var keepWarmDevice = ""
+    @Published var keepWarmSelection = ""
+    @Published var showHeadlessPhysicalOption = false
     @Published var hostProfile: HostDisplayProfile
     @Published var windowSyncEnabled: Bool
     @Published var windowSyncBindAll: Bool
     @Published var windowSyncPort: Int
     @Published var windowSyncRunning = false
     @Published var windowSyncError: String?
+    @Published var detectedHostAddresses: [DetectedHostAddress] = []
+    @Published var selectedSyncHostIP: String = ""
+    @Published var lastWindowSyncEvent: WindowSyncLastEvent? = nil
     @Published var syncActionHint: String?
     @Published var syncActionHintIsError = false
     @Published var connected = false
@@ -77,7 +84,9 @@ final class SettingsModel: ObservableObject {
             dimBuiltInDisplay = true
             rememberLastResolution = true
             disconnectGraceSeconds = 8
-            fallbackToLastOnUnknown = false
+            fallbackToLastOnUnknown = true
+            unknownFallbackSelection = "spec:\(VirtualDisplaySpec.recommended1080p2x.id)"
+            showCompactSpecInMenuBar = false
             launchAtLogin = true
             watchdogEnabled = true
             watchdogRunning = true
@@ -86,6 +95,7 @@ final class SettingsModel: ObservableObject {
             builtInRecoveryRequired = false
             axGranted = true
             keepWarmDevice = ""
+            keepWarmSelection = ""
             hostProfile = HostDisplayProfile(
                 formFactor: .laptopWithBuiltIn,
                 builtInIDs: [1],
@@ -99,6 +109,19 @@ final class SettingsModel: ObservableObject {
             windowSyncPort = 18421
             windowSyncRunning = true
             windowSyncError = nil
+            detectedHostAddresses = [
+                DetectedHostAddress(interfaceName: "en0", ip: "192.168.1.88", kind: .lan),
+                DetectedHostAddress(interfaceName: "utun4", ip: "100.88.12.34", kind: .tailscale),
+            ]
+            selectedSyncHostIP = "192.168.1.88"
+            lastWindowSyncEvent = WindowSyncLastEvent(
+                timestamp: Date().addingTimeInterval(-90),
+                deviceName: "home win11",
+                width: 3840,
+                height: 2160,
+                hiDPI: true,
+                slotName: "全屏"
+            )
             connected = true
             activeControllerName = "Windows 办公本"
             liveDisplay = LiveDisplaySnapshot(
@@ -134,6 +157,8 @@ final class SettingsModel: ObservableObject {
         rememberLastResolution = cfg.shouldRememberLastResolution
         disconnectGraceSeconds = cfg.effectiveDisconnectGraceSeconds
         fallbackToLastOnUnknown = cfg.shouldFallbackToLastOnUnknown
+        unknownFallbackSelection = SettingsModel.encodeUnknownFallbackSelection(cfg.effectiveUnknownFallbackSpec)
+        showCompactSpecInMenuBar = cfg.shouldShowCompactSpecInMenuBar
         launchAtLogin = SMAppService.mainApp.status == .enabled
         watchdogEnabled = cfg.shouldRunWatchdog
         watchdogRunning = Watchdog.isRunning
@@ -142,10 +167,14 @@ final class SettingsModel: ObservableObject {
         builtInRecoveryRequired = PhysicalDisplays.hasBuiltInRecoveryAlert
         axGranted = UUReader.isTrusted
         keepWarmDevice = cfg.keepWarmDevice ?? ""
+        keepWarmSelection = SettingsModel.encodeKeepWarmSelection(device: cfg.keepWarmDevice, spec: cfg.keepWarmSpec)
         hostProfile = PhysicalDisplays.currentHostProfile()
         windowSyncEnabled = cfg.isWindowSyncEnabled
         windowSyncBindAll = cfg.shouldWindowSyncBindAll
         windowSyncPort = cfg.effectiveWindowSyncPort
+        let addrs = NetworkAddressDetector.detectHostIPv4Addresses()
+        detectedHostAddresses = addrs
+        selectedSyncHostIP = addrs.first?.ip ?? ""
         devices = WizardModel(store: activeStore)
         devices.onSavedDevices = { [weak self] changed in self?.devicesSaved(changedDevices: changed) }
         devices.onSaveFailed = { [weak self] in self?.devicesSaveFailed() }
@@ -153,6 +182,69 @@ final class SettingsModel: ObservableObject {
 
     var keepWarmCandidates: [DeviceConfig] {
         devices.rows.filter { $0.shouldApplyStaticResolution }
+    }
+
+    var isHeadlessHost: Bool {
+        hostProfile.formFactor == .headless
+    }
+
+    var keepWarmSummaryText: String? {
+        if keepWarmSelection.hasPrefix("spec:") {
+            let specID = String(keepWarmSelection.dropFirst("spec:".count))
+            if let spec = VirtualDisplaySpec.builtInDesktopSpecs.first(where: { $0.id == specID }) {
+                return "\(spec.title) · \(spec.displaySummary)"
+            }
+        }
+        if keepWarmSelection == "custom-spec", let spec = store.config.keepWarmSpec, spec.hasValidSize {
+            return "\(spec.title) · \(spec.displaySummary)"
+        }
+        if keepWarmSelection.hasPrefix("dev:") {
+            let name = String(keepWarmSelection.dropFirst("dev:".count))
+            if let dev = keepWarmCandidates.first(where: { $0.name == name }) {
+                return "\(dev.name) · \(dev.displaySummary)"
+            }
+            return name
+        }
+        return nil
+    }
+
+    var effectiveSyncHostAddress: String {
+        if !windowSyncBindAll { return "127.0.0.1" }
+        if !selectedSyncHostIP.isEmpty { return selectedSyncHostIP }
+        if let first = detectedHostAddresses.first?.ip { return first }
+        return "<被控Mac的局域网或Tailscale-IP>"
+    }
+
+    var lastWindowSyncSummary: String? {
+        guard let ev = lastWindowSyncEvent else { return nil }
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return "最近同步 \(df.string(from: ev.timestamp)) · \(ev.summaryText)"
+    }
+
+    static func encodeKeepWarmSelection(device: String?, spec: VirtualDisplaySpec?) -> String {
+        if let dev = device, !dev.isEmpty {
+            return "dev:\(dev)"
+        }
+        if let spec, spec.hasValidSize {
+            if let matched = VirtualDisplaySpec.builtInDesktopSpecs.first(where: {
+                $0.width == spec.width && $0.height == spec.height && $0.hiDPI == spec.hiDPI
+            }) {
+                return "spec:\(matched.id)"
+            }
+            return "custom-spec"
+        }
+        return ""
+    }
+
+    static func encodeUnknownFallbackSelection(_ spec: VirtualDisplaySpec?) -> String {
+        guard let spec, spec.hasValidSize else { return "last-used" }
+        if let matched = VirtualDisplaySpec.builtInDesktopSpecs.first(where: {
+            $0.width == spec.width && $0.height == spec.height && $0.hiDPI == spec.hiDPI
+        }) {
+            return "spec:\(matched.id)"
+        }
+        return "custom-spec"
     }
 
     var supportsBuiltInControls: Bool {
@@ -206,7 +298,7 @@ final class SettingsModel: ObservableObject {
         }
         if physicalOff { return "当前处于仅虚拟屏模式 · 按 ⌃⌥⌘9 可立即恢复所有屏幕" }
         if builtInDimmed { return "内建屏隐私暗屏中 · 按 ⌃⌥⌘9 可立即恢复亮度" }
-        if !keepWarmDevice.isEmpty { return "待机保活已启用：\(keepWarmDevice)" }
+        if let warmSummary = keepWarmSummaryText { return "待机保活已启用：\(warmSummary)" }
         if let live = liveDisplay {
             return "待机运行中 · 当前屏幕 \(live.displaySummary)"
         }
@@ -251,13 +343,21 @@ final class SettingsModel: ObservableObject {
         if rememberLastResolution != cfg.shouldRememberLastResolution { rememberLastResolution = cfg.shouldRememberLastResolution }
         if disconnectGraceSeconds != cfg.effectiveDisconnectGraceSeconds { disconnectGraceSeconds = cfg.effectiveDisconnectGraceSeconds }
         if fallbackToLastOnUnknown != cfg.shouldFallbackToLastOnUnknown { fallbackToLastOnUnknown = cfg.shouldFallbackToLastOnUnknown }
+        let encodedUnknown = SettingsModel.encodeUnknownFallbackSelection(cfg.effectiveUnknownFallbackSpec)
+        if unknownFallbackSelection != encodedUnknown { unknownFallbackSelection = encodedUnknown }
+        if showCompactSpecInMenuBar != cfg.shouldShowCompactSpecInMenuBar { showCompactSpecInMenuBar = cfg.shouldShowCompactSpecInMenuBar }
         let warm = cfg.keepWarmDevice ?? ""
         if keepWarmDevice != warm { keepWarmDevice = warm }
+        let encodedWarm = SettingsModel.encodeKeepWarmSelection(device: cfg.keepWarmDevice, spec: cfg.keepWarmSpec)
+        if keepWarmSelection != encodedWarm { keepWarmSelection = encodedWarm }
         if watchdogEnabled != cfg.shouldRunWatchdog { watchdogEnabled = cfg.shouldRunWatchdog }
         if windowSyncEnabled != cfg.isWindowSyncEnabled { windowSyncEnabled = cfg.isWindowSyncEnabled }
         if windowSyncBindAll != cfg.shouldWindowSyncBindAll { windowSyncBindAll = cfg.shouldWindowSyncBindAll }
         let effectivePort = Int(windowSyncServer?.boundPort ?? UInt16(cfg.effectiveWindowSyncPort))
         if windowSyncPort != effectivePort { windowSyncPort = effectivePort }
+        let lastEvent = windowSyncServer?.lastSyncEvent
+        if lastWindowSyncEvent != lastEvent { lastWindowSyncEvent = lastEvent }
+        refreshDetectedHostAddresses()
 
         let running = Watchdog.isRunning
         if running != watchdogRunning { watchdogRunning = running }
@@ -330,6 +430,7 @@ final class SettingsModel: ObservableObject {
             keepWarmUpdateOK = store.update { $0.keepWarmDevice = nil }
         }
         keepWarmDevice = store.config.keepWarmDevice ?? ""
+        keepWarmSelection = SettingsModel.encodeKeepWarmSelection(device: store.config.keepWarmDevice, spec: store.config.keepWarmSpec)
         // 设备变更已持久化提交，无论附属 keepWarm 清理是否成功都必须立即发出变更通知
         if let handler = onConfigChangedWithDevices {
             handler(changedDevices)
@@ -373,17 +474,77 @@ final class SettingsModel: ObservableObject {
         return ok
     }
 
-    func setKeepWarmDevice(_ name: String) {
-        let target: String? = name.isEmpty ? nil : name
+    func setKeepWarmSelection(_ selection: String) {
+        let nextDevice: String?
+        let nextSpec: VirtualDisplaySpec?
+        if selection.isEmpty {
+            nextDevice = nil
+            nextSpec = nil
+        } else if selection.hasPrefix("spec:") {
+            let specID = String(selection.dropFirst("spec:".count))
+            nextDevice = nil
+            nextSpec = VirtualDisplaySpec.builtInDesktopSpecs.first(where: { $0.id == specID })
+                ?? VirtualDisplaySpec.recommended1080p2x
+        } else if selection == "custom-spec" {
+            nextDevice = nil
+            nextSpec = store.config.keepWarmSpec
+        } else if selection.hasPrefix("dev:") {
+            nextDevice = String(selection.dropFirst("dev:".count))
+            nextSpec = nil
+        } else {
+            nextDevice = selection
+            nextSpec = nil
+        }
         persistSetting(
-            { $0.keepWarmDevice = target },
-            syncLocal: { keepWarmDevice = store.config.keepWarmDevice ?? "" },
-            failureLogPrefix: "保存空闲保活设备设置失败",
+            {
+                $0.keepWarmDevice = nextDevice
+                $0.keepWarmSpec = nextSpec
+            },
+            syncLocal: {
+                keepWarmDevice = store.config.keepWarmDevice ?? ""
+                keepWarmSelection = SettingsModel.encodeKeepWarmSelection(
+                    device: store.config.keepWarmDevice,
+                    spec: store.config.keepWarmSpec
+                )
+            },
+            failureLogPrefix: "保存空闲保活设置失败",
             onSuccess: {
-                Log.info("设置：空闲时保持虚拟屏就绪 → \(name.isEmpty ? "关" : name)")
+                Log.info("设置：空闲时保持虚拟屏就绪 → \(keepWarmSummaryText ?? "关")")
                 onConfigChanged?()
             }
         )
+    }
+
+    func enableHeadlessRecommendedKeepWarm() {
+        setKeepWarmSelection("spec:\(VirtualDisplaySpec.recommended1080p2x.id)")
+    }
+
+    func setKeepWarmDevice(_ name: String) {
+        setKeepWarmSelection(name.isEmpty ? "" : "dev:\(name)")
+    }
+
+    func toggleShowCompactSpecInMenuBar(_ on: Bool) {
+        persistSetting(
+            { $0.showCompactSpecInMenuBar = on },
+            syncLocal: { showCompactSpecInMenuBar = store.config.shouldShowCompactSpecInMenuBar },
+            failureLogPrefix: "保存菜单栏紧凑规格显示设置失败",
+            onSuccess: {
+                Log.info("设置：菜单栏显示紧凑规格 → \(on ? "开" : "关")")
+                onConfigChanged?()
+            }
+        )
+    }
+
+    func refreshDetectedHostAddresses() {
+        let fresh = NetworkAddressDetector.detectHostIPv4Addresses()
+        if detectedHostAddresses != fresh {
+            detectedHostAddresses = fresh
+        }
+        if fresh.isEmpty {
+            selectedSyncHostIP = ""
+        } else if !fresh.contains(where: { $0.ip == selectedSyncHostIP }) {
+            selectedSyncHostIP = fresh[0].ip
+        }
     }
 
     func toggleLaunchAtLogin(_ on: Bool) {
@@ -437,11 +598,44 @@ final class SettingsModel: ObservableObject {
 
     func toggleFallbackToLastOnUnknown(_ on: Bool) {
         persistSetting(
-            { $0.fallbackToLastOnUnknown = on },
-            syncLocal: { fallbackToLastOnUnknown = store.config.shouldFallbackToLastOnUnknown },
+            { cfg in
+                cfg.fallbackToLastOnUnknown = on
+                if on && cfg.unknownDeviceFallbackSpec == nil {
+                    cfg.unknownDeviceFallbackSpec = .recommended1080p2x
+                }
+            },
+            syncLocal: {
+                fallbackToLastOnUnknown = store.config.shouldFallbackToLastOnUnknown
+                unknownFallbackSelection = SettingsModel.encodeUnknownFallbackSelection(store.config.effectiveUnknownFallbackSpec)
+            },
             failureLogPrefix: "保存未知设备容错回退设置失败",
             onSuccess: {
-                Log.info("设置：未读到控制端名时回退最近一次规格 → \(on ? "开" : "关")")
+                Log.info("设置：未读到控制端名时兜底回退 → \(on ? "开" : "关")")
+            }
+        )
+    }
+
+    func setUnknownFallbackSelection(_ selection: String) {
+        let nextSpec: VirtualDisplaySpec?
+        if selection == "last-used" {
+            nextSpec = nil
+        } else if selection.hasPrefix("spec:") {
+            let specID = String(selection.dropFirst("spec:".count))
+            nextSpec = VirtualDisplaySpec.builtInDesktopSpecs.first(where: { $0.id == specID })
+                ?? VirtualDisplaySpec.recommended1080p2x
+        } else if selection == "custom-spec" {
+            nextSpec = store.config.unknownDeviceFallbackSpec
+        } else {
+            nextSpec = .recommended1080p2x
+        }
+        persistSetting(
+            { $0.unknownDeviceFallbackSpec = nextSpec },
+            syncLocal: {
+                unknownFallbackSelection = SettingsModel.encodeUnknownFallbackSelection(store.config.effectiveUnknownFallbackSpec)
+            },
+            failureLogPrefix: "保存未识别设备兜底规格失败",
+            onSuccess: {
+                Log.info("设置：未识别控制端兜底规格 → \(nextSpec?.displaySummary ?? "沿用最近一次规格")")
             }
         )
     }
@@ -533,17 +727,18 @@ final class SettingsModel: ObservableObject {
     }
 
     func copyClientSyncCommand() {
-        let hostPlaceholder = windowSyncBindAll ? "<被控Mac的局域网或Tailscale-IP>" : "127.0.0.1"
+        let host = effectiveSyncHostAddress
         let cmd = """
         # 先将剪贴板复制的 Token 写入环境变量 UUYC_SYNC_TOKEN
         # Windows (PowerShell):
-        #   $env:UUYC_SYNC_TOKEN="<Token>"; .\\clients\\windows\\uuyc-window-sync.ps1 -TargetUrl "http://\(hostPlaceholder):\(windowSyncPort)" -Save -Watch
+        #   $env:UUYC_SYNC_TOKEN="<Token>"; .\\clients\\windows\\uuyc-window-sync.ps1 -TargetUrl "http://\(host):\(windowSyncPort)" -Save -Watch
         # macOS (Terminal):
-        #   export UUYC_SYNC_TOKEN="<Token>"; "/Applications/UUyc companion.app/Contents/MacOS/UUDisplay" --sync-window-to "http://\(hostPlaceholder):\(windowSyncPort)" --save --watch
+        #   export UUYC_SYNC_TOKEN="<Token>"; "/Applications/UUyc companion.app/Contents/MacOS/UUDisplay" --sync-window-to "http://\(host):\(windowSyncPort)" --save --watch
         """
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
-        showSyncHint("已复制 Windows / macOS 控制端同步命令模板")
+        let suffix = (windowSyncBindAll && !selectedSyncHostIP.isEmpty) ? "（已自动填入 \(host)）" : ""
+        showSyncHint("已复制 Windows / macOS 控制端同步命令\(suffix)")
     }
 
     private func showSyncHint(_ text: String, isError: Bool = false) {
@@ -783,6 +978,49 @@ struct ControlledPanel: View {
                     .background(Capsule().fill(Color.primary.opacity(0.06)))
             }
 
+            // P1-2：无头 Mac mini 专属「零秒高清就绪」引导卡片
+            if model.isHeadlessHost {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Image(systemName: "bolt.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.tint)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("无头 Mac 推荐 · 零秒高清就绪")
+                                .font(.headline)
+                            Text("未检测到物理显示器。开启待机常驻高清屏后，Windows / 平板连入第 0 秒即高清显示、不闪屏不丢声，且不阻止系统休眠。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        if let warmSummary = model.keepWarmSummaryText {
+                            VStack(alignment: .trailing, spacing: 4) {
+                                Label("已开启待机常驻", systemImage: "checkmark.circle.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.green)
+                                Text(verbatim: warmSummary)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            Button {
+                                model.enableHeadlessRecommendedKeepWarm()
+                            } label: {
+                                Label("一键开启 1080p 2x 常驻", systemImage: "sparkles")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(!model.autoVirtual)
+                        }
+                    }
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.08)))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor.opacity(0.22)))
+            }
+
             row("开机启动",
                 "待机时轻量常驻，内存占用约 20MB，并已声明禁用 App Nap 避免后台冻结。",
                 isOn: Binding(get: { model.launchAtLogin }, set: { model.toggleLaunchAtLogin($0) }))
@@ -795,6 +1033,12 @@ struct ControlledPanel: View {
             row("自动准备虚拟屏",
                 "远程开始时自动准备名为 \"UUyc Companion\" 的虚拟屏，支持平滑原地变焦；远程结束时按宽限期复用或自动移除。",
                 isOn: Binding(get: { model.autoVirtual }, set: { model.toggleAutoVirtual($0) }))
+
+            Divider()
+
+            row("菜单栏显示当前紧凑规格（如 1080p 2x）",
+                "默认关闭以保持菜单栏极简；开启后在状态栏图标旁以紧凑等宽字体显示当前生效的逻辑规格与 1x/2x 倍率。",
+                isOn: Binding(get: { model.showCompactSpecInMenuBar }, set: { model.toggleShowCompactSpecInMenuBar($0) }))
 
             Divider()
 
@@ -831,10 +1075,39 @@ struct ControlledPanel: View {
                 .disabled(!model.autoVirtual)
             }
 
-            row("持续未读到控制端名时回退最近一次规格",
-                "若休眠唤醒后 UU 主界面长时间未显示设备名，在补试后仍无法识别时临时回退最近使用过的虚拟屏规格。",
+            row("持续未读到控制端名时启用安全兜底",
+                "若休眠唤醒后 UU 主界面长时间未显示设备名，在补试后仍无法识别时自动切换至下方指定桌面高清规格（避免误套用上次的竖屏手机规格）。",
                 isOn: Binding(get: { model.fallbackToLastOnUnknown }, set: { model.toggleFallbackToLastOnUnknown($0) }),
                 enabled: model.autoVirtual)
+
+            if model.fallbackToLastOnUnknown {
+                HStack(alignment: .center, spacing: 12) {
+                    Text("未识别设备默认兜底规格")
+                        .font(.callout)
+                        .foregroundStyle(model.autoVirtual ? .primary : .secondary)
+                    Spacer(minLength: 8)
+                    Picker("", selection: Binding(
+                        get: { model.unknownFallbackSelection },
+                        set: { model.setUnknownFallbackSelection($0) }
+                    )) {
+                        ForEach(VirtualDisplaySpec.builtInDesktopSpecs) { spec in
+                            Text(spec == VirtualDisplaySpec.recommended1080p2x
+                                 ? "\(spec.title)（推荐）"
+                                 : spec.title)
+                                .tag("spec:\(spec.id)")
+                        }
+                        if model.unknownFallbackSelection == "custom-spec" {
+                            Text("自定义兜底规格").tag("custom-spec")
+                        }
+                        Divider()
+                        Text("沿用全局最近一次规格（兼容旧行为）").tag("last-used")
+                    }
+                    .labelsHidden()
+                    .frame(width: 240)
+                    .disabled(!model.autoVirtual)
+                }
+                .padding(.leading, 12)
+            }
 
             // MacBook 内建屏隐私暗屏（无头机自动隐藏）
             if model.supportsBuiltInControls {
@@ -847,35 +1120,67 @@ struct ControlledPanel: View {
 
             Divider()
 
-            row(model.supportsBuiltInControls ? "远程时关闭外接物理屏（默认保护内建屏）" : "远程时关闭除虚拟屏之外的所有屏幕",
-                model.supportsBuiltInControls
-                    ? "远程期间软关闭外接物理显示器，默认自动跳过 MacBook 内建屏以防止 Apple Silicon 不可软恢复黑屏；远程结束自动恢复。"
-                    : "若不想手工选择虚拟屏，或希望远程时所有窗口与 Dock 只停留在虚拟屏中，请打开此功能；远程结束时自动恢复。",
-                isOn: Binding(get: { model.disablePhysical }, set: { model.toggleDisablePhysical($0) }),
-                enabled: model.autoVirtual)
-
-            if model.supportsBuiltInControls && model.disablePhysical {
+            // P1-2：无头 Mac 且无物理显示器时，折叠弱化无效物理屏关闭项以降低视觉噪音（仍保留配置可读/可展开）
+            if model.isHeadlessHost && !model.hostProfile.hasAnyRealPhysical {
                 VStack(alignment: .leading, spacing: 8) {
-                    row("高阶：允许软关闭内建屏（不推荐）",
-                        "开启后会连同 MacBook 内建屏一并调用底层禁用接口。",
-                        isOn: Binding(get: { model.allowDisableBuiltIn }, set: { model.toggleAllowDisableBuiltIn($0) }),
-                        enabled: model.autoVirtual)
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        Text("警告：Apple Silicon（尤其基础款 M3 MacBook）软关内建屏可能导致 CGError=1001 无法软恢复，需合盖等待 2–3 秒再开盖或重启 Mac。强烈建议保持关闭并改用上方「隐私暗屏」。")
+                    HStack(spacing: 8) {
+                        Image(systemName: "display.trianglebadge.exclamationmark")
+                            .foregroundStyle(.secondary)
+                        Text("远程时关闭外接物理屏")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: "· 当前未检测到物理显示器，无需开启（已存状态：\(model.disablePhysical ? "开" : "关")）")
                             .font(.caption)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        Button(model.showHeadlessPhysicalOption ? "收起" : "展开") {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                model.showHeadlessPhysicalOption.toggle()
+                            }
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
                     }
-                    .padding(10)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+                    if model.showHeadlessPhysicalOption {
+                        row("远程时关闭除虚拟屏之外的所有屏幕",
+                            "当前无物理显示器，开启或关闭均不影响纯虚拟屏会话；若后续接入物理显示器可在此调整。",
+                            isOn: Binding(get: { model.disablePhysical }, set: { model.toggleDisablePhysical($0) }),
+                            enabled: model.autoVirtual)
+                            .padding(.leading, 12)
+                    }
                 }
-                .padding(.leading, 12)
+            } else {
+                row(model.supportsBuiltInControls ? "远程时关闭外接物理屏（默认保护内建屏）" : "远程时关闭除虚拟屏之外的所有屏幕",
+                    model.supportsBuiltInControls
+                        ? "远程期间软关闭外接物理显示器，默认自动跳过 MacBook 内建屏以防止 Apple Silicon 不可软恢复黑屏；远程结束自动恢复。"
+                        : "若不想手工选择虚拟屏，或希望远程时所有窗口与 Dock 只停留在虚拟屏中，请打开此功能；远程结束时自动恢复。",
+                    isOn: Binding(get: { model.disablePhysical }, set: { model.toggleDisablePhysical($0) }),
+                    enabled: model.autoVirtual)
+
+                if model.supportsBuiltInControls && model.disablePhysical {
+                    VStack(alignment: .leading, spacing: 8) {
+                        row("高阶：允许软关闭内建屏（不推荐）",
+                            "开启后会连同 MacBook 内建屏一并调用底层禁用接口。",
+                            isOn: Binding(get: { model.allowDisableBuiltIn }, set: { model.toggleAllowDisableBuiltIn($0) }),
+                            enabled: model.autoVirtual)
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                            Text("警告：Apple Silicon（尤其基础款 M3 MacBook）软关内建屏可能导致 CGError=1001 无法软恢复，需合盖等待 2–3 秒再开盖或重启 Mac。强烈建议保持关闭并改用上方「隐私暗屏」。")
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+                    }
+                    .padding(.leading, 12)
+                }
             }
 
             Divider()
 
-            // 待机预热 keepWarm
+            // 待机预热 keepWarm（支持内置高清规格与已有设备）
             HStack(alignment: .top, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("空闲时保持虚拟屏就绪（防切屏丢声）")
@@ -883,28 +1188,41 @@ struct ControlledPanel: View {
                         .foregroundStyle(model.autoVirtual ? .primary : .secondary)
                     Text(model.supportsBuiltInControls || model.hostProfile.hasAnyRealPhysical
                          ? "主要面向无显示器的无头 Mac mini；在带物理屏的 Mac 上开启时，待机期间不会抢占主屏，仅在远控连入后切为主屏。"
-                         : "未在远控时保留一块虚拟屏，避免无显示器 Mac mini 切屏瞬间桌面乱飞或音频输出丢失；待机期间不阻止屏幕休眠。")
+                         : "未在远控时保留一块高清虚拟屏，让无显示器 Mac mini 连入第 0 秒即高清且音频不中断；待机期间不阻止系统休眠。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 12)
                 Picker("", selection: Binding(
-                    get: { model.keepWarmDevice },
-                    set: { model.setKeepWarmDevice($0) }
+                    get: { model.keepWarmSelection },
+                    set: { model.setKeepWarmSelection($0) }
                 )) {
                     Text("关闭").tag("")
-                    ForEach(model.keepWarmCandidates, id: \.name) { dev in
-                        Text("\(dev.name) · \(dev.displaySummary)").tag(dev.name)
+                    Divider()
+                    ForEach(VirtualDisplaySpec.builtInDesktopSpecs) { spec in
+                        Text(spec == VirtualDisplaySpec.recommended1080p2x
+                             ? "内置：\(spec.title)（推荐）"
+                             : "内置：\(spec.title)")
+                            .tag("spec:\(spec.id)")
+                    }
+                    if model.keepWarmSelection == "custom-spec" {
+                        Text("内置：自定义常驻规格").tag("custom-spec")
+                    }
+                    if !model.keepWarmCandidates.isEmpty {
+                        Divider()
+                        ForEach(model.keepWarmCandidates, id: \.name) { dev in
+                            Text("设备：\(dev.name) · \(dev.displaySummary)").tag("dev:\(dev.name)")
+                        }
                     }
                     if !model.keepWarmDevice.isEmpty
                         && !model.keepWarmCandidates.contains(where: { $0.name == model.keepWarmDevice }) {
-                        Text("\(model.keepWarmDevice)（分辨率待完善）").tag(model.keepWarmDevice)
+                        Text("设备：\(model.keepWarmDevice)（分辨率待完善）").tag("dev:\(model.keepWarmDevice)")
                     }
                 }
                 .labelsHidden()
-                .frame(width: 210)
-                .disabled(!model.autoVirtual || (model.keepWarmCandidates.isEmpty && model.keepWarmDevice.isEmpty))
+                .frame(width: 240)
+                .disabled(!model.autoVirtual)
             }
 
             Divider()
@@ -937,6 +1255,47 @@ struct ControlledPanel: View {
                         .foregroundStyle(model.windowSyncRunning ? .green : (model.windowSyncError != nil ? .orange : .secondary))
                     }
 
+                    if model.windowSyncBindAll {
+                        HStack(alignment: .center, spacing: 8) {
+                            Text("本机连接地址")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            if !model.detectedHostAddresses.isEmpty {
+                                Picker("", selection: $model.selectedSyncHostIP) {
+                                    ForEach(model.detectedHostAddresses) { addr in
+                                        Text(addr.displayLabel).tag(addr.ip)
+                                    }
+                                }
+                                .labelsHidden()
+                                .controlSize(.small)
+                                .frame(width: 260)
+                            } else {
+                                Text("未探测到活跃局域网 / Tailscale IPv4（复制命令将保留占位符）")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button {
+                                model.refreshDetectedHostAddresses()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("重新探测本机局域网与 Tailscale IPv4 地址")
+                            Spacer(minLength: 4)
+                        }
+                    }
+
+                    if let syncSummary = model.lastWindowSyncSummary {
+                        Label(syncSummary, systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.blue)
+                    } else if model.windowSyncRunning {
+                        Text("尚未收到控制端同步请求 · 复制下方命令并在 Windows / macOS 控制端执行即可自动同步")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Text("安全提示：HTTP 协议以明文携带 Bearer Token，仅限可信局域网或 Tailscale 私网使用，切勿映射至公网。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -952,7 +1311,7 @@ struct ControlledPanel: View {
                     HStack(spacing: 8) {
                         Button("复制 Token") { model.copyWindowSyncToken() }
                         Button("重置 Token") { model.resetWindowSyncToken() }
-                        Button("复制客户端同步命令") { model.copyClientSyncCommand() }
+                        Button("复制即用同步命令") { model.copyClientSyncCommand() }
                         Spacer()
                     }
                     .controlSize(.small)
@@ -1363,20 +1722,32 @@ final class SettingsWindowController {
     /// 调试：离屏渲染设置窗口各状态为 PNG（使用脱敏示例数据，不读取/修改用户真实配置）
     static func render(to dir: URL) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let cases: [(String, SettingsPane?, Bool, Bool, Bool)] = [
-            ("collapsed-physical-off", nil, false, false, false),
-            ("collapsed-physical-on", nil, true, true, false),
-            ("controller", .controller, false, true, false),
-            ("controlled", .controlled, true, true, false),
-            ("fallback", .fallback, true, true, true),
+        let cases: [(String, SettingsPane?, Bool, Bool, Bool, Bool)] = [
+            ("collapsed-physical-off", nil, false, false, false, false),
+            ("collapsed-physical-on", nil, true, true, false, false),
+            ("controller", .controller, false, true, false, false),
+            ("controlled", .controlled, true, true, false, false),
+            ("controlled-headless", .controlled, false, false, false, true),
+            ("fallback", .fallback, true, true, true, false),
         ]
-        for (name, pane, physical, dimBuiltIn, watchdog) in cases {
+        for (name, pane, physical, dimBuiltIn, watchdog, headlessSample) in cases {
             let model = SettingsModel(forRenderSample: true)
             model.autoVirtual = true
             model.disablePhysical = physical
             model.dimBuiltInDisplay = dimBuiltIn
             model.watchdogEnabled = watchdog
             model.watchdogRunning = watchdog
+            if headlessSample {
+                model.hostProfile = HostDisplayProfile(
+                    formFactor: .headless,
+                    builtInIDs: [],
+                    externalPhysicalIDs: [],
+                    headlessPlaceholderIDs: [11],
+                    virtualIDs: [],
+                    hasLaptopHardware: false
+                )
+                model.keepWarmSelection = ""
+            }
             model.expanded = pane
             let dark = ProcessInfo.processInfo.environment["UUDISPLAY_RENDER_DARK"] == "1"
             let root = SettingsView(model: model, forRender: true)

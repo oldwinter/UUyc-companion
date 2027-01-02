@@ -58,7 +58,14 @@ enum WindowSyncClient {
             case "--inset-bottom":
                 if i + 1 < args.count { opts.insetBottomPx = max(0, Int(args[i + 1]) ?? 0); i += 2 } else { i += 1 }
             case "--titlebar-pt":
-                if i + 1 < args.count { opts.titleBarPoints = max(0, CGFloat(Double(args[i + 1]) ?? 28)); i += 2 } else { i += 1 }
+                if i + 1 < args.count {
+                    if let parsed = Double(args[i + 1]), parsed.isFinite {
+                        opts.titleBarPoints = min(500, max(0, CGFloat(parsed)))
+                    }
+                    i += 2
+                } else {
+                    i += 1
+                }
             case "--save":
                 opts.save = true; i += 1
             case "--watch":
@@ -92,7 +99,12 @@ enum WindowSyncClient {
         insetTopPx: Int,
         insetBottomPx: Int
     ) -> ComputedWindowPixels? {
-        let effScale = max(1.0, scale)
+        guard scale.isFinite, titleBarPoints.isFinite, titleBarPoints >= 0, titleBarPoints <= 500,
+              windowBounds.width.isFinite, windowBounds.height.isFinite,
+              windowBounds.width > 0, windowBounds.height > 0 else {
+            return nil
+        }
+        let effScale = min(8.0, max(1.0, scale))
         // 若窗口占满整个屏幕（全屏模式），不再扣除标准窗口标题栏
         let isFullscreen: Bool
         if let sb = screenBounds {
@@ -102,7 +114,7 @@ enum WindowSyncClient {
         }
         let deductedTitlePx = isFullscreen ? 0 : Int((titleBarPoints * CGFloat(effScale)).rounded())
         let rawW = Int((windowBounds.width * CGFloat(effScale)).rounded())
-        let rawH = Int((windowBounds.height * CGFloat(effScale)).rounded()) - deductedTitlePx - insetTopPx - insetBottomPx
+        let rawH = Int((windowBounds.height * CGFloat(effScale)).rounded()) - deductedTitlePx - max(0, insetTopPx) - max(0, insetBottomPx)
         let alignedW = rawW & ~1
         let alignedH = rawH & ~1
         guard DeviceConfig.validSize.contains(alignedW), DeviceConfig.validSize.contains(alignedH) else {
@@ -130,10 +142,11 @@ enum WindowSyncClient {
         let displays = PhysicalDisplays.onlineDisplays()
         let matchedID = displays.first { CGDisplayBounds($0).contains(center) } ?? CGMainDisplayID()
         let bounds = CGDisplayBounds(matchedID)
-        var scale = 2.0
+        // CLI --watch 进程无 AppKit RunLoop，优先信任实时 CoreGraphics 显示模式像素比，避免 NSScreen.screens 缓存失真
         if let mode = CGDisplayCopyDisplayMode(matchedID), mode.width > 0 {
-            scale = Double(mode.pixelWidth) / Double(mode.width)
+            return (bounds, Double(mode.pixelWidth) / Double(mode.width))
         }
+        var scale = 2.0
         for screen in NSScreen.screens {
             if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
                CGDirectDisplayID(num.uint32Value) == matchedID {
@@ -144,9 +157,10 @@ enum WindowSyncClient {
         return (bounds, scale)
     }
 
-    private static func resolveToken(opts: WindowSyncClientOptions) -> String? {
+    static func resolveToken(opts: WindowSyncClientOptions) -> String? {
         if let file = opts.tokenFile {
-            if let raw = try? String(contentsOfFile: file, encoding: .utf8) {
+            let expanded = (file as NSString).expandingTildeInPath
+            if let raw = try? String(contentsOfFile: expanded, encoding: .utf8) {
                 let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty { return trimmed }
             }
@@ -159,13 +173,19 @@ enum WindowSyncClient {
         return nil
     }
 
-    private static func endpointURL(base: String) -> URL? {
-        let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasSuffix("/v1/fit-window") {
-            return URL(string: trimmed)
+    static func endpointURL(base: String) -> URL? {
+        var cleaned = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasSuffix("/") {
+            cleaned.removeLast()
         }
-        let cleaned = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
-        return URL(string: "\(cleaned)/v1/fit-window")
+        let full = cleaned.hasSuffix("/v1/fit-window") ? cleaned : "\(cleaned)/v1/fit-window"
+        guard let comps = URLComponents(string: full),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host, !host.isEmpty else {
+            return nil
+        }
+        return comps.url
     }
 
     private struct FitResponseStatusEnvelope: Decodable {
@@ -205,6 +225,15 @@ enum WindowSyncClient {
         }
     }
 
+    /// 直连局域网 / Tailscale 专用会话：禁用系统 HTTP 代理，防止明文 Bearer Token 经本机代理泄露或被代理拦截
+    private static let directSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
+
     static func sendFit(
         url: URL,
         token: String,
@@ -212,16 +241,19 @@ enum WindowSyncClient {
         requestTimeout: TimeInterval = 5.0,
         waitTimeout: TimeInterval = 6.0
     ) -> (ok: Bool, statusCode: Int, message: String) {
+        guard let bodyData = try? JSONEncoder().encode(payload) else {
+            return (false, 0, "failed to encode payload")
+        }
         var req = URLRequest(url: url, timeoutInterval: max(0.1, requestTimeout))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.httpBody = try? JSONEncoder().encode(payload)
+        req.httpBody = bodyData
 
         let sema = DispatchSemaphore(value: 0)
         let state = SendFitState()
 
-        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+        let task = directSession.dataTask(with: req) { data, resp, err in
             defer { sema.signal() }
             let computed: (ok: Bool, statusCode: Int, message: String)
             if let err {
@@ -283,9 +315,11 @@ enum WindowSyncClient {
             )
         }
 
+        let resolvedDevice = opts.device ?? Host.current().localizedName
+
         func report(_ px: ComputedWindowPixels) -> Bool {
             let payload = FitWindowRequest(
-                device: opts.device ?? Host.current().localizedName,
+                device: resolvedDevice,
                 width: px.width,
                 height: px.height,
                 scale: px.scale,
@@ -313,23 +347,25 @@ enum WindowSyncClient {
         print("👀 正在监听本机 UURemote 窗口大小变化（停稳 \(Int(opts.debounceSeconds * 1000))ms 自动上报，Ctrl+C 退出）…")
         var lastSent: ComputedWindowPixels?
         var pending: ComputedWindowPixels?
-        var pendingSince = Date.distantPast
+        var pendingSince: TimeInterval = 0
 
         while true {
             autoreleasepool {
-                let now = Date()
+                let now = ProcessInfo.processInfo.systemUptime
                 if let px = captureCurrent() {
                     if px != pending {
                         pending = px
                         pendingSince = now
-                    } else if px != lastSent, now.timeIntervalSince(pendingSince) >= opts.debounceSeconds {
+                    } else if px != lastSent, (now - pendingSince) >= opts.debounceSeconds {
                         if report(px) {
                             lastSent = px
                         } else {
-                            // 失败后延迟重试，避免刷屏
-                            pendingSince = now.addingTimeInterval(1.5)
+                            // 必须基于调用返回后的单调时钟计算退避，避免 5s 超时后立即 0 退避重试风暴
+                            pendingSince = ProcessInfo.processInfo.systemUptime + 1.5
                         }
                     }
+                } else {
+                    pending = nil
                 }
             }
             Thread.sleep(forTimeInterval: 0.2)

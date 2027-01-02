@@ -5,13 +5,8 @@ import Foundation
 import IOKit.pwr_mgt
 
 enum UUPowerAssertion {
-    /// UURemoteServer 正在推流/被控时系统会持有 PreventUserIdleDisplaySleep 断言
-    static func uuServerHasDisplayAssertion() -> Bool {
-        var raw: Unmanaged<CFDictionary>?
-        guard IOPMCopyAssertionsByProcess(&raw) == kIOReturnSuccess,
-              let dict = raw?.takeRetainedValue() as? [AnyHashable: Any] else {
-            return false
-        }
+    /// 纯字典解析（便于单元测试，无需触碰真实 IOKit）
+    static func hasUUDisplayAssertion(in dict: [AnyHashable: Any]) -> Bool {
         for value in dict.values {
             guard let list = value as? [[String: Any]] else { continue }
             for item in list {
@@ -26,62 +21,53 @@ enum UUPowerAssertion {
         }
         return false
     }
+
+    /// UURemoteServer 正在推流/被控时系统会持有 PreventUserIdleDisplaySleep 断言
+    static func uuServerHasDisplayAssertion() -> Bool {
+        var raw: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&raw) == kIOReturnSuccess,
+              let dict = raw?.takeRetainedValue() as? [AnyHashable: Any] else {
+            return false
+        }
+        return hasUUDisplayAssertion(in: dict)
+    }
+}
+
+protocol SleepGuarding: AnyObject {
+    func beginSession()
+    func beginClosing()
+    func end()
 }
 
 /// 远控会话期间的防屏幕休眠守护（限时断言 + DispatchSourceTimer 平滑续期，不受菜单栏 RunLoop 模式冻结影响）
-final class DisplaySleepGuard {
+final class DisplaySleepGuard: SleepGuarding {
+    private enum Mode { case idle, session, closing }
+
     private var assertionID: IOPMAssertionID = IOPMAssertionID(0)
     private var renewTimer: DispatchSourceTimer?
+    private var mode: Mode = .idle
+    private var generation: UInt64 = 0
     private let queue = DispatchQueue(label: "uudisplay.sleep-guard")
     private let lock = NSLock()
+    private let renewInterval: TimeInterval
+    private let createAssertion: (CFTimeInterval, String) -> IOPMAssertionID?
+    private let releaseAssertion: (IOPMAssertionID) -> Void
+
+    init(
+        renewInterval: TimeInterval = 20,
+        createAssertion: @escaping (CFTimeInterval, String) -> IOPMAssertionID? = DisplaySleepGuard.liveCreateAssertion,
+        releaseAssertion: @escaping (IOPMAssertionID) -> Void = DisplaySleepGuard.liveReleaseAssertion
+    ) {
+        self.renewInterval = max(0.01, renewInterval)
+        self.createAssertion = createAssertion
+        self.releaseAssertion = releaseAssertion
+    }
 
     deinit {
         end()
     }
 
-    func beginSession() {
-        lock.lock()
-        let alreadyActive = assertionID != IOPMAssertionID(0) && renewTimer != nil
-        lock.unlock()
-        if alreadyActive { return }
-
-        acquire(timeout: 45, reason: "UUyc companion active remote display session")
-        lock.lock()
-        renewTimer?.cancel()
-        let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + 20, repeating: 20, leeway: .seconds(1))
-        t.setEventHandler { [weak self] in
-            self?.acquire(timeout: 45, reason: "UUyc companion active remote display session")
-        }
-        renewTimer = t
-        lock.unlock()
-        t.resume()
-    }
-
-    /// 断开阶段：停止续期，换为 30 秒不续期的收尾保护断言
-    func beginClosing() {
-        lock.lock()
-        let t = renewTimer
-        renewTimer = nil
-        lock.unlock()
-        t?.cancel()
-        acquire(timeout: 30, reason: "UUyc companion display teardown handoff")
-    }
-
-    func end() {
-        lock.lock()
-        let t = renewTimer
-        renewTimer = nil
-        let old = assertionID
-        assertionID = IOPMAssertionID(0)
-        lock.unlock()
-        t?.cancel()
-        if old != IOPMAssertionID(0) {
-            IOPMAssertionRelease(old)
-        }
-    }
-
-    private func acquire(timeout: CFTimeInterval, reason: String) {
+    static func liveCreateAssertion(timeout: CFTimeInterval, reason: String) -> IOPMAssertionID? {
         var nextID: IOPMAssertionID = IOPMAssertionID(0)
         let rc = IOPMAssertionCreateWithDescription(
             kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
@@ -91,13 +77,87 @@ final class DisplaySleepGuard {
             kIOPMAssertionTimeoutActionRelease as CFString,
             &nextID
         )
-        guard rc == kIOReturnSuccess else { return }
+        return (rc == kIOReturnSuccess && nextID != IOPMAssertionID(0)) ? nextID : nil
+    }
+
+    static func liveReleaseAssertion(_ id: IOPMAssertionID) {
+        if id != IOPMAssertionID(0) {
+            IOPMAssertionRelease(id)
+        }
+    }
+
+    func beginSession() {
         lock.lock()
+        if mode == .session && renewTimer != nil {
+            lock.unlock()
+            return
+        }
+        generation &+= 1
+        let gen = generation
+        mode = .session
+        let oldTimer = renewTimer
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        let intervalMs = max(10, Int((renewInterval * 1000).rounded()))
+        t.schedule(
+            deadline: .now() + .milliseconds(intervalMs),
+            repeating: .milliseconds(intervalMs),
+            leeway: .milliseconds(min(1000, intervalMs / 2))
+        )
+        t.setEventHandler { [weak self] in
+            self?.acquire(timeout: 45, reason: "UUyc companion active remote display session", expectedGeneration: gen)
+        }
+        renewTimer = t
+        lock.unlock()
+
+        oldTimer?.cancel()
+        t.resume()
+        acquire(timeout: 45, reason: "UUyc companion active remote display session", expectedGeneration: gen)
+    }
+
+    /// 断开阶段：停止续期，换为 30 秒不续期的收尾保护断言
+    func beginClosing() {
+        lock.lock()
+        generation &+= 1
+        let gen = generation
+        mode = .closing
+        let t = renewTimer
+        renewTimer = nil
+        lock.unlock()
+
+        t?.cancel()
+        acquire(timeout: 30, reason: "UUyc companion display teardown handoff", expectedGeneration: gen)
+    }
+
+    func end() {
+        lock.lock()
+        generation &+= 1
+        mode = .idle
+        let t = renewTimer
+        renewTimer = nil
+        let old = assertionID
+        assertionID = IOPMAssertionID(0)
+        lock.unlock()
+
+        t?.cancel()
+        if old != IOPMAssertionID(0) {
+            releaseAssertion(old)
+        }
+    }
+
+    private func acquire(timeout: CFTimeInterval, reason: String, expectedGeneration: UInt64) {
+        guard let nextID = createAssertion(timeout, reason), nextID != IOPMAssertionID(0) else { return }
+        lock.lock()
+        // 若在创建断言期间外部调用了 end()/beginClosing()/新一轮 beginSession()，立即释放过期断言避免 45s 泄漏
+        if generation != expectedGeneration || mode == .idle {
+            lock.unlock()
+            releaseAssertion(nextID)
+            return
+        }
         let old = assertionID
         assertionID = nextID
         lock.unlock()
         if old != IOPMAssertionID(0) {
-            IOPMAssertionRelease(old)
+            releaseAssertion(old)
         }
     }
 }

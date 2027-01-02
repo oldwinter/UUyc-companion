@@ -13,13 +13,18 @@ final class UUMonitor {
     var currentController: String? { session.controller }
 
     private var timer: Timer?
-    private var session = UUConnectionState()
+    private var session: UUConnectionState
+    private let disconnectDebounce: TimeInterval
     private let readerQueue = DispatchQueue(label: "uudisplay.controller-reader", qos: .utility)
     private var readInFlight = false
+    private var forceNextAXRead = false
     private var controllers: [String]?
     private var controllersReadAt = Date.distantPast
     private var lastOverlay = false
+    /// stop() 代际：丢弃停止前派发的在途 AX 回调并释放 readInFlight
     private var generation: UInt64 = 0
+    /// 会话/覆盖窗口掉线代际：丢弃在 overlay 消失或 disconnected 之前启动的在途 AX 快照，杜绝幽灵重连
+    private var axReadGeneration: UInt64 = 0
 
     private let trusted: () -> Bool
     private let readControllers: () -> [String]?
@@ -39,7 +44,8 @@ final class UUMonitor {
          cacheTTL: TimeInterval = 3.5,
          staleReadLimit: TimeInterval = 2.5,
          idleAXInterval: TimeInterval = 5.0,
-         stableAXInterval: TimeInterval = 5.0) {
+         stableAXInterval: TimeInterval = 5.0,
+         disconnectDebounce: TimeInterval = 1.5) {
         self.trusted = trusted
         self.readControllers = readControllers
         self.hasOverlay = hasOverlay
@@ -49,6 +55,8 @@ final class UUMonitor {
         self.staleReadLimit = staleReadLimit
         self.idleAXInterval = idleAXInterval
         self.stableAXInterval = stableAXInterval
+        self.disconnectDebounce = disconnectDebounce
+        self.session = UUConnectionState(debounce: disconnectDebounce)
     }
 
     static func overlayPresent() -> Bool {
@@ -67,17 +75,21 @@ final class UUMonitor {
 
     func stop() {
         generation &+= 1
+        axReadGeneration &+= 1
         timer?.invalidate()
         timer = nil
+        connected = false
+        session = UUConnectionState(debounce: disconnectDebounce)
         controllers = nil
         controllersReadAt = .distantPast
         lastOverlay = false
         readInFlight = false
+        forceNextAXRead = false
     }
 
-    /// 唤醒后立即刷新一次，跳过空闲节流周期
+    /// 唤醒后立即刷新一次，跳过空闲节流周期（不清空仍在有效缓存期内的纯 AX 控制端，避免唤醒瞬间误断线）
     func poke() {
-        controllersReadAt = .distantPast
+        forceNextAXRead = true
         if timer != nil {
             tick()
         }
@@ -103,6 +115,7 @@ final class UUMonitor {
         }
 
         if overlayJustDropped {
+            axReadGeneration &+= 1
             controllers = nil
             controllersReadAt = .distantPast
         }
@@ -125,9 +138,10 @@ final class UUMonitor {
         // AX 调用可能阻塞；后台串行读取且不堆积任务。
         guard !readInFlight else { return }
 
+        let forced = forceNextAXRead
         let sinceLastRead = now.timeIntervalSince(controllersReadAt)
         let shouldReadAX: Bool
-        if overlayJustAppeared || overlayJustDropped {
+        if forced || overlayJustAppeared || overlayJustDropped {
             shouldReadAX = true
         } else if !connected && !overlayNow {
             // 档位 1：空闲待机，降低后台 AX 轮询频率
@@ -141,23 +155,26 @@ final class UUMonitor {
         }
         guard shouldReadAX else { return }
 
+        forceNextAXRead = false
         readInFlight = true
         let gen = generation
-        let started = Date()
+        let axGen = axReadGeneration
+        let startedUptime = ProcessInfo.processInfo.systemUptime
         let read = readControllers
         readerQueue.async { [weak self] in
             let result = read()
-            let elapsed = Date().timeIntervalSince(started)
+            let elapsed = max(0, ProcessInfo.processInfo.systemUptime - startedUptime)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == gen else { return }
                 self.readInFlight = false
-                // 丢弃延迟过久的界面快照，避免断线后旧快照误触发重连。
-                guard elapsed <= self.staleReadLimit else { return }
+                // 丢弃延迟过久或在覆盖窗口消失/断线前启动的旧界面快照，彻底杜绝断线后幽灵重连
+                guard elapsed <= self.staleReadLimit, self.axReadGeneration == axGen else { return }
                 let currentOverlay = self.hasOverlay()
                 self.controllers = result
                 self.controllersReadAt = Date()
-                self.onControllersUpdate?(result)
+                // 先更新 session 与 connected 状态，再通知 onControllersUpdate，避免收到 [] 时回调读取到过期 currentController
                 self.apply(overlay: currentOverlay, controllers: result)
+                self.onControllersUpdate?(result)
             }
         }
     }
@@ -173,6 +190,7 @@ final class UUMonitor {
             onConnect?()
         case .disconnected:
             connected = false
+            axReadGeneration &+= 1
             Log.info("检测到 UU 断开")
             onDisconnect?()
         case nil:

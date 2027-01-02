@@ -75,7 +75,7 @@ final class TourController {
         let done = {
             guard !called else { return }
             called = true
-            ConfigStore.shared.config.tourShown = true
+            _ = ConfigStore.shared.update { $0.tourShown = true }
             onDone?()
         }
         window.present(

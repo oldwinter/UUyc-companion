@@ -469,6 +469,13 @@ struct PortableProfile: Codable, Equatable {
                 dedupedDevices.append(dev)
             }
         }
+        if dedupedDevices.count > AppConfig.maxTrackedDevices {
+            throw PortableProfileError.deviceLimitExceeded(
+                section: "devices",
+                count: dedupedDevices.count,
+                max: AppConfig.maxTrackedDevices
+            )
+        }
 
         // 2. 按设备记忆校验：先对全部原始条目做完整前置校验（device、slotName 合法性/长度/纯控制符、键碰撞、设备上限），
         //    绝不因尺寸无效而跳过 slotName 校验！
@@ -510,10 +517,21 @@ struct PortableProfile: Codable, Equatable {
                 validatedSlot = nil
             }
 
-            if choice.mode == .noAdjust || choice.hasValidSize {
+            if choice.mode == .noAdjust {
                 var cleanChoice = choice
+                cleanChoice.width = 0
+                cleanChoice.height = 0
+                cleanChoice.slotName = nil
+                cleanChoice.label = AppConfig.cleanDisplayLabel(choice.label, fallback: "本机屏幕（不调整）")
+                cleanRemembered[key] = cleanChoice
+            } else if choice.hasValidSize {
+                var cleanChoice = choice
+                if cleanChoice.hiDPI {
+                    cleanChoice.width = cleanChoice.width & ~1
+                    cleanChoice.height = cleanChoice.height & ~1
+                }
                 cleanChoice.slotName = validatedSlot
-                cleanChoice.label = AppConfig.cleanDisplayLabel(choice.label, fallback: choice.mode == .noAdjust ? "本机屏幕（不调整）" : "窗口适配")
+                cleanChoice.label = AppConfig.cleanDisplayLabel(choice.label, fallback: "窗口适配")
                 cleanRemembered[key] = cleanChoice
             }
         }
@@ -586,18 +604,19 @@ struct PortableProfile: Codable, Equatable {
             )
         }
 
-        // 4. 快捷规格按标题去重并校验合法尺寸
+        // 4. 快捷规格按清洗后标题去重、校验合法尺寸并对齐 HiDPI 偶数像素
         var cleanQuickSpecs: [CustomQuickSpec] = []
         var quickIndex: [String: Int] = [:]
         for spec in customQuickSpecs {
-            let title = spec.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = AppConfig.normalizeKey(spec.title)
             guard !title.isEmpty,
                   DeviceConfig.validSize.contains(spec.width),
                   DeviceConfig.validSize.contains(spec.height) else { continue }
-            let normalized = CustomQuickSpec(title: title, width: spec.width, height: spec.height, hiDPI: spec.hiDPI)
+            let ep = spec.effectivePixels
+            let normalized = CustomQuickSpec(title: title, width: ep.width, height: ep.height, hiDPI: spec.hiDPI)
             if let idx = quickIndex[title] {
                 cleanQuickSpecs[idx] = normalized
-            } else {
+            } else if cleanQuickSpecs.count < AppConfig.maxTrackedDevices {
                 quickIndex[title] = cleanQuickSpecs.count
                 cleanQuickSpecs.append(normalized)
             }
@@ -726,6 +745,15 @@ struct AppConfig: Codable, Equatable {
                 updated.name = norm
             }
             return updated
+        }
+        // 同步规范化 keepWarmDevice（仅当唯一映射到已规范化设备名时改写，避免迁移后失配导致被清零）
+        if let warm = copy.keepWarmDevice {
+            let warmNorm = AppConfig.normalizeKey(warm)
+            if !warmNorm.isEmpty,
+               (rawDeviceNamesByNorm[warmNorm]?.count ?? 0) == 1,
+               rawDeviceNamesByNorm[warmNorm]?.contains(warm) == true {
+                copy.keepWarmDevice = warmNorm
+            }
         }
 
         // 2. lastUsedByDevice：合并规范化后相同的旧键（保留较新的 updatedAt），完整保留所有历史长名键
@@ -1103,7 +1131,9 @@ struct AppConfig: Codable, Equatable {
             effectiveSlot = nil
         }
 
-        guard DeviceConfig.validSize.contains(alignedW),
+        guard DeviceConfig.validSize.contains(width),
+              DeviceConfig.validSize.contains(height),
+              DeviceConfig.validSize.contains(alignedW),
               DeviceConfig.validSize.contains(alignedH) else {
             return WindowFitSaveOutcome(
                 ok: false, saved: false, device: targetDevice, slotName: effectiveSlot,
@@ -1320,7 +1350,8 @@ struct AppConfig: Codable, Equatable {
         )
     }
 
-    /// 仅覆盖设备与记忆类便携配置（先经 schemaVersion 校验与去重清洗），绝不改动本机硬件策略与服务开关
+    /// 仅覆盖设备与记忆类便携配置（先经 schemaVersion 校验与去重清洗），绝不改动本机硬件策略与服务开关；
+    /// 同步清理因导入而失效的 keepWarmDevice，确保不留悬空引用。
     mutating func applyPortableProfile(_ profile: PortableProfile) throws {
         let clean = try profile.sanitized()
         devices = clean.devices
@@ -1328,6 +1359,14 @@ struct AppConfig: Codable, Equatable {
         savedSlotsByDevice = clean.savedSlotsByDevice
         if !clean.customQuickSpecs.isEmpty {
             customQuickSpecs = clean.customQuickSpecs
+        }
+        if let warm = keepWarmDevice, !warm.isEmpty {
+            let stillValid = devices.contains {
+                $0.name == warm && $0.shouldApplyStaticResolution
+            }
+            if !stillValid {
+                keepWarmDevice = nil
+            }
         }
     }
 }
@@ -1463,6 +1502,8 @@ final class ConfigStore {
     private let lock = NSLock()
     private var _config: AppConfig
     private var _lastSaveError: String?
+    private var _loadError: String?
+    private var _corruptBackupURL: URL?
 
     var lastSaveError: String? {
         lock.lock()
@@ -1470,25 +1511,23 @@ final class ConfigStore {
         return _lastSaveError
     }
 
+    var loadError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _loadError
+    }
+
+    var corruptBackupURL: URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _corruptBackupURL
+    }
+
+    /// 只读快照访问：所有写入强制经由单锁原子 `update` / `updateIf` / `tryUpdate`，从类型层面杜绝非原子 RMW 竞争与静默丢错
     var config: AppConfig {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return _config
-        }
-        set {
-            lock.lock()
-            defer { lock.unlock() }
-            let previous = _config
-            do {
-                try saveLocked(newValue)
-                _config = newValue
-                _lastSaveError = nil
-            } catch {
-                _config = previous
-                _lastSaveError = error.localizedDescription
-            }
-        }
+        lock.lock()
+        defer { lock.unlock() }
+        return _config
     }
 
     /// 原子读改写更新（可抛出落盘失败错误）：
@@ -1498,6 +1537,7 @@ final class ConfigStore {
     func tryUpdate<T>(_ mutate: (inout AppConfig) throws -> T) throws -> T {
         lock.lock()
         defer { lock.unlock() }
+        _lastSaveError = nil
         let previous = _config
         var next = previous
         let result = try mutate(&next)
@@ -1520,6 +1560,7 @@ final class ConfigStore {
     func update(_ mutate: (inout AppConfig) -> Void) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        _lastSaveError = nil
         let previous = _config
         var next = previous
         mutate(&next)
@@ -1543,6 +1584,7 @@ final class ConfigStore {
     func updateIf(_ mutate: (inout AppConfig) -> Bool) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        _lastSaveError = nil
         let previous = _config
         var next = previous
         let ok = mutate(&next)
@@ -1562,13 +1604,44 @@ final class ConfigStore {
 
     var isConfigured: Bool { !config.devices.isEmpty }
 
+    private static func isNoSuchFileError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        if nsErr.domain == NSCocoaErrorDomain &&
+            (nsErr.code == NSFileNoSuchFileError || nsErr.code == NSFileReadNoSuchFileError) {
+            return true
+        }
+        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOENT)
+        }
+        return false
+    }
+
     init(url: URL = ConfigStore.dir.appendingPathComponent("config.json")) {
         self.url = url
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode(AppConfig.self, from: data) {
-            self._config = decoded.migratedLegacyKeys()
-        } else {
+        do {
+            let data = try Data(contentsOf: url)
+            do {
+                let decoded = try JSONDecoder().decode(AppConfig.self, from: data)
+                self._config = decoded.migratedLegacyKeys()
+            } catch {
+                // 配置文件损坏时绝不静默清空覆写：先备份为 config.json.corrupt.<ts> 再回退默认配置并记录 loadError
+                let ts = Int(Date().timeIntervalSince1970 * 1000)
+                let backup = url.deletingLastPathComponent()
+                    .appendingPathComponent("\(url.lastPathComponent).corrupt.\(ts)")
+                if (try? FileManager.default.copyItem(at: url, to: backup)) != nil {
+                    self._corruptBackupURL = backup
+                }
+                self._loadError = "配置文件解析失败（已备份至 \(backup.lastPathComponent)）：\(error.localizedDescription)"
+                self._config = AppConfig()
+            }
+        } catch where ConfigStore.isNoSuchFileError(error) {
+            self._config = AppConfig()
+        } catch {
+            self._loadError = "读取配置文件失败：\(error.localizedDescription)"
             self._config = AppConfig()
         }
     }

@@ -5,15 +5,39 @@ final class Coordinator {
     let monitor: UUMonitor
     let display: DisplayManager
     private let store: ConfigStore
+    private let isTrustedProvider: () -> Bool
+    private let hasUUMainWindowProvider: () -> Bool
+    private let showUUMainWindowHandler: () -> Void
+    private let physicalAvailableProvider: () -> Bool
+    private let hasBuiltInOnlineProvider: () -> Bool
+    private let wakeNotificationCenter: NotificationCenter
+    private let timeScale: Double
+    private let observeExternalChanges: Bool
 
     init(
         store: ConfigStore = .shared,
         display: DisplayManager = DisplayManager(),
-        monitor: UUMonitor = UUMonitor(isUURunning: { UUReader.app != nil })
+        monitor: UUMonitor = UUMonitor(isUURunning: { UUReader.app != nil }),
+        isTrusted: @escaping () -> Bool = { UUReader.isTrusted },
+        hasUUMainWindow: @escaping () -> Bool = { UUReader.hasMainWindow },
+        showUUMainWindow: @escaping () -> Void = { UUReader.showMainWindow() },
+        physicalAvailable: @escaping () -> Bool = { PhysicalDisplays.available },
+        hasBuiltInOnline: @escaping () -> Bool = { PhysicalDisplays.currentHostProfile().hasBuiltInOnline },
+        wakeNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        timeScale: Double = 1.0,
+        observeExternalChanges: Bool = true
     ) {
         self.store = store
         self.display = display
         self.monitor = monitor
+        self.isTrustedProvider = isTrusted
+        self.hasUUMainWindowProvider = hasUUMainWindow
+        self.showUUMainWindowHandler = showUUMainWindow
+        self.physicalAvailableProvider = physicalAvailable
+        self.hasBuiltInOnlineProvider = hasBuiltInOnline
+        self.wakeNotificationCenter = wakeNotificationCenter
+        self.timeScale = max(0.001, timeScale)
+        self.observeExternalChanges = observeExternalChanges
     }
 
     /// 状态变化时通知菜单栏刷新
@@ -30,12 +54,13 @@ final class Coordinator {
 
     private var uuWindowRetries = 0
     private var openingUUWindow = false
+    private var sessionEpoch: UInt64 = 0
     private var uuRetryWorkItem: DispatchWorkItem?
     private var unknownFallbackWorkItem: DispatchWorkItem?
     private var graceWorkItem: DispatchWorkItem?
-    private var swappedOrientation = false
     private var shuttingDown = false
     private var wakeObserver: NSObjectProtocol?
+    private var systemWakeObserver: NSObjectProtocol?
 
     /// 调试：模拟连入的控制端名称（不读 UU）
     var simulatedName: String?
@@ -45,7 +70,10 @@ final class Coordinator {
     deinit {
         cancelTimers()
         if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            wakeNotificationCenter.removeObserver(wakeObserver)
+        }
+        if let systemWakeObserver {
+            wakeNotificationCenter.removeObserver(systemWakeObserver)
         }
     }
 
@@ -60,23 +88,33 @@ final class Coordinator {
         display.onStateRefreshNeeded = { [weak self] in
             self?.onChange?()
         }
-        display.recoverIfNeeded()
+        display.recoverIfNeeded(observeExternalChanges: observeExternalChanges)
         monitor.onConnect = { [weak self] in self?.handleConnect() }
         monitor.onDisconnect = { [weak self] in self?.handleDisconnect() }
         monitor.onControllersUpdate = { [weak self] controllers in self?.handleControllersUpdate(controllers) }
         monitor.onTrustChange = { [weak self] _ in self?.onChange?() }
         monitor.start()
+        let handleWake: (Notification) -> Void = { [weak self] _ in
+            Log.info("检测到系统/屏幕唤醒，立即检查显示恢复与远控状态")
+            self?.monitor.poke()
+            self?.display.pokeAfterWake()
+            self?.onChange?()
+        }
         if wakeObserver == nil {
-            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            wakeObserver = wakeNotificationCenter.addObserver(
                 forName: NSWorkspace.screensDidWakeNotification,
                 object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Log.info("检测到屏幕唤醒，立即检查显示恢复与远控状态")
-                self?.monitor.poke()
-                self?.display.pokeAfterWake()
-                self?.onChange?()
-            }
+                queue: .main,
+                using: handleWake
+            )
+        }
+        if systemWakeObserver == nil {
+            systemWakeObserver = wakeNotificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main,
+                using: handleWake
+            )
         }
         applyKeepWarmIfIdle()
     }
@@ -92,12 +130,12 @@ final class Coordinator {
 
     /// 开关打开、处于远控会话且私有 API 可用时才关闭物理屏；待机保活（keepWarm）期间绝不熄灭物理屏
     var physicalDisableAllowed: Bool {
-        connected && store.config.shouldDisablePhysical && PhysicalDisplays.available
+        connected && store.config.shouldDisablePhysical && physicalAvailableProvider()
     }
 
     /// 处于远控会话且用户启用内建屏隐私暗屏，同时存在在线内建屏时生效
     var builtInDimAllowed: Bool {
-        connected && store.config.shouldDimBuiltInDisplay && PhysicalDisplays.currentHostProfile().hasBuiltInOnline
+        connected && store.config.shouldDimBuiltInDisplay && hasBuiltInOnlineProvider()
     }
 
     var canSwapOrientation: Bool {
@@ -128,13 +166,13 @@ final class Coordinator {
         display.physicalOff
             || display.builtInDimmed
             || display.builtInRecoveryRequired
-            || PhysicalDisplays.hasRetryablePending
             || display.hasSavedStates
             || display.wedged
+            || display.stateRestoreGaveUp
     }
 
     var preferredSettingsPane: SettingsPane? {
-        if !UUReader.isTrusted
+        if !isTrustedProvider()
             || !store.isConfigured
             || store.config.devices.contains(where: { !$0.inComputerGroup && !$0.hasSize }) {
             return .controller
@@ -152,7 +190,7 @@ final class Coordinator {
         if store.config.paused {
             return ("虚拟屏已暂停", "连接时不做屏幕调整")
         }
-        if !UUReader.isTrusted && simulatedName == nil {
+        if !isTrustedProvider() && simulatedName == nil {
             if connected {
                 if let c = display.current, display.isActive, manualOverride != nil {
                     return ("远控已连接 · 手动虚拟屏 \(c.sizeLabel)", "缺少辅助功能权限，可授予权限以恢复自动识别")
@@ -229,14 +267,16 @@ final class Coordinator {
             let settleGrace = DispatchWorkItem { [weak self] in
                 guard let self, self.graceState.active, self.controllerName == nil, self.manualOverride == nil else { return }
                 self.graceState.cancel()
-                if !self.store.config.shouldFallbackToLastOnUnknown {
-                    Log.info("重连后未识别到控制端名称，结束宽限期保留并清理虚拟屏")
+                let hasValidFallback = self.store.config.shouldFallbackToLastOnUnknown
+                    && self.store.config.mostRecentCustomChoice() != nil
+                if !hasValidFallback {
+                    Log.info("重连后未识别到控制端名称且无可用回退规格，结束宽限期保留并清理虚拟屏")
                     self.display.remove()
                 }
                 self.onChange?()
             }
             graceWorkItem = settleGrace
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: settleGrace)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.5 * timeScale, execute: settleGrace)
         }
         onChange?()
         guard !store.config.paused else { return }
@@ -245,6 +285,7 @@ final class Coordinator {
     }
 
     func handleDisconnect() {
+        sessionEpoch &+= 1
         uuRetryWorkItem?.cancel()
         uuRetryWorkItem = nil
         unknownFallbackWorkItem?.cancel()
@@ -258,7 +299,6 @@ final class Coordinator {
         sessionNoAdjust = false
         uuWindowRetries = 0
         openingUUWindow = false
-        swappedOrientation = false
         display.clearPhysicalOverride()
 
         // 无论是否进入宽限期，断线瞬间立刻还原内建屏背光亮度，避免本地用户黑屏
@@ -292,7 +332,7 @@ final class Coordinator {
                 self.onChange?()
             }
             graceWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + TimeInterval(graceSec), execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + TimeInterval(graceSec) * timeScale, execute: work)
             onChange?()
             return
         }
@@ -304,7 +344,9 @@ final class Coordinator {
 
     private func handleControllersUpdate(_ controllers: [String]?) {
         guard !shuttingDown, connected, !store.config.paused, simulatedName == nil else { return }
-        if let name = controllers?.first ?? monitor.currentController {
+        // 明确读到空列表 [] 时绝不回退读取 monitor.currentController，避免断开瞬间把旧控制端又重新匹配一次
+        let candidate = controllers?.first ?? (controllers == nil ? monitor.currentController : nil)
+        if let name = candidate {
             uuRetryWorkItem?.cancel()
             uuRetryWorkItem = nil
             unknownFallbackWorkItem?.cancel()
@@ -315,33 +357,35 @@ final class Coordinator {
         }
     }
 
-    /// 唤醒/未读到控制端名容错：首次打开 UU 主窗口；若 2 秒仍未读到设备名，自动补试 1 次
+    /// 唤醒/未读到控制端名容错：首次检查并按需打开 UU 主窗口；若 2 秒仍未读到设备名，自动补试 1 次（严格封顶 2 次，杜绝主窗口已在时无限 2s 循环）
     private func openUUWindowOnceIfNeeded() {
-        guard uuWindowRetries < 2, !openingUUWindow, UUReader.isTrusted, simulatedName == nil else { return }
+        guard uuWindowRetries < 2, !openingUUWindow, isTrustedProvider(), simulatedName == nil, !shuttingDown else { return }
         openingUUWindow = true
         let attempt = uuWindowRetries + 1
+        let epoch = sessionEpoch
+        let hasWindowFn = hasUUMainWindowProvider
+        let showWindowFn = showUUMainWindowHandler
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let hasWindow = UUReader.hasMainWindow
-            var didTry = false
+            let hasWindow = hasWindowFn()
             if !hasWindow || attempt > 1 {
                 Log.info("UU 主窗口未读到控制端名，异步尝试唤起（第 \(attempt)/2 次）")
-                UUReader.showMainWindow()
-                didTry = true
+                showWindowFn()
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.sessionEpoch == epoch else { return }
                 self.openingUUWindow = false
-                if didTry { self.uuWindowRetries = attempt }
+                // 无论本次是否调用了 showMainWindow，均推进重试计数，防止主窗口已打开但无控制端时死循环
+                self.uuWindowRetries = attempt
                 guard self.connected, self.controllerName == nil, !self.shuttingDown, !self.store.config.paused else { return }
                 self.monitor.poke()
                 if self.uuWindowRetries < 2 {
                     self.uuRetryWorkItem?.cancel()
                     let retry = DispatchWorkItem { [weak self] in
-                        guard let self, self.connected, self.controllerName == nil, !self.shuttingDown else { return }
+                        guard let self, self.sessionEpoch == epoch, self.connected, self.controllerName == nil, !self.shuttingDown else { return }
                         self.openUUWindowOnceIfNeeded()
                     }
                     self.uuRetryWorkItem = retry
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: retry)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0 * self.timeScale, execute: retry)
                 }
             }
         }
@@ -370,13 +414,20 @@ final class Coordinator {
             }
         }
         unknownFallbackWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5 * timeScale, execute: work)
     }
 
     private func resolve(_ name: String) {
-        guard !store.config.paused else { return }
+        guard !shuttingDown else { return }
+        guard !store.config.paused else {
+            onChange?()
+            return
+        }
         if controllerName != name {
-            if manualOverride == nil { swappedOrientation = false }
+            // 从已知控制端 A 切换到已知控制端 B 时清除 A 的会话手动覆盖，避免 B 误继承 A 的规格
+            if controllerName != nil {
+                manualOverride = nil
+            }
             sessionNoAdjust = false
             controllerName = name
             Log.info("控制端：\(name)")
@@ -401,15 +452,14 @@ final class Coordinator {
 
         switch plan {
         case .useConfig(let cfg, let source):
-            let effective = applySwapped(cfg)
-            let outcome = graceState.handleReconnect(resolvedConfig: effective)
-            if case .reuseExisting = outcome, display.matches(effective) {
-                Log.info("♻️ 宽限期内同一设备重连，直接复用现有虚拟屏 \(effective.sizeLabel)（来源：\(source.rawValue)）")
+            let outcome = graceState.handleReconnect(resolvedConfig: cfg)
+            if case .reuseExisting = outcome, display.matches(cfg) {
+                Log.info("♻️ 宽限期内同一设备重连，直接复用现有虚拟屏 \(cfg.sizeLabel)（来源：\(source.rawValue)）")
                 display.syncSessionState()
                 onChange?()
                 return
             }
-            applyResolved(effective)
+            applyResolved(cfg)
         case .noAdjust(let reason):
             graceState.cancel()
             if !display.isActive {
@@ -419,14 +469,6 @@ final class Coordinator {
             }
             onChange?()
         }
-    }
-
-    private func applySwapped(_ cfg: DeviceConfig) -> DeviceConfig {
-        guard swappedOrientation else { return cfg }
-        var copy = cfg
-        copy.width = cfg.height
-        copy.height = cfg.width
-        return copy
     }
 
     private func applyResolved(_ cfg: DeviceConfig) {
@@ -479,14 +521,14 @@ final class Coordinator {
     }
 
     private func handleExternalModeChange(pixelWidth: Int, pixelHeight: Int, hiDPI: Bool) {
-        guard connected, !store.config.paused, let name = controllerName else {
+        guard !shuttingDown, connected, !store.config.paused, let name = controllerName else {
             onChange?()
             return
         }
         let updated = DeviceConfig(name: name, kind: .tablet, width: pixelWidth, height: pixelHeight, hiDPI: hiDPI, customEnabled: true)
-        if manualOverride != nil {
-            manualOverride = updated
-        }
+        // 即使关闭跨会话记忆，本会话内用户在系统设置或 UU 里改过的分辨率也应写入 manualOverride，防止 5s 后 AX 轮询强行打回静态配置
+        manualOverride = updated
+        sessionNoAdjust = false
         rememberIfEnabled(width: pixelWidth, height: pixelHeight, hiDPI: hiDPI, label: "系统/UU 调整", forDevice: name)
         onChange?()
     }
@@ -495,6 +537,7 @@ final class Coordinator {
 
     @discardableResult
     func setPaused(_ paused: Bool) -> Bool {
+        guard !shuttingDown else { return false }
         guard store.update({ $0.paused = paused }) else {
             Log.info("❌ 保存暂停状态失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
             onChange?()
@@ -518,7 +561,7 @@ final class Coordinator {
 
     /// 菜单栏手动切换虚拟屏规格（传入 nil 则恢复自动按设备匹配）
     func applyManualOverride(_ cfg: DeviceConfig?, slotName: String? = nil, remember: Bool = true) {
-        swappedOrientation = false
+        guard !shuttingDown else { return }
         sessionNoAdjust = false
         graceWorkItem?.cancel()
         graceWorkItem = nil
@@ -568,9 +611,10 @@ final class Coordinator {
 
     /// 菜单栏显式选择「本机屏幕 / 不调整」；若开启记忆且已识别控制端，记为 .noAdjust 避免下次强行切屏
     func selectNoAdjustForCurrentSession(remember: Bool = true) {
-        swappedOrientation = false
+        guard !shuttingDown else { return }
         manualOverride = nil
-        sessionNoAdjust = true
+        // 仅在活跃远控会话中标记 sessionNoAdjust，避免离线点选泄漏到下次未知连入
+        sessionNoAdjust = connected
         graceWorkItem?.cancel()
         graceWorkItem = nil
         graceState.cancel()
@@ -590,7 +634,7 @@ final class Coordinator {
 
     @discardableResult
     func forgetRememberedForCurrentDevice() -> Bool {
-        guard let name = controllerName else { return false }
+        guard !shuttingDown, let name = controllerName else { return false }
         let saved = store.update { _ = $0.forgetRememberedChoice(for: name) }
         guard saved else {
             Log.info("❌ 忘记「\(name)」上次分辨率记忆失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
@@ -611,7 +655,7 @@ final class Coordinator {
     /// 未知设备连入并已有活跃虚拟屏时，一键保存当前规格为该设备配置与记忆（写盘失败回滚时明确返回 false 并记录错误）
     @discardableResult
     func saveCurrentSpecForCurrentDevice() -> Bool {
-        guard let name = controllerName, let active = display.current, active.hasSize else { return false }
+        guard !shuttingDown, let name = controllerName, let active = display.current, active.hasSize else { return false }
         let ep = active.effectivePixels
         let saved = store.updateIf { cfg in
             cfg.saveCurrentSpec(width: ep.width, height: ep.height, hiDPI: active.hiDPI, for: name)
@@ -628,6 +672,7 @@ final class Coordinator {
 
     @discardableResult
     func setRememberLastResolution(_ on: Bool) -> Bool {
+        guard !shuttingDown else { return false }
         guard store.update({ $0.rememberLastResolution = on }) else {
             Log.info("❌ 保存自动记住分辨率设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
             onChange?()
@@ -645,6 +690,7 @@ final class Coordinator {
 
     /// 校准器实时预览应用（不立即写盘，保存按钮再持久化）
     func applyCalibrationPreview(width: Int, height: Int, hiDPI: Bool) {
+        guard !shuttingDown else { return }
         guard DeviceConfig.validSize.contains(width), DeviceConfig.validSize.contains(height) else { return }
         let name = controllerName ?? display.current?.name ?? "窗口校准"
         let cfg = DeviceConfig(name: name, kind: .tablet, width: width, height: height, hiDPI: hiDPI, customEnabled: true)
@@ -713,7 +759,6 @@ final class Coordinator {
         let displayName = outcome.device ?? "窗口适配"
         let cfg = DeviceConfig(name: displayName, kind: .tablet, width: alignedW, height: alignedH, hiDPI: hiDPI, customEnabled: true)
 
-        swappedOrientation = false
         sessionNoAdjust = false
         graceWorkItem?.cancel()
         graceWorkItem = nil
@@ -732,7 +777,7 @@ final class Coordinator {
 
     /// 配置变更后，若正在被控则按新配置重新应用；否则刷新待机保活
     func configChanged() {
-        swappedOrientation = false
+        guard !shuttingDown else { return }
         if manualOverride != nil {
             display.syncSessionState()
             onChange?()
@@ -750,14 +795,14 @@ final class Coordinator {
         onChange?()
     }
 
-    /// 一键切换当前虚拟屏横竖屏（快捷键 ⌃⌥⌘0 / 菜单栏；开启记忆时同步更新该设备上次分辨率）
+    /// 一键切换当前虚拟屏横竖屏（快捷键 ⌃⌥⌘0 / 菜单栏；以 manualOverride 为唯一真相源，绝不再二次翻转）
     func swapOrientation() {
-        guard display.isActive, let current = display.current, current.width != current.height else { return }
-        swappedOrientation.toggle()
+        guard !shuttingDown, display.isActive, let current = display.current, current.width != current.height else { return }
         var flipped = current
         flipped.width = current.height
         flipped.height = current.width
         manualOverride = flipped
+        sessionNoAdjust = false
         Log.info("横竖屏互换：\(current.sizeLabel) → \(flipped.sizeLabel)")
         display.create(flipped)
         if connected {
@@ -771,17 +816,17 @@ final class Coordinator {
         onChange?()
     }
 
-    /// 快捷键 ⌃⌥⌘9 / 菜单：立即恢复物理屏与内建屏亮度
+    /// 快捷键 ⌃⌥⌘9 / 菜单：立即恢复物理屏与内建屏亮度，同时解除 wedged / 布局还原放弃态
     func restorePhysical() {
         Log.info("手动恢复物理屏与内建屏亮度")
-        display.restorePhysicalNow()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.onChange?() }
+        display.restorePhysicalNow(override: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 * timeScale) { [weak self] in self?.onChange?() }
     }
 
     func retryRecovery() {
         Log.info("手动触发恢复检查")
         display.retryRecovery()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.onChange?() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 * timeScale) { [weak self] in self?.onChange?() }
     }
 
     @discardableResult
@@ -800,11 +845,13 @@ final class Coordinator {
 
     @discardableResult
     func setDisablePhysical(_ on: Bool) -> Bool {
+        guard !shuttingDown else { return false }
         let saved = store.update { $0.disablePhysical = on }
         if !saved {
             Log.info("❌ 保存关闭物理屏设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
             if !on {
-                display.restorePhysicalNow(override: false)
+                // 写盘失败导致 disablePhysical 回滚为 true，必须以 override=true 强制恢复物理屏，避免无效果空转
+                display.restorePhysicalNow(override: true)
             }
             onChange?()
             return false
@@ -814,12 +861,13 @@ final class Coordinator {
         } else {
             display.restorePhysicalNow(override: false)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.onChange?() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 * timeScale) { [weak self] in self?.onChange?() }
         return true
     }
 
     @discardableResult
     func setAllowDisableBuiltIn(_ on: Bool) -> Bool {
+        guard !shuttingDown else { return false }
         guard store.update({ $0.allowDisableBuiltIn = on }) else {
             Log.info("❌ 保存允许软关闭内建屏设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
             onChange?()
@@ -837,6 +885,7 @@ final class Coordinator {
 
     @discardableResult
     func setDimBuiltInDisplay(_ on: Bool) -> Bool {
+        guard !shuttingDown else { return false }
         let saved = store.update { $0.dimBuiltInDisplay = on }
         if !saved {
             Log.info("❌ 保存内建屏隐私暗屏设置失败（已回滚）：\(store.lastSaveError ?? "unknown_error")")
@@ -851,17 +900,22 @@ final class Coordinator {
             display.restoreBuiltInBrightnessNow(reason: "关闭隐私暗屏")
         }
         display.syncSessionState(resetDimPause: on)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.onChange?() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6 * timeScale) { [weak self] in self?.onChange?() }
         return true
     }
 
     func shutdown(completion: @escaping () -> Void) {
         shuttingDown = true
+        sessionEpoch &+= 1
         cancelTimers()
         graceState.cancel()
         if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            wakeNotificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
+        }
+        if let systemWakeObserver {
+            wakeNotificationCenter.removeObserver(systemWakeObserver)
+            self.systemWakeObserver = nil
         }
         monitor.stop()
         display.remove(completion: completion)

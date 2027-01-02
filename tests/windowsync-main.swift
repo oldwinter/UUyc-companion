@@ -592,6 +592,173 @@ private func httpRequest(
         precondition(!okFalseRes.ok && okFalseRes.statusCode == 200 && okFalseRes.message.contains("slot_limit_reached"),
                      "HTTP 200 返回精简 ok=false 载荷时 WindowSyncClient 必须判定失败并透传 error，实际 \(okFalseRes)")
 
-        print("PASS: WindowSyncServer real localhost HTTP (401/400/200/404/408-race/409/413-overflow/500/503/dup-CL, atomic 0600 token, 16KB limit, input normalization) & WindowSyncClient timeout-cancel/minimal-ok-false logic")
+        // 9. HTTP 解析加固回归：query-only target (?/v1/status)、Transfer-Encoding 拒绝、+10/无冒号头拒绝、非零 startIndex Data 切片、Expect 100-continue
+        let queryOnlyRaw = Data("GET ?/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8)
+        if case .complete(let parsedQ) = WindowSyncHTTP.parseRequest(from: queryOnlyRaw) {
+            precondition(parsedQ.path.isEmpty, "GET ?/v1/status 的 path 必须为空串而绝不能绕过路由到 /v1/status，实际 \(parsedQ.path)")
+        } else {
+            preconditionFailure("query-only target 应解析为空 path 后由路由返回 404")
+        }
+        let teRaw = Data("POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".utf8)
+        precondition(WindowSyncHTTP.parseRequest(from: teRaw) == .badRequest("unsupported_transfer_encoding"),
+                     "Transfer-Encoding 请求必须明确拒绝返回 400")
+        let plusCLRaw = Data("POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +2\r\n\r\n{}".utf8)
+        precondition(WindowSyncHTTP.parseRequest(from: plusCLRaw) == .badRequest("invalid_content_length"),
+                     "带正号的 Content-Length (+2) 必须被严格数字校验拒绝")
+        let badHeaderRaw = Data("GET /v1/status HTTP/1.1\r\nBrokenHeaderWithoutColon\r\n\r\n".utf8)
+        precondition(WindowSyncHTTP.parseRequest(from: badHeaderRaw) == .badRequest("malformed_header"),
+                     "缺少冒号的非法请求头必须返回 400")
+        // 非零 startIndex 切片回归测试
+        let padded = Data("PREFIX__POST /v1/fit-window HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}".utf8)
+        let nonZeroSlice = padded.dropFirst(8)
+        precondition(nonZeroSlice.startIndex == 8)
+        if case .complete(let slicedReq) = WindowSyncHTTP.parseRequest(from: nonZeroSlice) {
+            precondition(slicedReq.path == "/v1/fit-window" && String(data: slicedReq.body, encoding: .utf8) == "{}")
+        } else {
+            preconditionFailure("非零 startIndex 的 Data 切片应正确解析")
+        }
+
+        // 10. 真实 localhost 端到端测试：Expect: 100-continue、maxConcurrentConnections 503 与 408 超时不执行 fitWindowHandler 副作用
+        let edgeTokenURL = tempDir.appendingPathComponent("edge-token")
+        let edgeServer = WindowSyncServer(tokenURL: edgeTokenURL, readTimeoutSeconds: 0.20, maxConcurrentConnections: 1)
+        let edgeToken = edgeServer.token
+        var timedOutFitExecuted = false
+        edgeServer.fitWindowHandler = { req, w, h, hiDPI in
+            if req.device == "MustNotExecuteAfter408" {
+                timedOutFitExecuted = true
+            }
+            return FitWindowResponse(ok: true, device: req.device, width: w, height: h, logicalWidth: hiDPI ? w / 2 : w, logicalHeight: hiDPI ? h / 2 : h, hiDPI: hiDPI, saved: false, slotName: nil)
+        }
+        var edgePort: UInt16?
+        let edgeReady = DispatchSemaphore(value: 0)
+        edgeServer.start(port: 0, bindAll: false) { p in
+            edgePort = p
+            edgeReady.signal()
+        }
+        precondition(edgeReady.wait(timeout: .now() + 5.0) == .success && edgePort != nil)
+        defer { edgeServer.stop() }
+        let ePort = edgePort!
+
+        // 10a. Expect: 100-continue：先仅发头，收到 100 Continue 后再发体，完整返回 200 OK（客户端放后台线程避免阻塞主线程 handler）
+        do {
+            let done100 = DispatchSemaphore(value: 0)
+            var firstReply = ""
+            var finalReply = ""
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { done100.signal() }
+                let sfd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+                precondition(sfd >= 0)
+                defer { _ = Darwin.close(sfd) }
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = ePort.bigEndian
+                addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+                let connRC = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.connect(sfd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                precondition(connRC == 0)
+                let body = #"{"device":"Win11","width":1920,"height":1080,"hiDPI":false}"#
+                let hdr = "POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1:\(ePort)\r\nAuthorization: Bearer \(edgeToken)\r\nExpect: 100-continue\r\nContent-Length: \(body.utf8.count)\r\n\r\n"
+                Data(hdr.utf8).withUnsafeBytes { _ = Darwin.send(sfd, $0.baseAddress!, $0.count, 0) }
+                var buf = [UInt8](repeating: 0, count: 1024)
+                let n1 = Darwin.recv(sfd, &buf, buf.count, 0)
+                firstReply = n1 > 0 ? String(decoding: buf[0..<n1], as: UTF8.self) : ""
+                Data(body.utf8).withUnsafeBytes { _ = Darwin.send(sfd, $0.baseAddress!, $0.count, 0) }
+                var finalData = Data()
+                while true {
+                    let n2 = Darwin.recv(sfd, &buf, buf.count, 0)
+                    if n2 > 0 { finalData.append(buf, count: n2) }
+                    else if n2 < 0 && errno == EINTR { continue }
+                    else { break }
+                }
+                finalReply = String(data: finalData, encoding: .utf8) ?? ""
+            }
+            let d100 = Date().addingTimeInterval(3.0)
+            while done100.wait(timeout: .now()) != .success && Date() < d100 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(firstReply.contains("100 Continue"), "Expect: 100-continue 应立即收到 100 Continue，实际 \(firstReply)")
+            precondition(finalReply.contains("200 OK") && finalReply.contains("\"ok\":true"),
+                         "100 Continue 后发送请求体应返回 200 OK，实际 \(finalReply)")
+        }
+
+        // 10b. maxConcurrentConnections=1 时第 2 个并发连接返回 503 too_many_connections，释放后第 3 个连接恢复正常
+        do {
+            let holdFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            precondition(holdFD >= 0)
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = ePort.bigEndian
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let rc1 = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(holdFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            precondition(rc1 == 0)
+            // 发半截请求占住唯一连接槽
+            Data("GET /v1/st".utf8).withUnsafeBytes { _ = Darwin.send(holdFD, $0.baseAddress!, $0.count, 0) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            var resp503 = ""
+            let done503 = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                resp503 = rawTCPExchange(port: ePort, requestText: "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(edgeToken)\r\n\r\n")
+                done503.signal()
+            }
+            let d503 = Date().addingTimeInterval(2.0)
+            while done503.wait(timeout: .now()) != .success && Date() < d503 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(resp503.contains("HTTP/1.1 503") && resp503.contains("too_many_connections"),
+                         "超并发上限应返回 503 too_many_connections，实际 \(resp503)")
+            _ = Darwin.close(holdFD)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.28))
+
+            // 槽位释放后应恢复正常服务
+            var respAfter = ""
+            let doneAfter = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                respAfter = rawTCPExchange(port: ePort, requestText: "GET ?/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(edgeToken)\r\n\r\n")
+                doneAfter.signal()
+            }
+            let dAfter = Date().addingTimeInterval(2.0)
+            while doneAfter.wait(timeout: .now()) != .success && Date() < dAfter {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(respAfter.contains("HTTP/1.1 404"), "槽位释放后应恢复响应，且 GET ?/v1/status 返回 404，实际 \(respAfter)")
+        }
+
+        // 10c. 主线程短暂阻塞超过 readTimeoutSeconds 触发 408 后，排队的 fitWindowHandler 绝不执行副作用！
+        do {
+            let body = #"{"device":"MustNotExecuteAfter408","width":1920,"height":1080,"hiDPI":false}"#
+            let rawReq = "POST /v1/fit-window HTTP/1.1\r\nHost: 127.0.0.1:\(ePort)\r\nAuthorization: Bearer \(edgeToken)\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+            var gotResp = ""
+            let done408 = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                gotResp = rawTCPExchange(port: ePort, requestText: rawReq)
+                done408.signal()
+            }
+            // 在主线程模拟短暂模态阻塞（0.32s > 0.20s 超时），触发服务端发送 408 并取消 RequestGate
+            Thread.sleep(forTimeInterval: 0.32)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            precondition(done408.wait(timeout: .now() + 2.0) == .success)
+            precondition(gotResp.contains("HTTP/1.1 408"), "超时应返回 408，实际 \(gotResp)")
+            precondition(!timedOutFitExecuted, "已返回 408 超时的 /v1/fit-window 绝不能继续在主线程执行写盘/改屏副作用")
+        }
+
+        // 11. WindowSyncClient 边界加固：--titlebar-pt inf 不崩溃、endpointURL 规范化尾部多斜杠与非法协议拒绝
+        let infOpts = WindowSyncClient.parseArgs(["UUDisplay", "--sync-window-to", "http://127.0.0.1:18421", "--titlebar-pt", "inf"])
+        precondition(infOpts != nil && infOpts!.titleBarPoints.isFinite && infOpts!.titleBarPoints == 28,
+                     "--titlebar-pt inf 不得被接受为无穷大导致后续 Int() 崩溃")
+        precondition(WindowSyncClient.computeTargetPixels(windowBounds: CGRect(x: 0, y: 0, width: 1200, height: 800), screenBounds: nil, scale: .infinity, titleBarPoints: 28, insetTopPx: 0, insetBottomPx: 0) == nil)
+        precondition(WindowSyncClient.endpointURL(base: "http://100.64.0.1:18421/v1/fit-window///")?.absoluteString == "http://100.64.0.1:18421/v1/fit-window")
+        precondition(WindowSyncClient.endpointURL(base: "ftp://100.64.0.1:18421") == nil)
+
+        print("PASS: WindowSyncServer real localhost HTTP (401/400/200/404/408-no-side-effect/409/413-overflow/500/503-limit/100-continue/dup-CL/TE, atomic 0600 token, 16KB limit, input normalization) & WindowSyncClient timeout-cancel/minimal-ok-false/URL/inf guards")
     }
 }

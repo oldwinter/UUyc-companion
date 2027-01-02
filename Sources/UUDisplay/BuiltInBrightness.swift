@@ -66,6 +66,18 @@ enum BuiltInBrightnessController {
         (dsGet != nil && dsSet != nil) || (cdGet != nil && cdSet != nil)
     }
 
+    private static func readLiveBrightness(_ id: CGDirectDisplayID) -> Float? {
+        if let dsGet {
+            var value: Float = 0
+            if dsGet(id, &value) == 0 { return clamp(value) }
+        }
+        if let cdGet {
+            let value = Float(cdGet(id))
+            if value.isFinite && value >= 0 { return clamp(value) }
+        }
+        return ioKitGetBrightness()
+    }
+
     static let liveBackend = Backend(
         canControl: { id in
             guard CGDisplayIsBuiltin(id) != 0, CGDisplayIsOnline(id) != 0 else { return false }
@@ -76,15 +88,7 @@ enum BuiltInBrightnessController {
             CGDisplayIsAsleep(id) != 0
         },
         getBrightness: { id in
-            if let dsGet {
-                var value: Float = 0
-                if dsGet(id, &value) == 0 { return clamp(value) }
-            }
-            if let cdGet {
-                let value = Float(cdGet(id))
-                if value.isFinite && value >= 0 { return clamp(value) }
-            }
-            return ioKitGetBrightness()
+            readLiveBrightness(id)
         },
         setBrightness: { id, level in
             let target = clamp(level)
@@ -93,7 +97,12 @@ enum BuiltInBrightnessController {
             }
             if let cdSet {
                 cdSet(id, Double(target))
-                return true
+                // CoreDisplay_Display_SetUserBrightness 为 void 返回：必须回读确认亮度确已变化，绝不能在面板休眠/无效调用时盲目返回 true 删除恢复标记
+                if let actual = readLiveBrightness(id) {
+                    if abs(actual - target) <= 0.1 || (target > minimumValidOriginalBrightness && actual > minimumValidOriginalBrightness && abs(actual - target) <= 0.2) {
+                        return true
+                    }
+                }
             }
             return ioKitSetBrightness(target)
         }
@@ -236,7 +245,7 @@ enum BuiltInBrightnessController {
 
     // MARK: - 暗屏与还原状态机
 
-    /// 将指定内建屏背光调至 0（幂等；拒绝休眠态或读数 <= 0.02 落盘；无变化不重复写盘）。
+    /// 将指定内建屏背光调至 0（幂等；拒绝休眠态或读数 <= 0.02 落盘；无变化不重复写盘；标记不可读/损坏时 fail-closed 不覆写）。
     @discardableResult
     static func dim(
         displayIDs: [CGDirectDisplayID],
@@ -245,7 +254,16 @@ enum BuiltInBrightnessController {
         now: Date = Date()
     ) -> Bool {
         guard !displayIDs.isEmpty else { return true }
-        let priorRecords = pendingRecords(from: markerURL) ?? []
+        let priorRecords: [DimmedBuiltInRecord]
+        switch loadRecordsStrict(from: markerURL) {
+        case .missing:
+            priorRecords = []
+        case .loaded(let loaded):
+            priorRecords = loaded
+        case .failed(let detail):
+            Log.info("❌ 读取已有 dimmed-builtin.json 失败，拒绝覆盖以防丢失原亮度记录：\(detail)")
+            return false
+        }
         var records = priorRecords
         var existingByID = Dictionary(uniqueKeysWithValues: records.map { ($0.displayID, $0) })
         var anyDimmed = false
@@ -333,7 +351,10 @@ enum BuiltInBrightnessController {
         var restoredIDs: [CGDirectDisplayID] = []
 
         for record in records {
-            guard online.contains(record.displayID) else {
+            // 仅当内建屏在线、可控且未处于休眠状态时才执行恢复；面板休眠期间保留 dimmed-builtin.json，避免静默丢标记致醒后黑屏
+            guard online.contains(record.displayID),
+                  backend.canControl(record.displayID),
+                  !backend.isAsleep(record.displayID) else {
                 remaining.append(record)
                 continue
             }

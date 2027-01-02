@@ -187,7 +187,87 @@ enum Log { static func info(_ message: String) {} }
         precondition(restartMonitor.currentController == "Fresh Device",
                      "重启后的新代际读取结果应正常生效，实际 \(String(describing: restartMonitor.currentController))")
         restartMonitor.stop()
+        precondition(!restartMonitor.connected && restartMonitor.currentController == nil,
+                     "stop() 后必须清空 connected 与 currentController")
 
-        print("PASS: blocked AX responsive + stale rejected + 1.6s slow-AX no-flap + adaptive polling, trust change & stop generation guard")
+        // 用例 5：回归测试：覆盖窗口消失前启动的慢 AX 读取（未超 staleReadLimit）绝不能在断开后引发幽灵重连！
+        let ghostStartSema = DispatchSemaphore(value: 0)
+        let ghostReleaseSema = DispatchSemaphore(value: 0)
+        var ghostOverlay = true
+        var ghostSessionConnects = 0
+        var ghostSessionDisconnects = 0
+        var ghostReads = 0
+        let staleDropMonitor = UUMonitor(
+            trusted: { true },
+            readControllers: {
+                lock.lock(); ghostReads += 1; let idx = ghostReads; lock.unlock()
+                if idx == 1 {
+                    ghostStartSema.signal()
+                    _ = ghostReleaseSema.wait(timeout: .now() + 3.0)
+                    return ["Stale iPad"]
+                }
+                return []
+            },
+            hasOverlay: { ghostOverlay },
+            tickInterval: 0.05,
+            cacheTTL: 0.25,
+            staleReadLimit: 2.5,
+            idleAXInterval: 0.5,
+            stableAXInterval: 0.5,
+            disconnectDebounce: 0.12
+        )
+        staleDropMonitor.onConnect = { ghostSessionConnects += 1 }
+        staleDropMonitor.onDisconnect = { ghostSessionDisconnects += 1 }
+        staleDropMonitor.start()
+        precondition(ghostStartSema.wait(timeout: .now() + 1.0) == .success)
+        precondition(ghostSessionConnects == 1)
+
+        // 覆盖窗口消失并等待防抖断线，随后才放行在断线前发起、耗时远小于 staleReadLimit 的慢 AX 结果
+        ghostOverlay = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.30))
+        precondition(ghostSessionDisconnects == 1 && !staleDropMonitor.connected,
+                     "覆盖窗口消失超防抖期应干净断开，实际 disconnects=\(ghostSessionDisconnects)")
+        ghostReleaseSema.signal()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+        precondition(ghostSessionConnects == 1 && !staleDropMonitor.connected && staleDropMonitor.currentController == nil,
+                     "覆盖窗口消失前启动的在途 AX 快照绝不能在断线后引发幽灵重连，实际 connects=\(ghostSessionConnects)")
+        staleDropMonitor.stop()
+
+        // 用例 6：回归测试：apply 先于 onControllersUpdate 执行（回调读取到最新 currentController），且 poke() 不误断纯 AX 会话
+        let orderControllers: [String]? = ["PureAX Tablet"]
+        var observedControllerInCallback: String?
+        var pureAXDisconnects = 0
+        let orderMonitor = UUMonitor(
+            trusted: { true },
+            readControllers: {
+                lock.lock(); let c = orderControllers; lock.unlock()
+                return c
+            },
+            hasOverlay: { false },
+            tickInterval: 0.05,
+            cacheTTL: 0.4,
+            staleReadLimit: 1.0,
+            idleAXInterval: 0.5,
+            stableAXInterval: 0.5,
+            disconnectDebounce: 0.12
+        )
+        orderMonitor.onDisconnect = { pureAXDisconnects += 1 }
+        orderMonitor.onControllersUpdate = { list in
+            if list == ["PureAX Tablet"] {
+                observedControllerInCallback = orderMonitor.currentController
+            }
+        }
+        orderMonitor.start()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+        precondition(orderMonitor.connected && observedControllerInCallback == "PureAX Tablet",
+                     "onControllersUpdate 触发时 monitor.currentController 必须已同步更新，实际 \(String(describing: observedControllerInCallback))")
+        // 连续 poke() 绝不把活跃纯 AX 会话误判断开
+        orderMonitor.poke()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+        precondition(pureAXDisconnects == 0 && orderMonitor.connected,
+                     "poke() 绝不能清空仍在有效期内的纯 AX 缓存导致误断线")
+        orderMonitor.stop()
+
+        print("PASS: blocked AX responsive + stale rejected + 1.6s slow-AX no-flap + adaptive polling, trust change, stop/drop generation guard & callback order")
     }
 }

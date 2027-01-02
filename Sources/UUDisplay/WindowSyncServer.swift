@@ -79,12 +79,18 @@ enum WindowSyncTokenStore {
 
     static func loadOrCreate(at url: URL = defaultURL) -> String {
         if let existing = load(from: url) {
-            // 收紧可能残留的旧权限为 0600
-            _ = Darwin.chmod(url.path, mode_t(0o600))
+            // 收紧可能残留的旧权限为 0600（O_NOFOLLOW 防符号链接跟随）
+            let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+            if fd >= 0 {
+                _ = Darwin.fchmod(fd, mode_t(0o600))
+                _ = Darwin.close(fd)
+            }
             return existing
         }
         let fresh = generateHexToken()
-        _ = save(fresh, to: url)
+        if !save(fresh, to: url) {
+            Log.info("⚠️ 写入窗口同步 Token 文件失败（\(url.path)），当前仅内存临时生效")
+        }
         return fresh
     }
 
@@ -234,15 +240,23 @@ enum WindowSyncHTTP {
         }
         let method = String(parts[0]).uppercased()
         let rawTarget = String(parts[1])
-        let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+        let path = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
 
         var headers: [String: String] = [:]
         var sawContentLength = false
         for line in lines.dropFirst() {
             guard !line.isEmpty else { continue }
-            guard let colon = line.firstIndex(of: ":") else { continue }
+            guard let colon = line.firstIndex(of: ":") else {
+                return .badRequest("malformed_header")
+            }
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty else {
+                return .badRequest("malformed_header")
+            }
+            if key == "transfer-encoding" {
+                return .badRequest("unsupported_transfer_encoding")
+            }
             if key == "content-length" {
                 if sawContentLength {
                     return .badRequest("duplicate_content_length")
@@ -254,7 +268,9 @@ enum WindowSyncHTTP {
 
         let contentLength: Int
         if let clStr = headers["content-length"] {
-            guard let cl = Int(clStr), cl >= 0 else {
+            guard !clStr.isEmpty,
+                  clStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let cl = Int(clStr), cl >= 0 else {
                 return .badRequest("invalid_content_length")
             }
             contentLength = cl
@@ -262,16 +278,35 @@ enum WindowSyncHTTP {
             contentLength = 0
         }
 
-        let bodyStart = range.upperBound
-        let (expectedTotal, overflow) = bodyStart.addingReportingOverflow(contentLength)
+        let headerLength = buffer.distance(from: buffer.startIndex, to: range.upperBound)
+        let (expectedTotal, overflow) = headerLength.addingReportingOverflow(contentLength)
         if overflow || expectedTotal > maxRequestBytes {
             return .payloadTooLarge
         }
         guard buffer.count >= expectedTotal else {
             return .incomplete
         }
-        let body = buffer[bodyStart..<expectedTotal]
+        let bodyEnd = buffer.index(range.upperBound, offsetBy: contentLength)
+        let body = buffer[range.upperBound..<bodyEnd]
         return .complete(ParsedHTTPRequest(method: method, path: path, headers: headers, body: Data(body)))
+    }
+
+    /// 检测客户端是否发送了合法的 `Expect: 100-continue` 且仍在等待发送请求体（消除 Windows PowerShell 5.1 POST 350–1000ms 停顿）
+    static func wants100Continue(in buffer: Data) -> Bool {
+        guard buffer.count <= maxRequestBytes else { return false }
+        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let range = buffer.range(of: separator) else { return false }
+        let headerData = buffer[..<range.lowerBound]
+        guard let headerText = String(data: headerData, encoding: .utf8) else { return false }
+        for line in headerText.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            if key == "expect" {
+                let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces).lowercased()
+                return val == "100-continue"
+            }
+        }
+        return false
     }
 
     static func buildResponse(status: Int, reason: String, jsonBody: Data) -> Data {
@@ -344,18 +379,36 @@ enum WindowSyncHTTP {
 }
 
 final class WindowSyncServer {
+    private final class RequestGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return _cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            _cancelled = true
+            lock.unlock()
+        }
+    }
+
     private let queue = DispatchQueue(label: "uudisplay.window-sync-server")
     private let tokenURL: URL
     private let tokenLock = NSLock()
     private var cachedToken: String?
     private let stateLock = NSLock()
     private var listener: NWListener?
+    private var _serverGeneration: UInt64 = 0
     private var _isRunning = false
     private var _boundPort: UInt16?
     private var _boundAllInterfaces = false
     private var _lastError: String?
-    /// 仅在 self.queue 上读写：限制并发连接数防止异常连接耗尽句柄
+    /// 仅在 self.queue 上读写：限制并发连接数并跟踪在途连接，确保 stop() 立即取消并彻底杜绝槽位泄漏
     private var activeConnections = 0
+    private var activeEntries: [ObjectIdentifier: (connection: NWConnection, timeout: DispatchWorkItem, gate: RequestGate)] = [:]
 
     let readTimeoutSeconds: TimeInterval
     let maxConcurrentConnections: Int
@@ -374,6 +427,15 @@ final class WindowSyncServer {
         self.tokenURL = tokenURL
         self.readTimeoutSeconds = readTimeoutSeconds
         self.maxConcurrentConnections = max(1, maxConcurrentConnections)
+    }
+
+    deinit {
+        stop()
+    }
+
+    private var currentServerGeneration: UInt64 {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _serverGeneration
     }
 
     var isRunning: Bool {
@@ -465,6 +527,23 @@ final class WindowSyncServer {
                     }
                     DispatchQueue.main.async { self.onStateChange?() }
 
+                case .waiting(let err):
+                    self.stateLock.lock()
+                    let isCurrent = (self.listener === nwListener)
+                    if isCurrent {
+                        self._isRunning = false
+                        self._boundPort = nil
+                        self._lastError = err.localizedDescription
+                    }
+                    self.stateLock.unlock()
+                    guard isCurrent else { return }
+                    Log.info("⚠️ 窗口尺寸同步服务监听等待中（可能端口冲突）：\(err.localizedDescription)")
+                    if !readyFired {
+                        readyFired = true
+                        onReady?(nil)
+                    }
+                    DispatchQueue.main.async { self.onStateChange?() }
+
                 case .failed(let err):
                     nwListener.stateUpdateHandler = nil
                     nwListener.newConnectionHandler = nil
@@ -478,6 +557,7 @@ final class WindowSyncServer {
                         self._lastError = err.localizedDescription
                     }
                     self.stateLock.unlock()
+                    guard isCurrent else { return }
                     Log.info("⚠️ 窗口尺寸同步服务启动失败：\(err.localizedDescription)")
                     if !readyFired {
                         readyFired = true
@@ -520,6 +600,7 @@ final class WindowSyncServer {
 
     func stop() {
         stateLock.lock()
+        _serverGeneration &+= 1
         let old = listener
         listener = nil
         _isRunning = false
@@ -529,6 +610,17 @@ final class WindowSyncServer {
         old?.stateUpdateHandler = nil
         old?.newConnectionHandler = nil
         old?.cancel()
+        queue.async { [weak self] in
+            guard let self else { return }
+            let entries = self.activeEntries.values
+            self.activeEntries.removeAll()
+            self.activeConnections = 0
+            for entry in entries {
+                entry.gate.cancel()
+                entry.timeout.cancel()
+                entry.connection.cancel()
+            }
+        }
         DispatchQueue.main.async { [weak self] in self?.onStateChange?() }
     }
 
@@ -536,15 +628,24 @@ final class WindowSyncServer {
     private func handleConnection(_ connection: NWConnection) {
         if activeConnections >= maxConcurrentConnections {
             connection.start(queue: queue)
+            let rejectDeadline = DispatchWorkItem { [weak connection] in
+                connection?.cancel()
+            }
+            queue.asyncAfter(deadline: .now() + 0.5, execute: rejectDeadline)
             let busyResp = WindowSyncHTTP.errorResponse(status: 503, reason: "Service Unavailable", code: "too_many_connections")
             connection.send(content: busyResp, completion: .contentProcessed { _ in
+                rejectDeadline.cancel()
                 connection.cancel()
             })
             return
         }
 
+        let serverGen = currentServerGeneration
+        let connID = ObjectIdentifier(connection)
+        let gate = RequestGate()
         activeConnections += 1
         var buffer = Data()
+        var sentContinue = false
         // 以下状态全部严格限定在 self.queue 单线程串行访问，彻底消除跨线程数据竞争与双发响应
         var responded = false
         var slotReleased = false
@@ -552,27 +653,50 @@ final class WindowSyncServer {
         func releaseSlotOnQueue() {
             if !slotReleased {
                 slotReleased = true
+                activeEntries.removeValue(forKey: connID)
                 activeConnections = max(0, activeConnections - 1)
             }
         }
 
         let timeoutItem = DispatchWorkItem { [weak self, weak connection] in
             guard let self else { return }
-            guard !responded else { return }
+            guard !responded else {
+                releaseSlotOnQueue()
+                return
+            }
             responded = true
-            let resp = WindowSyncHTTP.errorResponse(status: 408, reason: "Request Timeout", code: "timeout")
-            connection?.send(content: resp, completion: .contentProcessed { _ in
+            gate.cancel()
+            guard let connection else {
+                releaseSlotOnQueue()
+                return
+            }
+            let forceClose = DispatchWorkItem { [weak self, weak connection] in
                 connection?.cancel()
-                self.queue.async { releaseSlotOnQueue() }
+                self?.queue.async { releaseSlotOnQueue() }
+            }
+            self.queue.asyncAfter(deadline: .now() + 0.5, execute: forceClose)
+            let resp = WindowSyncHTTP.errorResponse(status: 408, reason: "Request Timeout", code: "timeout")
+            connection.send(content: resp, completion: .contentProcessed { [weak self] _ in
+                forceClose.cancel()
+                connection.cancel()
+                self?.queue.async { releaseSlotOnQueue() }
             })
         }
+        activeEntries[connID] = (connection: connection, timeout: timeoutItem, gate: gate)
         queue.asyncAfter(deadline: .now() + readTimeoutSeconds, execute: timeoutItem)
 
         func finishOnQueue(with data: Data) {
             guard !responded else { return }
             responded = true
+            gate.cancel()
             timeoutItem.cancel()
+            let forceClose = DispatchWorkItem { [weak self, weak connection] in
+                connection?.cancel()
+                self?.queue.async { releaseSlotOnQueue() }
+            }
+            queue.asyncAfter(deadline: .now() + 1.0, execute: forceClose)
             connection.send(content: data, completion: .contentProcessed { [weak self] _ in
+                forceClose.cancel()
                 connection.cancel()
                 self?.queue.async { releaseSlotOnQueue() }
             })
@@ -588,7 +712,10 @@ final class WindowSyncServer {
         func receiveNext() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] chunk, _, isComplete, error in
                 guard let self else { return }
-                guard !responded else { return }
+                guard !responded, !gate.isCancelled else {
+                    releaseSlotOnQueue()
+                    return
+                }
                 if let chunk, !chunk.isEmpty {
                     buffer.append(chunk)
                 }
@@ -601,11 +728,16 @@ final class WindowSyncServer {
                     finishOnQueue(with: WindowSyncHTTP.errorResponse(status: 400, reason: "Bad Request", code: "bad_request", detail: detail))
                     return
                 case .complete(let req):
-                    self.route(req, reply: safeReply)
+                    self.route(req, serverGeneration: serverGen, gate: gate, reply: safeReply)
                     return
                 case .incomplete:
+                    if !sentContinue && WindowSyncHTTP.wants100Continue(in: buffer) {
+                        sentContinue = true
+                        connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .idempotent)
+                    }
                     if isComplete || error != nil {
                         responded = true
+                        gate.cancel()
                         timeoutItem.cancel()
                         connection.cancel()
                         releaseSlotOnQueue()
@@ -620,7 +752,8 @@ final class WindowSyncServer {
         receiveNext()
     }
 
-    private func route(_ req: ParsedHTTPRequest, reply: @escaping (Data) -> Void) {
+    private func route(_ req: ParsedHTTPRequest, serverGeneration: UInt64, gate: RequestGate, reply: @escaping (Data) -> Void) {
+        guard !gate.isCancelled, currentServerGeneration == serverGeneration else { return }
         guard WindowSyncHTTP.verifyBearerToken(headers: req.headers, expectedToken: token) else {
             reply(WindowSyncHTTP.errorResponse(status: 401, reason: "Unauthorized", code: "unauthorized"))
             return
@@ -629,7 +762,8 @@ final class WindowSyncServer {
         switch (req.method, req.path) {
         case ("GET", "/v1/status"):
             DispatchQueue.main.async { [weak self] in
-                guard let self, let provider = self.statusProvider else {
+                guard let self, !gate.isCancelled, self.currentServerGeneration == serverGeneration else { return }
+                guard let provider = self.statusProvider else {
                     reply(WindowSyncHTTP.errorResponse(status: 503, reason: "Service Unavailable", code: "unavailable"))
                     return
                 }
@@ -658,7 +792,9 @@ final class WindowSyncServer {
                 ))
             case .success(let norm):
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, let handler = self.fitWindowHandler else {
+                    // 若连接已 408 超时或服务已 stop()，绝不继续执行有副作用的 fitWindowHandler 写盘/改屏
+                    guard let self, !gate.isCancelled, self.currentServerGeneration == serverGeneration else { return }
+                    guard let handler = self.fitWindowHandler else {
                         reply(WindowSyncHTTP.errorResponse(status: 503, reason: "Service Unavailable", code: "unavailable"))
                         return
                     }

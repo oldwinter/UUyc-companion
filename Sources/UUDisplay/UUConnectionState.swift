@@ -6,7 +6,11 @@ struct UUConnectionState {
     private(set) var connected = false
     private var lastSeen = Date.distantPast
     private(set) var controller: String?
-    private let debounce: TimeInterval = 1.5
+    private let debounce: TimeInterval
+
+    init(debounce: TimeInterval = 1.5) {
+        self.debounce = max(0, debounce)
+    }
 
     mutating func update(overlay: Bool, controllers: [String]?, now: Date) -> Event? {
         let name = controllers?.first

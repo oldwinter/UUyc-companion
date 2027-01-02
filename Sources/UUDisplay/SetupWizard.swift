@@ -138,9 +138,19 @@ final class WizardModel: ObservableObject {
     }
 
     func reloadMetadataFromStore() {
-        rememberedByDevice = store.config.lastUsedByDevice ?? [:]
-        slotsByDevice = store.config.savedSlotsByDevice ?? [:]
-        quickSpecs = store.config.effectiveQuickSpecs
+        let cfg = store.config
+        rememberedByDevice = cfg.lastUsedByDevice ?? [:]
+        slotsByDevice = cfg.savedSlotsByDevice ?? [:]
+        quickSpecs = cfg.effectiveQuickSpecs
+        // 同步外部（如菜单栏一键保存当前规格）新增的非脏设备行，绝不覆盖用户正在编辑的脏行
+        let existingNames = Set(rows.map(\.name))
+        let externalNew = cfg.devices.filter { !existingNames.contains($0.name) && !dirtyDeviceNames.contains($0.name) }
+        if !externalNew.isEmpty {
+            loading = true
+            rows.append(contentsOf: externalNew)
+            loading = false
+            updateDefaultCollapse()
+        }
     }
 
     func addCustomQuickSpec() {
@@ -280,8 +290,11 @@ final class WizardModel: ObservableObject {
         }
     }
 
-    /// 导出多机共享便携配置（严格排除单机硬件策略与同步服务开关）
+    /// 导出多机共享便携配置（导出前先落盘当前未提交编辑，严格排除单机硬件策略与同步服务开关）
     func exportPortableProfile() {
+        if !dirtyDeviceNames.isEmpty {
+            _ = save()
+        }
         let panel = NSSavePanel()
         panel.title = "导出设备与记忆配置（不含本机硬件策略）"
         panel.nameFieldStringValue = "uuyc-portable-profile.json"
@@ -353,7 +366,6 @@ final class WizardModel: ObservableObject {
         refreshing = true
         message = "正在从 UU远程 后台读取设备列表…"
 
-        let currentRows = rows
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if !UUReader.hasMainWindow {
                 UUReader.showMainWindow()
@@ -368,8 +380,10 @@ final class WizardModel: ObservableObject {
                     self.message = "没有读到设备列表。请打开 UU远程，点击「全部设备」页面后再点「从 UU远程 刷新设备」。"
                     return
                 }
+                // 在主线程回调内读取最新 rows，避免 1s 后台 AX 读取期间丢弃并发编辑或新保存的设备
+                let latestRows = self.rows
                 let merged: [DeviceConfig] = found.map { d in
-                    let existing = currentRows.first { $0.name == d.name } ?? self.store.device(named: d.name)
+                    let existing = latestRows.first { $0.name == d.name } ?? self.store.device(named: d.name)
                     var cfg = existing
                         ?? DeviceConfig.make(name: d.name, kind: Presets.guessKind(name: d.name, isComputerGroup: d.isComputerGroup))
                     cfg.uuComputer = d.isComputerGroup
@@ -402,6 +416,12 @@ final class WizardModel: ObservableObject {
     @discardableResult
     func save() -> Bool {
         saveInternal(isDebounced: false, replaceAll: false)
+    }
+
+    /// 窗口关闭或退出前立即刷盘未提交的防抖编辑，避免 0.8s 窗口内静默丢修改
+    func flushPendingEdits() {
+        guard saveWork != nil || !dirtyDeviceNames.isEmpty else { return }
+        _ = save()
     }
 
     @discardableResult
@@ -502,7 +522,16 @@ struct DeviceRow: View {
     }
 
     private func sizeBinding(_ key: WritableKeyPath<DeviceConfig, Int>) -> Binding<Int?> {
-        Binding(get: { cfg[keyPath: key] == 0 ? nil : cfg[keyPath: key] }, set: { cfg[keyPath: key] = $0 ?? 0 })
+        Binding(
+            get: { cfg[keyPath: key] == 0 ? nil : cfg[keyPath: key] },
+            set: {
+                // 兼容旧版 customEnabled == nil 的电脑行：开始编辑宽高时显式锁定 customEnabled = true，防止输入中途输入框塌陷消失
+                if cfg.customEnabled == nil {
+                    cfg.customEnabled = true
+                }
+                cfg[keyPath: key] = $0 ?? 0
+            }
+        )
     }
 
     private func applyPreset(_ preset: ResolutionPreset) {

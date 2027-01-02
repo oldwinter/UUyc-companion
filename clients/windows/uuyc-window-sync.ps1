@@ -43,9 +43,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($Token)) {
-    Write-Error "缺少 Bearer Token：请通过 -Token 参数或 `$env:UUYC_SYNC_TOKEN 环境变量提供（可在被控 Mac 设置页一键复制）。"
+    Write-Error "缺少 Bearer Token：请通过 -Token 参数或 `$env:UUYC_SYNC_TOKEN 环境变量提供（可在被控 Mac 设置页一键复制）。" -ErrorAction Continue
     exit 2
 }
+$Token = $Token.Trim()
+$TargetUrl = $TargetUrl.Trim()
 
 if (-not $Once -and -not $Watch) {
     $Once = $true
@@ -59,7 +61,18 @@ if ($InsetBottom -lt 0) {
     Write-Warning ("InsetBottom={0} 小于 0，已自动规整为 0。" -f $InsetBottom)
     $InsetBottom = 0
 }
+if ($PollMs -lt 50) {
+    Write-Warning ("PollMs={0} 过小，已自动规整为 50ms。" -f $PollMs)
+    $PollMs = 50
+}
+if ($DebounceMs -lt 0) {
+    Write-Warning ("DebounceMs={0} 小于 0，已自动规整为 0。" -f $DebounceMs)
+    $DebounceMs = 0
+}
 
+[System.Net.ServicePointManager]::Expect100Continue = $false
+
+if (-not ("UURemoteWindowHelper" -as [type])) {
 Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
@@ -82,6 +95,9 @@ public static class UURemoteWindowHelper
 
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
 
     [DllImport("user32.dll")]
     private static extern bool SetProcessDPIAware();
@@ -128,6 +144,17 @@ public static class UURemoteWindowHelper
 
         try
         {
+            IntPtr prev = SetThreadDpiAwarenessContext(new IntPtr(-4));
+            if (prev != IntPtr.Zero)
+            {
+                SetThreadDpiAwarenessContext(prev);
+                return "thread-per-monitor-v2";
+            }
+        }
+        catch { }
+
+        try
+        {
             if (SetProcessDPIAware())
             {
                 return "system-dpi-fallback";
@@ -143,83 +170,105 @@ public static class UURemoteWindowHelper
         WindowSnapshot best = null;
         long bestArea = 0;
 
-        EnumWindows((hWnd, lParam) =>
+        IntPtr prevDpiCtx = IntPtr.Zero;
+        try
         {
-            if (!IsWindowVisible(hWnd)) return true;
+            prevDpiCtx = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        }
+        catch { }
 
-            uint pid;
-            GetWindowThreadProcessId(hWnd, out pid);
-            if (pid == 0) return true;
-
-            string procName = "";
-            try
+        try
+        {
+            EnumWindows((hWnd, lParam) =>
             {
-                using (var p = Process.GetProcessById((int)pid))
-                {
-                    procName = p.ProcessName ?? "";
-                }
-            }
-            catch
-            {
-                return true;
-            }
+                if (!IsWindowVisible(hWnd)) return true;
 
-            if (procName.IndexOf("UURemote", StringComparison.OrdinalIgnoreCase) < 0)
-            {
-                return true;
-            }
+                RECT rc;
+                if (!GetClientRect(hWnd, out rc)) return true;
+                int w = rc.Right - rc.Left;
+                int h = rc.Bottom - rc.Top;
+                if (w < 320 || h < 240) return true;
 
-            var sb = new StringBuilder(512);
-            GetWindowText(hWnd, sb, sb.Capacity);
-            string title = sb.ToString();
-            if (!string.IsNullOrEmpty(titleFilter) &&
-                title.IndexOf(titleFilter, StringComparison.OrdinalIgnoreCase) < 0)
-            {
-                return true;
-            }
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0) return true;
 
-            RECT rc;
-            if (!GetClientRect(hWnd, out rc)) return true;
-            int w = rc.Right - rc.Left;
-            int h = rc.Bottom - rc.Top;
-            if (w < 320 || h < 240) return true;
-
-            long area = (long)w * (long)h;
-            if (area > bestArea)
-            {
-                uint dpi = 96;
+                string procName = "";
                 try
                 {
-                    uint d = GetDpiForWindow(hWnd);
-                    if (d > 0) dpi = d;
+                    using (var p = Process.GetProcessById((int)pid))
+                    {
+                        procName = p.ProcessName ?? "";
+                    }
                 }
-                catch { }
-
-                bestArea = area;
-                best = new WindowSnapshot
+                catch
                 {
-                    Handle = hWnd,
-                    ProcessName = procName,
-                    Title = title,
-                    ClientWidth = w,
-                    ClientHeight = h,
-                    Dpi = dpi
-                };
+                    return true;
+                }
+
+                if (procName.IndexOf("UURemote", StringComparison.OrdinalIgnoreCase) < 0 ||
+                    procName.IndexOf("Server", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    procName.IndexOf("Helper", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    procName.IndexOf("Daemon", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    procName.IndexOf("Service", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+
+                var sb = new StringBuilder(512);
+                GetWindowText(hWnd, sb, sb.Capacity);
+                string title = sb.ToString();
+                if (!string.IsNullOrEmpty(titleFilter) &&
+                    title.IndexOf(titleFilter, StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    return true;
+                }
+
+                long area = (long)w * (long)h;
+                if (area > bestArea)
+                {
+                    uint dpi = 96;
+                    try
+                    {
+                        uint d = GetDpiForWindow(hWnd);
+                        if (d > 0) dpi = d;
+                    }
+                    catch { }
+
+                    bestArea = area;
+                    best = new WindowSnapshot
+                    {
+                        Handle = hWnd,
+                        ProcessName = procName,
+                        Title = title,
+                        ClientWidth = w,
+                        ClientHeight = h,
+                        Dpi = dpi
+                    };
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+        finally
+        {
+            if (prevDpiCtx != IntPtr.Zero)
+            {
+                try { SetThreadDpiAwarenessContext(prevDpiCtx); } catch { }
             }
-            return true;
-        }, IntPtr.Zero);
+        }
 
         return best;
     }
 }
 "@
+}
 
 $dpiMode = [UURemoteWindowHelper]::EnablePerMonitorDpiV2()
 if ($dpiMode -eq "system-dpi-fallback") {
-    Write-Warning "SetProcessDpiAwarenessContext(-4) 失败，已退化为系统级 DPI 感知；多屏不同缩放比例下客户区像素可能存在轻微偏差。"
+    Write-Warning "SetProcessDpiAwarenessContext(-4) 与线程级 DPI 切换失败，已退化为系统级 DPI 感知；多屏不同缩放比例下客户区像素可能存在轻微偏差。"
 }
-elseif ($dpiMode -ne "per-monitor-v2") {
-    Write-Warning "DPI 感知初始化失败（SetProcessDpiAwarenessContext 与 SetProcessDPIAware 均返回 false），上报像素可能受 Windows 宿主 DPI 缩放影响。"
+elseif ($dpiMode -ne "per-monitor-v2" -and $dpiMode -ne "thread-per-monitor-v2") {
+    Write-Warning "DPI 感知初始化失败（SetProcessDpiAwarenessContext、SetThreadDpiAwarenessContext 与 SetProcessDPIAware 均返回失败），上报像素可能受 Windows 宿主 DPI 缩放影响。"
 }
 
 $endpoint = $TargetUrl.TrimEnd("/")
@@ -274,11 +323,35 @@ function Send-FitWindow {
             Write-Warning ("同步被拒绝：{0}{1}" -f $errCode, $errDetail)
             return $false
         }
-        Write-Host ("[{0}] 已同步 {1}x{2} (scale={3}, hiDPI={4}) -> ok={5} saved={6}" -f (Get-Date -Format "HH:mm:ss"), $Size.Width, $Size.Height, $Size.Scale, $Size.HiDPI, $resp.ok, $resp.saved) -ForegroundColor Green
+        $savedVal = if ($resp.PSObject.Properties.Name -contains "saved") { [bool]$resp.saved } else { $false }
+        Write-Host ("[{0}] 已同步 {1}x{2} (scale={3}, hiDPI={4}) -> ok={5} saved={6}" -f (Get-Date -Format "HH:mm:ss"), $Size.Width, $Size.Height, $Size.Scale, $Size.HiDPI, $resp.ok, $savedVal) -ForegroundColor Green
         return $true
     }
     catch {
-        Write-Warning ("同步失败：{0}" -f $_.Exception.Message)
+        $serverDetail = ""
+        try {
+            $errBody = ""
+            if ($_.ErrorDetails -and -not [string]::IsNullOrWhiteSpace($_.ErrorDetails.Message)) {
+                $errBody = $_.ErrorDetails.Message
+            }
+            elseif ($_.Exception.Response) {
+                $stream = $_.Exception.Response.GetResponseStream()
+                if ($null -ne $stream) {
+                    $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+                    $errBody = $reader.ReadToEnd()
+                    $reader.Dispose()
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($errBody)) {
+                $parsedErr = $errBody | ConvertFrom-Json
+                if ($null -ne $parsedErr -and $parsedErr.PSObject.Properties.Name -contains "error") {
+                    $d = if ($parsedErr.PSObject.Properties.Name -contains "detail" -and -not [string]::IsNullOrWhiteSpace([string]$parsedErr.detail)) { " ($($parsedErr.detail))" } else { "" }
+                    $serverDetail = " -> $($parsedErr.error)$d"
+                }
+            }
+        }
+        catch { }
+        Write-Warning ("同步失败：{0}{1}" -f $_.Exception.Message, $serverDetail)
         return $false
     }
 }
@@ -286,7 +359,7 @@ function Send-FitWindow {
 if ($Once -and -not $Watch) {
     $current = Get-CurrentTargetSize
     if ($null -eq $current) {
-        Write-Error "未检测到可见的 UURemote 远控窗口，请先打开远控画面再重试。"
+        Write-Error "未检测到可见的 UURemote 远控窗口，请先打开远控画面再重试。" -ErrorAction Continue
         exit 1
     }
     if (Send-FitWindow -Size $current) { exit 0 } else { exit 1 }
@@ -294,28 +367,34 @@ if ($Once -and -not $Watch) {
 
 Write-Host ("正在监听 UURemote 窗口大小变化（停稳 {0}ms 自动同步到 {1}，按 Ctrl+C 退出）..." -f $DebounceMs, $endpoint) -ForegroundColor Cyan
 
+$watchClock = [System.Diagnostics.Stopwatch]::StartNew()
 $lastSentKey = ""
 $pendingKey = ""
 $pendingSize = $null
-$pendingSince = [DateTime]::MinValue
+$pendingSinceMs = 0L
 
 while ($true) {
     $cur = Get-CurrentTargetSize
     if ($null -ne $cur) {
+        $nowMs = $watchClock.ElapsedMilliseconds
         $key = "{0}x{1}:{2}" -f $cur.Width, $cur.Height, $cur.HiDPI
         if ($key -ne $pendingKey) {
             $pendingKey = $key
             $pendingSize = $cur
-            $pendingSince = [DateTime]::UtcNow
+            $pendingSinceMs = $nowMs
         }
-        elseif ($key -ne $lastSentKey -and ([DateTime]::UtcNow - $pendingSince).TotalMilliseconds -ge $DebounceMs) {
+        elseif ($key -ne $lastSentKey -and ($nowMs - $pendingSinceMs) -ge $DebounceMs) {
             if (Send-FitWindow -Size $pendingSize) {
                 $lastSentKey = $key
             }
             else {
-                $pendingSince = [DateTime]::UtcNow.AddMilliseconds(1500)
+                $pendingSinceMs = $watchClock.ElapsedMilliseconds + 1500
             }
         }
+    }
+    else {
+        $pendingKey = ""
+        $pendingSize = $null
     }
     Start-Sleep -Milliseconds $PollMs
 }

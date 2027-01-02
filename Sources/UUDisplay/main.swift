@@ -13,9 +13,13 @@
 //   UUDisplay --open-settings [面板]                       启动后直接打开设置窗口
 import AppKit
 import Carbon.HIToolbox
+import Darwin
 import PermissionFlow
 import ServiceManagement
 import SwiftUI
+
+// 屏蔽 SIGPIPE，避免 stdout/socket 管道关闭时直接终止主进程或看门狗
+Darwin.signal(SIGPIPE, SIG_IGN)
 
 if CommandLine.arguments.contains("--diagnose") {
     print(Diagnostics.generateReport())
@@ -133,6 +137,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        // 运行期守卫：GUI 进程中若意外在主线程调用 applyDisplayConfig，立即告警（Debug 断言失败）
+        PhysicalDisplays.onApplyDisplayConfig = { isMain in
+            if isMain {
+                Log.info("⛔️ 检测到 GUI 主线程同步调用 applyDisplayConfig（存在与重配置回调死锁风险）")
+                assertionFailure("applyDisplayConfig must never run on GUI main thread")
+            }
+        }
+
         // 免疫 App Nap：防止后台长时间运行时被系统挂起导致看门狗误杀或远控状态冻结
         appActivity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled],
@@ -148,9 +160,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         diagnostics.onClearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() ?? false }
 
-        coordinator.display.onVirtualDisplayChange = { [weak self] displayID, _ in
+        coordinator.display.onVirtualDisplayChange = { [weak self] displayID, cfg in
             MainActor.assumeIsolated {
-                self?.calibrator.syncOverlayIfVisible(displayID: displayID)
+                guard let self else { return }
+                self.calibrator.syncOverlayIfVisible(
+                    displayID: displayID,
+                    config: cfg,
+                    controllerName: self.coordinator.controllerName
+                )
+                self.statusBar?.refresh()
             }
         }
 
@@ -176,15 +194,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.setPaused = { [weak self] in self?.coordinator.setPaused($0) ?? false }
         settings.restorePhysical = { [weak self] in self?.coordinator.restorePhysical() }
         settings.clearBuiltInAlert = { [weak self] in self?.coordinator.clearBuiltInRecoveryAlert() ?? false }
+        settings.isWedgedProvider = { [weak self] in
+            guard let self else { return false }
+            return self.coordinator.display.wedged || self.coordinator.display.stateRestoreGaveUp
+        }
         settings.openTour = { [weak self] in self?.tour.show() }
         settings.windowSyncServer = windowSyncServer
         settings.onWindowSyncConfigChanged = { [weak self] in self?.syncWindowSyncServerState() }
+
+        windowSyncServer.onStateChange = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.settings.currentModel?.refresh()
+            }
+        }
 
         configureWindowSyncServer()
 
         coordinator.onChange = { [weak self] in
             guard let self else { return }
             self.statusBar?.refresh()
+            self.settings.currentModel?.refresh()
+            self.calibrator.syncDeviceNameIfVisible(self.coordinator.controllerName)
             let nowConnected = self.coordinator.connected
             self.recordMainHeartbeatState()
             if self.lastHeartbeatConnected != nowConnected {
@@ -345,7 +375,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 || windowSyncServer.boundAllInterfaces != bindAll {
                 windowSyncServer.start(port: port, bindAll: bindAll)
             }
-        } else if windowSyncServer.isRunning {
+        } else {
+            // 无论当前是否已进入 .ready（含 .setup / .waiting 端口冲突态），关闭开关一律调用 stop() 释放监听
             windowSyncServer.stop()
         }
     }
@@ -376,10 +407,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         heartbeatTracker.recordPong(connected: coordinator.connected, shouldBeat: shouldBeat)
     }
 
-    /// 退出前异步收尾（关闭校准器与同步服务、恢复亮度/物理屏、移除虚拟屏、还原布局）。
+    /// 退出前异步收尾（先刷盘未提交设置、注销热键、关闭校准器与同步服务、恢复亮度/物理屏、移除虚拟屏、还原布局；
+    /// 仅在确认所有物理屏与内建屏亮度均已安全恢复后才停用看门狗，绝不提前卸载兜底安全网）。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if terminating { return .terminateNow }
         terminating = true
+        settings.currentModel?.devices.flushPendingEdits()
+        if let ref = restoreHotKeyRef {
+            UnregisterEventHotKey(ref)
+            restoreHotKeyRef = nil
+        }
+        if let ref = swapHotKeyRef {
+            UnregisterEventHotKey(ref)
+            swapHotKeyRef = nil
+        }
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
         calibrator.close()
@@ -392,7 +433,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let finish: @MainActor @Sendable () -> Void = {
             guard !done else { return }
             done = true
+            let stillPending = PhysicalDisplays.hasRetryablePending || BuiltInBrightnessController.hasPending
+            if stillPending {
+                Log.info("⚠️ 退出时仍有未恢复的物理屏或内建屏暗屏标记，保留看门狗运行以便兜底恢复")
+            } else {
+                WatchdogAgent.stopForSession()
+            }
             Log.info("退出 UUDisplay")
+            Log.flushRepeatSummary()
             NSApp.terminate(nil)
         }
         coordinator.shutdown {
@@ -471,7 +519,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuShowAbout() { AboutPage.show() }
     @objc private func menuOpenSettings() { settings.show(pane: coordinator.preferredSettingsPane) }
     @objc private func menuQuitCompletely() {
-        WatchdogAgent.stopForSession()
         NSApp.terminate(nil)
     }
 
@@ -592,8 +639,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + t) { [weak self] in
                 Log.info("—— 断开")
-                self?.coordinator.handleDisconnect()
                 self?.coordinator.simulatedName = nil
+                self?.coordinator.handleDisconnect()
             }
             t += hold(0.3...6)
         }
@@ -618,8 +665,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            self?.coordinator.handleDisconnect()
             self?.coordinator.simulatedName = nil
+            self?.coordinator.handleDisconnect()
             Log.info("模拟断开完成")
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { NSApp.terminate(nil) }
         }

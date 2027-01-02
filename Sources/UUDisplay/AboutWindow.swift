@@ -101,6 +101,7 @@ private struct AboutView: View {
 
 enum AboutPage {
     private static var window: NSWindow?
+    private static var closeObserver: NSObjectProtocol?
 
     static func show() {
         if let window {
@@ -115,7 +116,15 @@ enum AboutPage {
         w.isReleasedWhenClosed = false
         w.setContentSize(hosting.view.fittingSize)
         w.center()
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
+        if let obs = closeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            closeObserver = nil
+        }
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
+            if let obs = closeObserver {
+                NotificationCenter.default.removeObserver(obs)
+                closeObserver = nil
+            }
             window = nil
         }
         window = w

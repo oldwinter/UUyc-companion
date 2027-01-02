@@ -138,9 +138,9 @@ enum PhysicalDisplays {
 
     static func onlineDisplays() -> [CGDirectDisplayID] {
         var count: UInt32 = 0
-        CGGetOnlineDisplayList(0, nil, &count)
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        CGGetOnlineDisplayList(count, &ids, &count)
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
         return Array(ids.prefix(Int(count)))
     }
 
@@ -216,10 +216,54 @@ enum PhysicalDisplays {
 
     static func activeDisplays() -> [CGDirectDisplayID] {
         var count: UInt32 = 0
-        CGGetActiveDisplayList(0, nil, &count)
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        CGGetActiveDisplayList(count, &ids, &count)
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
         return Array(ids.prefix(Int(count)))
+    }
+
+    /// 可注入物理屏控制后端（生产走 CoreGraphics + CGSConfigureDisplayEnabled，单测全隔离零副作用）
+    struct Backend {
+        let isAvailable: () -> Bool
+        let describeOnline: ([CGDirectDisplayID]) -> [DisplayDescriptor]
+        let onlineDisplays: () -> [CGDirectDisplayID]
+        let activeDisplays: () -> [CGDirectDisplayID]
+        let disableBatch: ([CGDirectDisplayID]) -> CGError
+        let enableBatch: ([CGDirectDisplayID]) -> CGError
+        let enableSingle: (CGDirectDisplayID) -> CGError
+
+        static let live = Backend(
+            isAvailable: { PhysicalDisplays.available },
+            describeOnline: { PhysicalDisplays.describeOnlineDisplays($0) },
+            onlineDisplays: { PhysicalDisplays.onlineDisplays() },
+            activeDisplays: { PhysicalDisplays.activeDisplays() },
+            disableBatch: { targetIDs in
+                guard let setEnabled = PhysicalDisplays.setEnabled else { return .failure }
+                return applyCheckedDisplayConfig { cfg in
+                    for id in targetIDs {
+                        let e = setEnabled(cfg, id, false)
+                        if e != .success { return e }
+                    }
+                    return .success
+                }
+            },
+            enableBatch: { batch in
+                guard let setEnabled = PhysicalDisplays.setEnabled else { return .failure }
+                return applyCheckedDisplayConfig { cfg in
+                    for id in batch {
+                        let e = setEnabled(cfg, id, true)
+                        if e != .success { return e }
+                    }
+                    return .success
+                }
+            },
+            enableSingle: { id in
+                guard let setEnabled = PhysicalDisplays.setEnabled else { return .failure }
+                return applyCheckedDisplayConfig { cfg in
+                    setEnabled(cfg, id, true)
+                }
+            }
+        )
     }
 
     /// 已被禁用、待恢复的物理屏记录
@@ -413,17 +457,37 @@ enum PhysicalDisplays {
         }
     }
 
-    /// 先记账再禁用。自动过滤虚拟屏与无头占位屏；allowBuiltIn=false 时默认跳过内建屏。须在后台队列调用
-    static func disable(_ ids: [CGDirectDisplayID], allowBuiltIn: Bool = false, markerURL: URL = PhysicalDisplays.markerURL) -> CGError {
-        let descriptors = describeOnlineDisplays(ids)
+    /// 先记账再禁用。自动过滤虚拟屏与无头占位屏；allowBuiltIn=false 时默认跳过内建屏；标记不可读/损坏时 fail-closed 不覆写；
+    /// CG 事务失败时无条件回滚至 priorRecords（无论原先是否为空），绝不残留未禁用的污染记录或抹除告警标志。须在后台队列调用
+    static func disable(
+        _ ids: [CGDirectDisplayID],
+        allowBuiltIn: Bool = false,
+        markerURL: URL = PhysicalDisplays.markerURL,
+        backend: Backend = .live
+    ) -> CGError {
+        let descriptors = backend.describeOnline(ids)
         let targets = disableTargets(from: descriptors, allowBuiltIn: allowBuiltIn)
         guard !targets.isEmpty else { return .success }
-        guard let setEnabled else { return .failure }
+        guard backend.isAvailable() else { return .failure }
 
-        let priorRecords = pendingRecords(from: markerURL) ?? []
-        let hadPrior = !priorRecords.isEmpty
+        let priorRecords: [DisabledDisplayRecord]
+        switch loadRecordsStrict(from: markerURL) {
+        case .missing:
+            priorRecords = []
+        case .loaded(let loaded):
+            priorRecords = loaded
+        case .failed(let detail):
+            Log.info("❌ 读取已有物理屏标记失败，拒绝覆盖以防丢失恢复记录：\(detail)")
+            return .failure
+        }
         var mergedByID = Dictionary(uniqueKeysWithValues: priorRecords.map { ($0.id, $0) })
+        var effectiveTargets: [DisplayDescriptor] = []
         for t in targets {
+            // 保留已进入 1001 告警态的记录不被覆盖为普通记录
+            if let existing = mergedByID[t.id], existing.isRecoveryRequired {
+                continue
+            }
+            effectiveTargets.append(t)
             mergedByID[t.id] = DisabledDisplayRecord(
                 id: t.id,
                 isBuiltIn: t.isBuiltIn,
@@ -432,21 +496,18 @@ enum PhysicalDisplays {
                 recoveryRequired: nil
             )
         }
+        guard !effectiveTargets.isEmpty else { return .success }
         let merged = mergedByID.values.sorted { $0.id < $1.id }
         guard saveRecords(merged, to: markerURL) else {
             Log.info("❌ 无法写入物理屏记录，放弃禁用")
             return .failure
         }
-        let targetIDs = targets.map(\.id)
-        let err = applyCheckedDisplayConfig { cfg in
-            for id in targetIDs {
-                let e = setEnabled(cfg, id, false)
-                if e != .success { return e }
+        let targetIDs = effectiveTargets.map(\.id)
+        let err = backend.disableBatch(targetIDs)
+        if err != .success {
+            if !saveRecords(priorRecords, to: markerURL) {
+                Log.info("❌ 禁用物理屏失败后回滚 disabled-displays.json 失败，磁盘可能残留未禁用记录")
             }
-            return .success
-        }
-        if err != .success && !hadPrior {
-            try? FileManager.default.removeItem(at: markerURL)
         }
         return err
     }
@@ -503,7 +564,8 @@ enum PhysicalDisplays {
         retryAlertedBuiltIn: Bool = false,
         enableBatch: ([CGDirectDisplayID]) -> CGError,
         enableSingle: (CGDirectDisplayID) -> CGError,
-        verifyOnlineAfterBatch: (() -> Set<CGDirectDisplayID>)? = nil
+        verifyOnlineAfterBatch: (() -> Set<CGDirectDisplayID>)? = nil,
+        verifyOnlineAfterSingle: (() -> Set<CGDirectDisplayID>)? = nil
     ) -> RecordRestoreResult {
         var alreadyActive: [DisabledDisplayRecord] = []
         var alertedKept: [DisabledDisplayRecord] = []
@@ -579,8 +641,13 @@ enum PhysicalDisplays {
         for var record in toVerifyIndividually {
             let err = enableSingle(record.id)
             if err == .success {
-                record.recoveryRequired = nil
-                restored.append(record)
+                if let verifyOnlineAfterSingle, !verifyOnlineAfterSingle().contains(record.id) {
+                    remaining.append(record)
+                    if lastErr == .success { lastErr = .failure }
+                } else {
+                    record.recoveryRequired = nil
+                    restored.append(record)
+                }
             } else if err == .illegalArgument {
                 if record.requiresBuiltInGuard {
                     record.recoveryRequired = true
@@ -610,7 +677,8 @@ enum PhysicalDisplays {
     static func restore(
         reason: String,
         retryAlertedBuiltIn: Bool = false,
-        markerURL: URL = PhysicalDisplays.markerURL
+        markerURL: URL = PhysicalDisplays.markerURL,
+        backend: Backend = .live
     ) -> Bool {
         let records: [DisabledDisplayRecord]
         switch loadRecordsStrict(from: markerURL) {
@@ -625,28 +693,19 @@ enum PhysicalDisplays {
             }
             records = loaded
         }
-        guard let setEnabled else { return false }
+        guard backend.isAvailable() else { return false }
 
         let result = restoreRecords(
             records,
-            activeIds: Set(activeDisplays()),
+            activeIds: Set(backend.activeDisplays()),
             retryAlertedBuiltIn: retryAlertedBuiltIn,
-            enableBatch: { batch in
-                applyCheckedDisplayConfig { cfg in
-                    for id in batch {
-                        let e = setEnabled(cfg, id, true)
-                        if e != .success { return e }
-                    }
-                    return .success
-                }
-            },
-            enableSingle: { id in
-                applyCheckedDisplayConfig { cfg in
-                    setEnabled(cfg, id, true)
-                }
-            },
+            enableBatch: backend.enableBatch,
+            enableSingle: backend.enableSingle,
             verifyOnlineAfterBatch: {
-                Set(onlineDisplays()).union(activeDisplays())
+                Set(backend.onlineDisplays()).union(backend.activeDisplays())
+            },
+            verifyOnlineAfterSingle: {
+                Set(backend.onlineDisplays()).union(backend.activeDisplays())
             }
         )
 

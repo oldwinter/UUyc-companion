@@ -322,18 +322,18 @@ import Foundation
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { stressGroup.leave() }
                 for i in 0..<60 {
-                    var cfg = concurrentStore.config
                     let devName = "Dev-\(writerID)-\(i % 8)"
-                    cfg.paused = (i % 2 == 0)
-                    cfg.devices = [
-                        DeviceConfig(name: devName, kind: .tablet, width: 1920 + (i % 4) * 2, height: 1080, hiDPI: true, customEnabled: true)
-                    ]
-                    cfg.recordChoice(
-                        .custom(width: 1920, height: 1080, hiDPI: true, label: "压测-\(i)", slotName: "半屏", updatedAt: Date(timeIntervalSince1970: Double(1000 + i))),
-                        for: devName
-                    )
-                    cfg.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: true), for: devName)
-                    concurrentStore.config = cfg
+                    concurrentStore.update { cfg in
+                        cfg.paused = (i % 2 == 0)
+                        cfg.devices = [
+                            DeviceConfig(name: devName, kind: .tablet, width: 1920 + (i % 4) * 2, height: 1080, hiDPI: true, customEnabled: true)
+                        ]
+                        cfg.recordChoice(
+                            .custom(width: 1920, height: 1080, hiDPI: true, label: "压测-\(i)", slotName: "半屏", updatedAt: Date(timeIntervalSince1970: Double(1000 + i))),
+                            for: devName
+                        )
+                        cfg.upsertSlot(NamedDisplaySlot(name: "半屏", width: 1920, height: 1080, hiDPI: true), for: devName)
+                    }
                 }
             }
         }
@@ -923,6 +923,85 @@ import Foundation
                          "旧电脑行非法宽 \(illegalWidth) 绝不能清空 keepWarmDevice，实际 \(String(describing: diskAfterBad.keepWarmDevice))")
         }
 
-        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile strict validation, legacy v1 lossless load, DisconnectGraceState, ConfigStore atomic update/IO rollback, no-truncation prefix guard & slot-17 failure semantics")
+        // 21. 损坏 config.json 绝不静默清空覆写：自动备份为 config.json.corrupt.* 并记录 loadError
+        let corruptDir = storeDir.appendingPathComponent("corrupt-backup")
+        try! FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        let corruptURL = corruptDir.appendingPathComponent("config.json")
+        let corruptRaw = Data("{ broken json !!!".utf8)
+        try! corruptRaw.write(to: corruptURL)
+        let corruptStore = ConfigStore(url: corruptURL)
+        precondition(corruptStore.loadError != nil, "损坏 config.json 必须记录 loadError")
+        precondition(corruptStore.corruptBackupURL != nil, "损坏 config.json 必须创建备份文件")
+        if let backupURL = corruptStore.corruptBackupURL {
+            precondition((try? Data(contentsOf: backupURL)) == corruptRaw, "备份文件必须完整保留原始损坏内容")
+        }
+        // 即使后续写入 tourShown，原始损坏配置仍安全保留在 .corrupt.* 备份中
+        precondition(corruptStore.update { $0.tourShown = true })
+        precondition(corruptStore.corruptBackupURL.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+
+        // 22. migratedLegacyKeys 同步规范化 keepWarmDevice，且 PortableProfile.sanitized 强制校验 devices<=64、对齐 HiDPI、清空 noAdjust 脏尺寸并裁剪失效 keepWarmDevice
+        var warmMigrateCfg = AppConfig()
+        warmMigrateCfg.devices = [DeviceConfig(name: "  iPad Pro  ", kind: .tablet, width: 2420, height: 1668, hiDPI: true, customEnabled: true)]
+        warmMigrateCfg.keepWarmDevice = "  iPad Pro  "
+        let migratedWarm = warmMigrateCfg.migratedLegacyKeys()
+        precondition(migratedWarm.devices.first?.name == "iPad Pro" && migratedWarm.keepWarmDevice == "iPad Pro",
+                     "migratedLegacyKeys 必须同步规范化 keepWarmDevice，实际 \(String(describing: migratedWarm.keepWarmDevice))")
+
+        let tooManyDevices = (1...65).map { DeviceConfig(name: "Dev-\($0)", kind: .tablet, width: 1920, height: 1080, hiDPI: true, customEnabled: true) }
+        let overDeviceProfile = PortableProfile(schemaVersion: 1, exportedAt: Date(), devices: tooManyDevices, lastUsedByDevice: [:], savedSlotsByDevice: [:], customQuickSpecs: [])
+        do {
+            _ = try overDeviceProfile.sanitized()
+            preconditionFailure("devices 超过 64 台必须拒绝导入")
+        } catch PortableProfileError.deviceLimitExceeded(let section, let count, let max) {
+            precondition(section == "devices" && count == 65 && max == AppConfig.maxTrackedDevices)
+        } catch {
+            preconditionFailure("应抛出 deviceLimitExceeded，实际 \(error)")
+        }
+
+        // applyPortableProfile 自身清理失效 keepWarmDevice，并校验 HiDPI 偶数对齐与 noAdjust 脏字段归零
+        var targetHost = AppConfig()
+        targetHost.keepWarmDevice = "OldKeepWarm"
+        let dirtySanitizeProfile = PortableProfile(
+            schemaVersion: 1,
+            exportedAt: Date(),
+            devices: [DeviceConfig(name: "NewPad", kind: .tablet, width: 2360, height: 1640, hiDPI: true, customEnabled: true)],
+            lastUsedByDevice: [
+                "NewPad": RememberedDisplayChoice(mode: .custom, width: 2361, height: 1641, hiDPI: true, label: "Pad", slotName: nil, updatedAt: Date()),
+                "NoAdjPC": RememberedDisplayChoice(mode: .noAdjust, width: 9999, height: 8888, hiDPI: false, label: "PC", slotName: "Leftover", updatedAt: Date())
+            ],
+            savedSlotsByDevice: [:],
+            customQuickSpecs: [CustomQuickSpec(title: "Clean\r\nSpec", width: 1921, height: 1081, hiDPI: true)]
+        )
+        try! targetHost.applyPortableProfile(dirtySanitizeProfile)
+        precondition(targetHost.keepWarmDevice == nil, "applyPortableProfile 必须自行清理失效 keepWarmDevice")
+        precondition(targetHost.rememberedChoice(for: "NewPad")?.width == 2360 && targetHost.rememberedChoice(for: "NewPad")?.height == 1640,
+                     "PortableProfile.sanitized 必须对 HiDPI 记忆像素偶数对齐")
+        let cleanNoAdj = targetHost.rememberedChoice(for: "NoAdjPC")
+        precondition(cleanNoAdj?.width == 0 && cleanNoAdj?.height == 0 && cleanNoAdj?.slotName == nil,
+                     "PortableProfile.sanitized 必须归零 noAdjust 脏尺寸与槽位")
+        precondition(targetHost.effectiveQuickSpecs.first?.title == "CleanSpec" && targetHost.effectiveQuickSpecs.first?.width == 1920,
+                     "PortableProfile.sanitized 必须清洗快捷规格控制字符并偶数对齐")
+
+        // 23. applyWindowFitPersistence 必须在偶数对齐前校验原始像素范围（拒绝 16385）
+        var rangeCfg = AppConfig()
+        let overMaxOutcome = rangeCfg.applyWindowFitPersistence(device: "WinPC", fallbackController: nil, width: 16385, height: 1080, hiDPI: true, save: true, slotName: nil)
+        precondition(!overMaxOutcome.ok && overMaxOutcome.errorCode == .invalidSize,
+                     "16385 超过 validSize 上界 16384 必须被拒绝，不能先对齐为 16384 绕过，实际 \(overMaxOutcome)")
+
+        // 24. _lastSaveError 在后续无变更 updateIf 返回 false 时必须已清空，绝不回显过期磁盘写错
+        let staleErrDir = storeDir.appendingPathComponent("stale-err-dir")
+        try! FileManager.default.createDirectory(at: staleErrDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: staleErrDir.path) }
+        let staleErrURL = staleErrDir.appendingPathComponent("config.json")
+        let staleErrStore = ConfigStore(url: staleErrURL)
+        precondition(staleErrStore.update { $0.paused = false })
+        try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o500)], ofItemAtPath: staleErrDir.path)
+        precondition(!staleErrStore.update { $0.paused = true } && staleErrStore.lastSaveError != nil)
+        try! FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: staleErrDir.path)
+        let noopRes = staleErrStore.updateIf { _ in false }
+        precondition(!noopRes && staleErrStore.lastSaveError == nil,
+                     "后续无写错的 updateIf 返回 false 后 lastSaveError 必须清空，实际 \(String(describing: staleErrStore.lastSaveError))")
+
+        print("PASS: Config presets, computer unlock, resolution memory/noAdjust/slots, PortableProfile strict validation, legacy v1 lossless load, corrupt backup, DisconnectGraceState, ConfigStore atomic update/IO rollback, no-truncation prefix guard & slot-17 failure semantics")
     }
 }

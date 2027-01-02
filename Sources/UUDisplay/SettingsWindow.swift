@@ -28,6 +28,7 @@ final class SettingsModel: ObservableObject {
     @Published var physicalOff = false
     @Published var builtInDimmed = false
     @Published var builtInRecoveryRequired = false
+    @Published var isWedged = false
     @Published var axGranted = false
     @Published var hasConflict = false
     @Published var savedHint = false
@@ -52,6 +53,7 @@ final class SettingsModel: ObservableObject {
     var setPaused: ((Bool) -> Bool)?
     var restorePhysical: (() -> Void)?
     var clearBuiltInAlert: (() -> Bool)?
+    var isWedgedProvider: (() -> Bool)?
     var openPermissions: (() -> Void)?
     var openDiagnostics: (() -> Void)?
     var openTour: (() -> Void)?
@@ -137,11 +139,12 @@ final class SettingsModel: ObservableObject {
     }
 
     var canRestoreNow: Bool {
-        physicalOff || builtInDimmed || builtInRecoveryRequired
+        physicalOff || builtInDimmed || builtInRecoveryRequired || isWedged
     }
 
     var headerStatusText: String {
         if builtInRecoveryRequired { return "⚠️ 内建屏无法软恢复（1001）：请合盖 2–3 秒再开盖或重启 Mac" }
+        if isWedged { return "⛔️ 显示配置异常保护中 · 点下方「立即恢复所有屏幕」(⌃⌥⌘9) 解除并重试" }
         if !axGranted { return "未授予辅助功能权限，暂无法自动识别控制端设备" }
         if !autoVirtual { return "自动准备虚拟屏已暂停" }
         if physicalOff { return "当前处于仅虚拟屏模式 · 按 ⌃⌥⌘9 可立即恢复所有屏幕" }
@@ -160,6 +163,7 @@ final class SettingsModel: ObservableObject {
     }
 
     func stop() {
+        devices.flushPendingEdits()
         timer?.invalidate()
         timer = nil
         savedHintWorkItem?.cancel()
@@ -179,6 +183,22 @@ final class SettingsModel: ObservableObject {
     }
 
     func refresh() {
+        let cfg = store.config
+        if autoVirtual != !cfg.paused { autoVirtual = !cfg.paused }
+        if disablePhysical != cfg.shouldDisablePhysical { disablePhysical = cfg.shouldDisablePhysical }
+        if allowDisableBuiltIn != cfg.shouldAllowDisableBuiltIn { allowDisableBuiltIn = cfg.shouldAllowDisableBuiltIn }
+        if dimBuiltInDisplay != cfg.shouldDimBuiltInDisplay { dimBuiltInDisplay = cfg.shouldDimBuiltInDisplay }
+        if rememberLastResolution != cfg.shouldRememberLastResolution { rememberLastResolution = cfg.shouldRememberLastResolution }
+        if disconnectGraceSeconds != cfg.effectiveDisconnectGraceSeconds { disconnectGraceSeconds = cfg.effectiveDisconnectGraceSeconds }
+        if fallbackToLastOnUnknown != cfg.shouldFallbackToLastOnUnknown { fallbackToLastOnUnknown = cfg.shouldFallbackToLastOnUnknown }
+        let warm = cfg.keepWarmDevice ?? ""
+        if keepWarmDevice != warm { keepWarmDevice = warm }
+        if watchdogEnabled != cfg.shouldRunWatchdog { watchdogEnabled = cfg.shouldRunWatchdog }
+        if windowSyncEnabled != cfg.isWindowSyncEnabled { windowSyncEnabled = cfg.isWindowSyncEnabled }
+        if windowSyncBindAll != cfg.shouldWindowSyncBindAll { windowSyncBindAll = cfg.shouldWindowSyncBindAll }
+        let effectivePort = Int(windowSyncServer?.boundPort ?? UInt16(cfg.effectiveWindowSyncPort))
+        if windowSyncPort != effectivePort { windowSyncPort = effectivePort }
+
         let running = Watchdog.isRunning
         if running != watchdogRunning { watchdogRunning = running }
         let off = PhysicalDisplays.hasRetryablePending
@@ -187,6 +207,8 @@ final class SettingsModel: ObservableObject {
         if dimmed != builtInDimmed { builtInDimmed = dimmed }
         let alert = PhysicalDisplays.hasBuiltInRecoveryAlert
         if alert != builtInRecoveryRequired { builtInRecoveryRequired = alert }
+        let wedgedNow = isWedgedProvider?() ?? false
+        if wedgedNow != isWedged { isWedged = wedgedNow }
         let login = SMAppService.mainApp.status == .enabled
         if login != launchAtLogin { launchAtLogin = login }
         let ax = UUReader.isTrusted
@@ -486,8 +508,7 @@ final class SettingsModel: ObservableObject {
     func showAbout() { AboutPage.show() }
 
     func quitCompletely() {
-        Log.info("完全退出：停止看门狗并退出主程序")
-        WatchdogAgent.stopForSession()
+        Log.info("完全退出：由退出流程完成显示恢复后再停止看门狗")
         NSApp.terminate(nil)
     }
 }
@@ -1131,6 +1152,8 @@ struct SettingsView: View {
 final class SettingsWindowController {
     private var window: NSWindow?
     private var model: SettingsModel?
+    private var resizeObserver: NSObjectProtocol?
+    private var closeObserver: NSObjectProtocol?
     var currentModel: SettingsModel? { model }
     var currentWindow: NSWindow? { window }
     var openPermissions: (() -> Void)?
@@ -1145,8 +1168,24 @@ final class SettingsWindowController {
     var setPaused: ((Bool) -> Bool)?
     var restorePhysical: (() -> Void)?
     var clearBuiltInAlert: (() -> Bool)?
+    var isWedgedProvider: (() -> Bool)?
     weak var windowSyncServer: WindowSyncServer?
     var onWindowSyncConfigChanged: (() -> Void)?
+
+    deinit {
+        removeWindowObservers()
+    }
+
+    private func removeWindowObservers() {
+        if let obs = resizeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resizeObserver = nil
+        }
+        if let obs = closeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            closeObserver = nil
+        }
+    }
 
     private func clampToVisibleScreen(_ window: NSWindow) {
         guard let screen = window.screen ?? NSScreen.main else { return }
@@ -1182,6 +1221,7 @@ final class SettingsWindowController {
         model.setPaused = setPaused
         model.restorePhysical = restorePhysical
         model.clearBuiltInAlert = clearBuiltInAlert
+        model.isWedgedProvider = isWedgedProvider
         model.openPermissions = openPermissions
         model.openDiagnostics = openDiagnostics
         model.openTour = openTour
@@ -1199,11 +1239,13 @@ final class SettingsWindowController {
         w.setContentSize(hosting.view.fittingSize)
         w.center()
         clampToVisibleScreen(w)
-        NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: w, queue: .main) { [weak self, weak w] _ in
+        removeWindowObservers()
+        resizeObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: w, queue: .main) { [weak self, weak w] _ in
             guard let w else { return }
             self?.clampToVisibleScreen(w)
         }
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+            self?.removeWindowObservers()
             self?.model?.stop()
             self?.model = nil
             self?.window = nil
